@@ -291,14 +291,20 @@ class SocialJev:
         Returns:
             None. Outputs are saved before training resources are released.
         """
-        from .training import Trainer  # noqa: PLC0415 -- optional training dependencies.
+        inputs = {
+            "config": config,
+            "repo": repo,
+            "revision": revision,
+            "trainset": trainset,
+            "valset": valset,
+            "evals": evals,
+            "run_dir": run_dir,
+        }
+        provider = active_provider.get()
+        if provider is not None:
+            provider.train(**inputs, final_save_to=final_save_to)
+            return
 
-        Trainer(
-            config,
-            repo=repo,
-            revision=revision,
-            trainset=trainset,
-            valset=valset,
-            evals=evals,
-            run_dir=run_dir,
-        ).run(final_save_to=final_save_to)
+        from .training.trainer import Trainer  # noqa: PLC0415 -- optional training runtime.
+
+        Trainer(**inputs).run(final_save_to=final_save_to)

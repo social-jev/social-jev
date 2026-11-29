@@ -85,6 +85,62 @@ class VastAI:
             self.context_token = None
             self.session = None
 
+    def train(self, **kwargs) -> None:
+        """Rent one machine and run training through its private SSH connection."""
+        import cloudpickle  # noqa: PLC0415  # ty: ignore[unresolved-import] -- optional compute dependency.
+        from vastai import (  # noqa: PLC0415  # ty: ignore[unresolved-import] -- optional provider SDK.
+            VastAI as VastSDK,
+        )
+
+        if self.context_token is None or self.session is not None:
+            message = "Start training in a VastAI context without active inference"
+            raise RuntimeError(message)
+        payload = cloudpickle.dumps(kwargs)
+        vast = VastSDK()
+        offer = self.select_offer(vast)
+        with ExitStack() as session:
+            rental = vast.create_instance(
+                id=offer["id"],
+                ssh=True,
+                direct=True,
+                **self.rental_options,
+            )
+            instance_id = rental["new_contract"]
+            session.callback(destroy_instance, vast, instance_id)
+            host, port = wait_for_ssh(vast, instance_id, monotonic() + 600)
+            install = shlex.join(
+                [
+                    "/tmp/socialjev/bin/pip",
+                    "install",
+                    f"social-jev[train]=={version('social-jev')}",
+                    f"cloudpickle=={version('cloudpickle')}",
+                ]
+            )
+            command = (
+                f"python -m venv --system-site-packages /tmp/socialjev && {install} && "
+                "exec /tmp/socialjev/bin/python -m social_jev.integrations.training"
+            )
+            subprocess.run(
+                [
+                    "ssh",
+                    "-T",
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "StrictHostKeyChecking=yes",
+                    "-o",
+                    "ConnectTimeout=10",
+                    "-a",
+                    "-p",
+                    str(port),
+                    "--",
+                    f"root@{host}",
+                    command,
+                ],
+                input=payload,
+                check=True,
+            )
+
     def start(self, repo: str, *, backend: str, serve: bool, **settings: Any) -> HttpClient:
         """Rent one instance and wait for its SocialJev worker to load."""
         if self.context_token is None or self.session is not None:

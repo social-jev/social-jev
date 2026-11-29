@@ -6086,6 +6086,7 @@ dependencies = [
 
 [package.optional-dependencies]
 compute = [
+    { name = "cloudpickle" },
     { name = "fastapi" },
     { name = "httpx" },
     { name = "huggingface-hub" },
@@ -6138,6 +6139,7 @@ docs = [
 [package.metadata]
 requires-dist = [
     { name = "async-gepa", marker = "extra == 'optim'" },
+    { name = "cloudpickle", marker = "extra == 'compute'" },
     { name = "fastapi", marker = "extra == 'compute'" },
     { name = "httpx", marker = "extra == 'compute'" },
     { name = "httpx", marker = "extra == 'vllm'" },

@@ -96,6 +96,40 @@ class Modal:
             self.context_token = None
             self.session = None
 
+    def train(self, **kwargs) -> None:
+        """Run training to completion, persisting mounted files before returning."""
+        import cloudpickle  # noqa: PLC0415  # ty: ignore[unresolved-import] -- optional compute dependency.
+        import modal  # noqa: PLC0415  # ty: ignore[unresolved-import] -- optional provider SDK.
+
+        if self.context_token is None or self.session is not None:
+            message = "Start training in a Modal context without active inference"
+            raise RuntimeError(message)
+        payload = cloudpickle.dumps(kwargs)
+        options = cast("dict[str, Any]", self.options.copy())
+        options.pop("max_inputs")
+        options["retries"] = 0
+        if "image" not in options:
+            python_version = f"{sys.version_info.major}.{sys.version_info.minor}"
+            options["image"] = modal.Image.debian_slim(python_version=python_version).pip_install(
+                f"social-jev[train]=={version('social-jev')}",
+                f"cloudpickle=={version('cloudpickle')}",
+            )
+        volumes = options.get("volumes", {})
+        app = modal.App("social-jev-training")
+
+        def run_training(payload):
+            from social_jev.integrations.training import launch_training  # noqa: PLC0415
+
+            try:
+                launch_training(payload)
+            finally:
+                for volume in volumes.values():
+                    volume.commit()
+
+        remote = app.function(serialized=True, include_source=False, **options)(run_training)
+        with modal.enable_output(), app.run():
+            remote.remote(payload)
+
     def start(self, repo: str, *, backend: str, serve: bool, **settings: Any) -> ModalClient:
         """Start one worker and wait for the checkpoint to load."""
         if self.context_token is None or self.session is not None:

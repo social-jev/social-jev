@@ -3,7 +3,6 @@
 from ..data import Sample
 from .config import TrainConfig
 from .loss import BrierCrossEntropy, BrierLoss, CrossEntropy, FocalLoss, Loss
-from .trainer import Trainer
 
 __all__ = [
     "BrierCrossEntropy",
@@ -13,5 +12,4 @@ __all__ = [
     "Loss",
     "Sample",
     "TrainConfig",
-    "Trainer",
 ]
