@@ -277,7 +277,7 @@ class ValAndEvalOrchestrator(TitanValidator):
         val_steps: int | None
         total_steps: int
         compute_dtype: torch.dtype = torch.bfloat16
-        evaluations: dict[str, OnlineEval] = field(default_factory=dict)
+        evals: dict[str, OnlineEval] = field(default_factory=dict)
         eval_steps: int | None = 10
 
         @property
@@ -291,7 +291,7 @@ class ValAndEvalOrchestrator(TitanValidator):
             self.tasks.append(Validation(config, **runtime))
         self.tasks.extend(
             Evaluation(config, name, evaluation, **runtime)
-            for name, evaluation in config.evaluations.items()
+            for name, evaluation in config.evals.items()
         )
 
     def should_validate(self, step):

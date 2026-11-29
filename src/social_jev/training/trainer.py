@@ -53,6 +53,7 @@ if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
 
     from ..data import Sample
+    from ..evaluation import OnlineEval
     from .config import TrainConfig
 
 
@@ -343,7 +344,16 @@ class TitanTrainer(TorchTitanTrainer):
             self.metrics_processor.log(self.step, mean, maximum, float(norm.item()), extras)
 
     @classmethod
-    def from_checkpoint(cls, checkpoint, config: TrainConfig, trainset, valset, run_dir):
+    def from_checkpoint(  # noqa: PLR0913 -- training inputs and output directory.
+        cls,
+        checkpoint,
+        config: TrainConfig,
+        trainset,
+        valset,
+        run_dir,
+        *,
+        evals: dict[str, OnlineEval],
+    ):
         """Build TorchTitan with the source checkpoint and two learning rates."""
         world_size = (
             dist.get_world_size()
@@ -430,8 +440,8 @@ class TitanTrainer(TorchTitanTrainer):
             ),
             loss=CrossEntropyLoss.Config(),
             validator=ValAndEvalOrchestrator.Config(
-                enable=valset is not None or bool(config.evaluations),
-                evaluations=config.evaluations,
+                enable=valset is not None or bool(evals),
+                evals=evals,
                 eval_steps=config.eval_steps,
                 valset=valset,
                 loss_function=config.loss_fn,
@@ -452,6 +462,7 @@ class Trainer:
         repo: str | Path,
         trainset,
         valset=None,
+        evals: dict[str, OnlineEval] | None = None,
         revision=None,
         run_dir: str | Path | None = None,
     ):
@@ -460,6 +471,7 @@ class Trainer:
         self.revision = revision
         self.trainset = trainset
         self.valset = valset
+        self.evals = {} if evals is None else evals
         self.run_dir = "artifacts/train-%Y-%m-%d--%H-%M" if run_dir is None else run_dir
 
     def run(self, *, final_save_to: str | Path | None = None) -> None:  # noqa: C901 -- own the training process and cleanup.
@@ -495,7 +507,12 @@ class Trainer:
             trained = None
             try:
                 trainer = TitanTrainer.from_checkpoint(
-                    checkpoint, self.config, self.trainset, self.valset, self.run_dir
+                    checkpoint,
+                    self.config,
+                    self.trainset,
+                    self.valset,
+                    self.run_dir,
+                    evals=self.evals,
                 )
                 trainer.checkpointer.load()
                 if final_save_to is None and dist.get_rank() == 0:

@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
 
     from .data import Sample
+    from .evaluation import OnlineEval
     from .integrations.context import RemoteClient
     from .optim import OptimizationResult
     from .training import TrainConfig
@@ -249,6 +250,7 @@ class SocialJev:
         revision: str | None = None,
         trainset: Callable[[], Iterable[Sample]],
         valset: Callable[[], Iterable[Sample]] | None = None,
+        evals: dict[str, OnlineEval] | None = None,
         config: TrainConfig,
         run_dir: str | Path | None = None,
         final_save_to: str | Path | None = None,
@@ -275,8 +277,10 @@ class SocialJev:
             trainset: Callable returning a fresh iterable of labeled Sample
                 objects.
             valset: Optional callable returning validation samples.
+            evals: Optional named benchmarks evaluated using the current model
+                weights. Each name identifies its results in the logs.
             config: Training settings, including learning rates, batch sizes,
-                checkpoint frequency and online evaluations.
+                checkpoint frequency and validation/evaluation intervals.
             run_dir: Directory for logs and resumable checkpoints. Defaults
                 to `artifacts/train-<date>--<time>` when omitted or None.
             final_save_to: Optional destination for the final BF16 model.
@@ -296,5 +300,6 @@ class SocialJev:
             revision=revision,
             trainset=trainset,
             valset=valset,
+            evals=evals,
             run_dir=run_dir,
         ).run(final_save_to=final_save_to)
