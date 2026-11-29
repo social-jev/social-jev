@@ -13,6 +13,7 @@ from .data import Processor
 from .evaluation import evaluate
 from .integrations.context import active_provider
 from .metrics import accuracy
+from .types import OptimizationResult
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -22,9 +23,8 @@ if TYPE_CHECKING:
     from .data import Sample
     from .evaluation import OnlineEval
     from .integrations.context import RemoteClient
-    from .optim import OptimizationResult
     from .training import TrainConfig
-    from .types import EvaluationResult, Metrics, Query, Request, Result
+    from .types import EvaluationResult, Metrics, Query, QueryResult, Request
 
 
 class SocialJev:
@@ -164,7 +164,7 @@ class SocialJev:
         processor = Processor(cast("PreTrainedTokenizerBase", tokenizer))
         return cls(processor, engine, serve=serve)
 
-    def query(self, requests: Request | list[Request]) -> list[list[Result]]:
+    def query(self, requests: Request | list[Request]) -> list[list[QueryResult]]:
         """Submit requests synchronously; results are ordered by document, then query."""
         if self.remote is not None:
             return self.remote.submit(requests)
@@ -172,7 +172,7 @@ class SocialJev:
         scores = self.engine.process(encoded.inputs)
         return self.processor.decode(scores, encoded)
 
-    async def aquery(self, requests: Request | list[Request]) -> list[list[Result]]:
+    async def aquery(self, requests: Request | list[Request]) -> list[list[QueryResult]]:
         """Submit requests asynchronously with vLLM; results are ordered by document, then query."""
         if self.remote is not None:
             return await self.remote.asubmit(requests)
@@ -210,7 +210,6 @@ class SocialJev:
         from social_jev.optim import (  # noqa: PLC0415
             AsyncGEPAAdapter,
             GEPAAdapter,
-            OptimizationResult,
             accuracy,
             get_proposer_kwargs,
             get_scheduler_kwargs,

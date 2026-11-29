@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Literal, cast
 import torch
 from torch.nn.utils.rnn import pad_sequence
 
-from .types import OptionLabels, QueryLabel, Request, Result
+from .types import OptionLabels, QueryLabel, QueryResult, Request
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator
@@ -220,7 +220,7 @@ class Encoded:
     requests: list[Request]
     """Original requests used to reconstruct nested results."""
 
-    def results(self, scores: list[float]) -> list[list[Result]]:
+    def results(self, scores: list[float]) -> list[list[QueryResult]]:
         """Normalize candidate logits within each question and restore document order."""
         expected = sum(len(query.options) for item in self.requests for query in item.queries)
         if len(scores) != expected:
@@ -234,7 +234,7 @@ class Encoded:
                 logits = torch.tensor([next(rows) for _ in query.options], dtype=torch.float32)
                 probabilities = logits.softmax(0)
                 answers.append(
-                    Result(
+                    QueryResult(
                         choice=query.options[int(probabilities.argmax())],
                         probabilities=dict(zip(query.options, probabilities.tolist(), strict=True)),
                     )
@@ -561,6 +561,6 @@ class Processor:
         return Encoded(inputs, items)
 
     @staticmethod
-    def decode(scores: list[float], encoded: Encoded) -> list[list[Result]]:
+    def decode(scores: list[float], encoded: Encoded) -> list[list[QueryResult]]:
         """Delegate nested result reconstruction to the encoded dataclass."""
         return encoded.results(scores)

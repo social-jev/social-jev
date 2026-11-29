@@ -1,9 +1,9 @@
 # API reference
 
-The public interface consists of `SocialJev` and the typed inputs and outputs `Query`, `Request`, and `Result`.
+The public interface consists of `SocialJev` and the typed inputs and outputs `Query`, `Request`, and `QueryResult`.
 
 ```python
-from social_jev import Query, Request, Result, SocialJev
+from social_jev import Query, Request, QueryResult, SocialJev
 ```
 
 See [Concepts](concepts.md) for the request/result structure and [Inference](inference.md) for practical execution patterns.
@@ -90,7 +90,7 @@ Submit requests synchronously and wait for their results. Available with Transfo
 
 **Returns**
 
-`list[list[Result]]`, ordered first by document, then by query for that document. A single `Request` also produces a nested list.
+`list[list[QueryResult]]`, ordered first by document, then by query for that document. A single `Request` also produces a nested list.
 
 ```python
 first_query_result = results[0][0]
@@ -112,7 +112,7 @@ Submit requests asynchronously. Available with local and managed-server vLLM, in
 
 **Returns**
 
-Awaiting the call yields `list[list[Result]]` with the same document/query ordering as `.query()`. Each concurrent call returns results for its own inputs.
+Awaiting the call yields `list[list[QueryResult]]` with the same document/query ordering as `.query()`. Each concurrent call returns results for its own inputs.
 
 ## SocialJev.stop()
 
@@ -142,9 +142,9 @@ request = Request(state="The bus network expanded.", queries=[query])
 - `state: str`: the document text.
 - `queries: list[Query]`: a nonempty list of queries about the document.
 
-## Result
+## QueryResult
 
-Each query returns a `Result` with:
+Each query returns a `QueryResult` with:
 
 - `choice: str`: the supplied candidate answer with the highest probability.
 - `probabilities: dict[str, float]`: probabilities normalized over the supplied options, with keys in option order.

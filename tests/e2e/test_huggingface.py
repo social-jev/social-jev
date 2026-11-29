@@ -7,7 +7,7 @@ from unittest.mock import Mock
 import httpx
 import pytest
 
-from social_jev import Query, Request, Result, SocialJev
+from social_jev import Query, QueryResult, Request, SocialJev
 from social_jev.integrations import HuggingFaceJobs
 from social_jev.integrations.context import active_provider
 
@@ -25,7 +25,7 @@ def test_huggingface_job_queries_and_cancels(monkeypatch, job_stage):
     token.return_value = {"Authorization": "Bearer test-token"}
     monkeypatch.setattr(hub.utils, "build_hf_headers", token)
     request = Request(state="A", queries=[Query(text="Pick a label", options=["A", "B"])])
-    result = Result(choice="A", probabilities={"A": 1.0})
+    result = QueryResult(choice="A", probabilities={"A": 1.0})
 
     def respond(incoming):
         assert incoming.headers["Authorization"] == "Bearer test-token"

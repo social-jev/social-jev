@@ -1,11 +1,16 @@
 """Typed document coding requests and results."""
 
+from __future__ import annotations
+
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import TypedDict
+from typing import TYPE_CHECKING, TypedDict
 
 import torch
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+if TYPE_CHECKING:
+    from async_gepa import GEPAResult
 
 
 class Query(BaseModel):
@@ -56,15 +61,17 @@ class Request(BaseModel):
     """Questions to answer about the document, in output order."""
 
 
-class Result(BaseModel):
-    """The selected answer and probabilities over a query's candidate answers.
+class QueryResult(BaseModel):
+    """The answer and option probabilities for one query.
 
     Args:
         choice: Candidate answer with the highest probability.
         probabilities: Candidate answers mapped to their normalized probabilities.
 
     Examples:
-        >>> result = Result(choice="Transport", probabilities={"Transport": 0.9, "Education": 0.1})
+        >>> result = QueryResult(
+        ...     choice="Transport", probabilities={"Transport": 0.9, "Education": 0.1}
+        ... )
         >>> result.choice
         'Transport'
     """
@@ -109,12 +116,32 @@ class CalibrationMetrics:
 
 @dataclass
 class EvaluationResult:
-    """Named scores, ordered predictions and labels, and calibration metrics."""
+    """Scores and predictions from evaluating a labeled dataset.
+
+    Attributes:
+        scores: Results keyed by metric name.
+        predictions: One result per query, in dataset and query order.
+        labels: Reference labels in the same order as predictions.
+        calibration: Comparison of prediction confidence and correctness.
+    """
 
     scores: dict[str, float | int]
-    predictions: list[Result]
+    predictions: list[QueryResult]
     labels: list[QueryLabel]
     calibration: CalibrationMetrics
+
+
+@dataclass(frozen=True)
+class OptimizationResult:
+    """The selected query and the details of its optimization.
+
+    Attributes:
+        query: Best query and candidate answers found during optimization.
+        result: Original AsyncGEPA result, including its optimization history.
+    """
+
+    query: Query
+    result: GEPAResult
 
 
 type OptionLogits = torch.Tensor

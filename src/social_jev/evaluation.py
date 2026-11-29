@@ -13,8 +13,8 @@ from .types import (
     Metrics,
     Query,
     QueryLabel,
+    QueryResult,
     Request,
-    Result,
 )
 
 # --- Online evaluation configuration -----------------------------------------
@@ -197,7 +197,7 @@ def score_evaluation(  # noqa: PLR0913 -- shared evaluation inputs.
     """Score ordered query probabilities identically online and offline."""
     queries = [query for request in requests for query in request.queries]
     predictions = [
-        Result(
+        QueryResult(
             choice=query.options[max(range(len(values)), key=values.__getitem__)],
             probabilities=dict(zip(query.options, values, strict=True)),
         )

@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from transformers import AutoTokenizer
 
-from social_jev import Query, Request, Result, SocialJev
+from social_jev import Query, QueryResult, Request, SocialJev
 from social_jev.integrations import Modal
 
 
@@ -20,11 +20,11 @@ def test_rented_model_queries_and_releases_compute_on_exception(
 ):
     stop = Mock()
     ready = Mock()
-    submit = Mock(return_value=[[Result(choice="B", probabilities={"A": 0.2, "B": 0.8})]])
+    submit = Mock(return_value=[[QueryResult(choice="B", probabilities={"A": 0.2, "B": 0.8})]])
 
     async def respond(request):
         await asyncio.sleep(0)
-        return [[Result(choice=request.queries[0].options[0], probabilities={"A": 1.0})]]
+        return [[QueryResult(choice=request.queries[0].options[0], probabilities={"A": 1.0})]]
 
     submit.aio = AsyncMock(side_effect=respond)
     worker = SimpleNamespace(
