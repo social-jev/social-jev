@@ -3,38 +3,57 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 from transformers import AutoTokenizer
 
-from . import config  # noqa: F401 -- Register the checkpoint configuration before loading.
+from .config import SocialJevConfig
 from .data import Processor
-from .evaluation import Metrics, compute_calibration, create_eval_requests, get_named_metrics
+from .evaluation import evaluate
 from .integrations.context import active_provider
 from .metrics import accuracy
-from .types import EvaluationResult
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable
+
     from transformers import PreTrainedTokenizerBase
 
+    from .data import Sample
+    from .evaluation import OnlineEval
     from .integrations.context import RemoteClient
     from .optim import OptimizationResult
-    from .types import Query, Request, Result
+    from .training import TrainConfig
+    from .types import EvaluationResult, Metrics, Query, Request, Result
 
 
 class SocialJev:
-    """Load a SocialJev model for synchronous or asynchronous inference.
+    """A SocialJev model for classifying documents against candidate answers.
 
-    Args:
-        processor: Checkpoint request preparation and result decoding.
-        engine: Selected execution engine.
-        serve: Whether to launch a vLLM HTTP server.
+    Use `from_pretrained()` to load a model, then `query()` to obtain the
+    selected answer and probabilities for each question. `evaluate()` measures
+    performance against labeled examples, and `optimize()` improves the
+    wording of a question and its candidate answers.
+
+    Training is a separate operation: `SocialJev.train()` loads its own model,
+    saves the requested outputs, and releases its resources when finished.
 
     Examples:
-        >>> model = SocialJev.from_pretrained(repo)  # doctest: +SKIP
-        >>> results = model.query([request])  # doctest: +SKIP
-        >>> results[0][0].choice  # doctest: +SKIP
-        'Transport'
+        Load a model and classify a document:
+
+        >>> from social_jev import Query, Request
+        >>> model = SocialJev.from_pretrained(  # doctest: +SKIP
+        ...     "social-jev/social-jev-0.6B-preview"
+        ... )
+        >>> request = Request(
+        ...     state="The bus network expanded.",
+        ...     queries=[Query(
+        ...         text="Which policy area?",
+        ...         options=["Transport", "Education"],
+        ...     )],
+        ... )
+        >>> results = model.query(request)  # doctest: +SKIP
+        >>> answer = results[0][0].choice  # doctest: +SKIP
         >>> model.stop()  # doctest: +SKIP
     """
 
@@ -46,6 +65,17 @@ class SocialJev:
         serve: bool = False,
         remote: RemoteClient | None = None,
     ):
+        """A model assembled from local components or a remote connection.
+
+        Users normally construct instances through `from_pretrained()`.
+
+        Args:
+            processor: Converts requests into model inputs and scores into
+                answers. None when processing happens on a remote machine.
+            engine: Runs the model locally. None for a remote model.
+            serve: Whether this instance uses a managed vLLM server.
+            remote: Connection to a model running on a remote machine.
+        """
         self.local_processor = processor
         self.engine = engine
         self.serve = serve
@@ -103,12 +133,25 @@ class SocialJev:
         if provider is not None:
             remote = provider.start(str(repo), backend=backend, serve=serve, **kwargs)
             return cls(None, None, serve=serve, remote=remote)
+        if isinstance(repo, Path):
+            repo = repo.expanduser().resolve()
+        else:
+            checkpoint_config = SocialJevConfig.from_pretrained(
+                repo,
+                revision=kwargs.get("revision") or "main",
+                token=kwargs.get("hf_token") if backend == "vllm" else kwargs.get("token"),
+                local_files_only=kwargs.get("local_files_only", False),
+            )
+            kwargs["revision"] = getattr(checkpoint_config, "_commit_hash", None) or kwargs.get(
+                "revision"
+            )
         if backend == "transformers":
             from .transformers import TransformersEngine  # noqa: PLC0415
 
             engine = TransformersEngine(repo, **kwargs)
             tokenizer = engine.tokenizer
         else:
+            repo = str(repo)
             tokenizer = AutoTokenizer.from_pretrained(repo, revision=kwargs.get("revision"))
             if serve:
                 from .vllm.server import Server  # noqa: PLC0415
@@ -149,34 +192,8 @@ class SocialJev:
         calibration_bins: int = 10,
     ) -> EvaluationResult:
         """Score shared or per-row queries with named metrics on selected decisions."""
-        if type(calibration_bins) is not int or calibration_bins < 1:
-            message = "calibration_bins must be a positive integer."
-            raise ValueError(message)
-        named_metrics = get_named_metrics(metrics)
-        requests, labels, selected_metrics = create_eval_requests(
-            data, queries=queries, metric_names=named_metrics
-        )
-        predictions = [prediction for results in self.query(requests) for prediction in results]
-        submitted_queries = [query for request in requests for query in request.queries]
-        probabilities = [
-            [prediction.probabilities[option] for option in query.options]
-            for prediction, query in zip(predictions, submitted_queries, strict=True)
-        ]
-        scores = {}
-        for name, metric in named_metrics.items():
-            # find the submitted queries that requested this metric
-            queries_for_metric = [i for i, names in enumerate(selected_metrics) if name in names]
-            if queries_for_metric:
-                # apply metric to selected queries
-                scores[name] = metric(
-                    [probabilities[i] for i in queries_for_metric],
-                    [labels[i] for i in queries_for_metric],
-                )
-        return EvaluationResult(
-            scores=scores,
-            predictions=predictions,
-            labels=labels,
-            calibration=compute_calibration(probabilities, labels, bins=calibration_bins),
+        return evaluate(
+            self, data=data, queries=queries, metrics=metrics, calibration_bins=calibration_bins
         )
 
     def optimize(
@@ -225,3 +242,64 @@ class SocialJev:
             self.remote.close()
         else:
             self.engine.stop()
+
+    @staticmethod
+    def train(  # noqa: PLR0913 -- public training inputs and output destinations.
+        *,
+        repo: str | Path,
+        revision: str | None = None,
+        trainset: Callable[[], Iterable[Sample]],
+        valset: Callable[[], Iterable[Sample]] | None = None,
+        evals: dict[str, OnlineEval] | None = None,
+        config: TrainConfig,
+        run_dir: str | Path | None = None,
+        final_save_to: str | Path | None = None,
+    ) -> None:
+        """Fine-tune a checkpoint and save the training outputs.
+
+        Training expects the GPUs it uses to be free. If an inference instance
+        is running on those GPUs, close it with `model.stop()` first. Training
+        loads its own model and does not reuse or stop inference instances.
+
+        A Hugging Face checkpoint starts a new optimizer and schedule. A local
+        DCP training checkpoint restores the saved training state so the run
+        can continue.
+
+        For multiple GPUs, launch the calling script with `torchrun`.
+        Each process participates in training; only the main process writes
+        the final Hugging Face export.
+
+        Args:
+            repo: Hugging Face repository name, or a Path to a local Hugging
+                Face model or DCP training checkpoint.
+            revision: Repository revision to load. Applies to Hugging Face
+                repositories.
+            trainset: Callable returning a fresh iterable of labeled Sample
+                objects.
+            valset: Optional callable returning validation samples.
+            evals: Optional named benchmarks evaluated using the current model
+                weights. Each name identifies its results in the logs.
+            config: Training settings, including learning rates, batch sizes,
+                checkpoint frequency and validation/evaluation intervals.
+            run_dir: Directory for logs and resumable checkpoints. Defaults
+                to `artifacts/train-<date>--<time>` when omitted or None.
+            final_save_to: Optional destination for the final BF16 model.
+                A Path saves locally; a string uploads to a Hugging Face
+                repository with private repository creation requested.
+                None skips this export. Resumable checkpoints are still
+                saved in run_dir.
+
+        Returns:
+            None. Outputs are saved before training resources are released.
+        """
+        from .training import Trainer  # noqa: PLC0415 -- optional training dependencies.
+
+        Trainer(
+            config,
+            repo=repo,
+            revision=revision,
+            trainset=trainset,
+            valset=valset,
+            evals=evals,
+            run_dir=run_dir,
+        ).run(final_save_to=final_save_to)
