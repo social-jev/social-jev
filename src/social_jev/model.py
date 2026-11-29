@@ -27,18 +27,32 @@ if TYPE_CHECKING:
 
 
 class SocialJev:
-    """Load a SocialJev model for synchronous or asynchronous inference.
+    """A SocialJev model for classifying documents against candidate answers.
 
-    Args:
-        processor: Checkpoint request preparation and result decoding.
-        engine: Selected execution engine.
-        serve: Whether to launch a vLLM HTTP server.
+    Use `from_pretrained()` to load a model, then `query()` to obtain the
+    selected answer and probabilities for each question. `evaluate()` measures
+    performance against labeled examples, and `optimize()` improves the
+    wording of a question and its candidate answers.
+
+    Training is a separate operation: `SocialJev.train()` loads its own model,
+    saves the requested outputs, and releases its resources when finished.
 
     Examples:
-        >>> model = SocialJev.from_pretrained(repo)  # doctest: +SKIP
-        >>> results = model.query([request])  # doctest: +SKIP
-        >>> results[0][0].choice  # doctest: +SKIP
-        'Transport'
+        Load a model and classify a document:
+
+        >>> from social_jev import Query, Request
+        >>> model = SocialJev.from_pretrained(  # doctest: +SKIP
+        ...     "social-jev/social-jev-0.6B-preview"
+        ... )
+        >>> request = Request(
+        ...     state="The bus network expanded.",
+        ...     queries=[Query(
+        ...         text="Which policy area?",
+        ...         options=["Transport", "Education"],
+        ...     )],
+        ... )
+        >>> results = model.query(request)  # doctest: +SKIP
+        >>> answer = results[0][0].choice  # doctest: +SKIP
         >>> model.stop()  # doctest: +SKIP
     """
 
@@ -50,6 +64,17 @@ class SocialJev:
         serve: bool = False,
         remote: RemoteClient | None = None,
     ):
+        """A model assembled from local components or a remote connection.
+
+        Users normally construct instances through `from_pretrained()`.
+
+        Args:
+            processor: Converts requests into model inputs and scores into
+                answers. None when processing happens on a remote machine.
+            engine: Runs the model locally. None for a remote model.
+            serve: Whether this instance uses a managed vLLM server.
+            remote: Connection to a model running on a remote machine.
+        """
         self.local_processor = processor
         self.engine = engine
         self.serve = serve
@@ -228,7 +253,41 @@ class SocialJev:
         run_dir: str | Path | None = None,
         final_save_to: str | Path | None = None,
     ) -> None:
-        """Train from a checkpoint and save the requested outputs."""
+        """Fine-tune a checkpoint and save the training outputs.
+
+        Training expects the GPUs it uses to be free. If an inference instance
+        is running on those GPUs, close it with `model.stop()` first. Training
+        loads its own model and does not reuse or stop inference instances.
+
+        A Hugging Face checkpoint starts a new optimizer and schedule. A local
+        DCP training checkpoint restores the saved training state so the run
+        can continue.
+
+        For multiple GPUs, launch the calling script with `torchrun`.
+        Each process participates in training; only the main process writes
+        the final Hugging Face export.
+
+        Args:
+            repo: Hugging Face repository name, or a Path to a local Hugging
+                Face model or DCP training checkpoint.
+            revision: Repository revision to load. Applies to Hugging Face
+                repositories.
+            trainset: Callable returning a fresh iterable of labeled Sample
+                objects.
+            valset: Optional callable returning validation samples.
+            config: Training settings, including learning rates, batch sizes,
+                checkpoint frequency and online evaluations.
+            run_dir: Directory for logs and resumable checkpoints. Defaults
+                to `artifacts/train-<date>--<time>` when omitted or None.
+            final_save_to: Optional destination for the final BF16 model.
+                A Path saves locally; a string uploads to a Hugging Face
+                repository with private repository creation requested.
+                None skips this export. Resumable checkpoints are still
+                saved in run_dir.
+
+        Returns:
+            None. Outputs are saved before training resources are released.
+        """
         from .training import Trainer  # noqa: PLC0415 -- optional training dependencies.
 
         Trainer(

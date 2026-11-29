@@ -36,7 +36,28 @@ def autocast(device, compute_dtype, *, distributed):
 
 
 class Validation(TitanValidator):
-    """Run distributed validation and aggregate losses over real queries."""
+    """Validation-loss measurement during training.
+
+    Reads the validation dataset without updating model weights and reports
+    the mean loss per query. Uses the same loss function as training.
+    When samples include reporting metadata, also reports losses for those
+    categories.
+
+    Works with one training process or several. With several processes,
+    each handles a different portion of the dataset, and their totals are
+    combined before reporting the mean.
+
+    The trainer calls `should_validate()` to check whether a measurement
+    is due, then `validate()` to perform it. Measurements happen before
+    training, at the configured interval, and at completion, without
+    repeating a measurement at the same step.
+
+    Attributes:
+        valset: Callable supplying a fresh pass over the validation samples.
+        loss: Function calculating one loss value per query.
+        interval: Number of training updates between measurements.
+        last_step: Most recent step measured, or None before the first pass.
+    """
 
     def __init__(  # noqa: PLR0913 -- torch titan validator interface.
         self,
@@ -143,7 +164,11 @@ class Validation(TitanValidator):
             )
             while True:
                 batch = batches.next()
+                # remember whether this process had data before inserting a placeholder;
+                # placeholder predictions must not contribute to losses or benchmark scores
                 exhausted = batch is None
+                # sharded models communicate during each forward call, so processes that
+                # finish early must keep participating until every process has finished
                 batch = self.if_exhausted_fill_placeholder(batch)
                 if batch is None:
                     break
@@ -188,6 +213,8 @@ class Evaluation(Validation):
         index = 0
         for request in self.requests:
             sample = Sample.from_request(request)
+            # packing and splitting across processes can change prediction order;
+            # these positions match predictions to the original labels afterward
             sample.query_ids = list(range(index, index + len(request.queries)))
             index += len(request.queries)
             yield sample

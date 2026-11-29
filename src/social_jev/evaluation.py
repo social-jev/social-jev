@@ -22,7 +22,34 @@ from .types import (
 
 @dataclass(kw_only=True)
 class OnlineEval:
-    """Evaluate a reusable dataset or factory with the same inputs as evaluate()."""
+    """A benchmark evaluated periodically during training.
+
+    Describes the examples, questions and metrics for one benchmark.
+    Constructing this object does not run the model. Add it to
+    `TrainConfig.evaluations`; the trainer evaluates it using the current
+    model weights before training, at `eval_steps` intervals, and at the end.
+
+    The data and metrics follow the same conventions as
+    `SocialJev.evaluate()`.
+
+    Args:
+        data: Reusable collection of labeled rows, or a callable returning a
+            fresh collection for each evaluation. Each row contains `state`
+            and `label`. If `queries` is omitted, rows also contain `query`
+            and `options`.
+        queries: Questions shared by all rows. Omit this when each row
+            supplies its own question and options.
+        metrics: A metric function, a list of functions, or a dictionary
+            mapping metric names to functions. Defaults to accuracy.
+        calibration_bins: Number of confidence ranges used to compare the
+            model's confidence with its correctness. Defaults to 10.
+
+    Examples:
+        >>> benchmark = OnlineEval(  # doctest: +SKIP
+        ...     data=examples,
+        ...     metrics={"accuracy": accuracy},
+        ... )
+    """
 
     data: Iterable[dict] | Callable[[], Iterable[dict]]
     queries: Query | list[Query] | None = None
@@ -57,7 +84,6 @@ def get_named_metrics(metrics: Metrics) -> dict[str, Metric]:
     return named_metrics
 
 
-# Keep setup checks together so request construction stays readable.
 def validate_eval_setup(rows, queries, metric_names) -> None:  # noqa: C901
     """Reject ambiguous inputs, invalid labels, and unknown metric selections."""
     has_metrics = ["metrics" in row for row in rows]
@@ -77,23 +103,19 @@ def validate_eval_setup(rows, queries, metric_names) -> None:  # noqa: C901
             options = [query.options for query in queries]
 
         labels = [row["label"]] if len(options) == 1 else row["label"]
-        # each query needs one label
         if len(labels) != len(options):
             msg = "Provide one label per query, in query order."
             raise ValueError(msg)
         for label, query_options in zip(labels, options, strict=True):
             if isinstance(label, int):
-                # the label must point to an available option
                 if not 0 <= label < len(query_options):
                     msg = "Integer labels must be valid zero-based option indices."
                     raise ValueError(msg)
-            # a list label needs one value for each option
             elif len(label) != len(query_options):
                 msg = "Vector labels need one value per option."
                 raise ValueError(msg)
 
         unknown = set(row.get("metrics", metric_names)) - set(metric_names)
-        # each named metric must have a supplied function
         if unknown:
             msg = f"Unknown metrics: {sorted(unknown)}"
             raise ValueError(msg)

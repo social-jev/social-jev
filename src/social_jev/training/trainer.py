@@ -476,7 +476,8 @@ class Trainer:
         )
         environment = {}
         if "LOCAL_RANK" not in os.environ:
-            # give a direct single-device call the same process settings as torchrun
+            # torchtitan expects torchrun's process settings even with one GPU;
+            # supply them temporarily when the caller starts training directly
             with socket.socket() as server:
                 server.bind(("127.0.0.1", 0))
                 port = str(server.getsockname()[1])
@@ -511,6 +512,8 @@ class Trainer:
                 ):
                     trainer.validator.validate(trainer.model_parts, trainer.step)
                 if final_save_to is not None:
+                    # collecting sharded weights requires every process to participate;
+                    # only the main process receives the complete model for saving
                     trained = trainer.model_parts[0].to_hf(trainer.tokenizer.tokenizer)
                     if trained is not None:
                         if isinstance(final_save_to, Path):
