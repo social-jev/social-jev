@@ -344,17 +344,28 @@ class TitanTrainer(TorchTitanTrainer):
             self.metrics_processor.log(self.step, mean, maximum, float(norm.item()), extras)
 
     @classmethod
-    def from_checkpoint(  # noqa: PLR0913 -- training inputs and output directory.
+    def from_checkpoint(  # noqa: PLR0913, PLR0917 -- training inputs and output directory.
         cls,
         checkpoint,
         config: TrainConfig,
         trainset,
         valset,
-        run_dir,
-        *,
         evals: dict[str, OnlineEval],
+        run_dir,
     ):
-        """Build TorchTitan with the source checkpoint and two learning rates."""
+        """Build the training runtime for the supplied checkpoint and datasets.
+
+        Args:
+            checkpoint: Local model or training checkpoint directory.
+            config: Training settings, including validation and evaluation intervals.
+            trainset: Callable supplying training samples.
+            valset: Optional callable supplying validation samples.
+            evals: Named benchmarks evaluated during training.
+            run_dir: Directory for training logs and checkpoints.
+
+        Returns:
+            A configured TorchTitan trainer, ready to load its checkpoint.
+        """
         world_size = (
             dist.get_world_size()
             if dist.is_initialized()
@@ -511,8 +522,8 @@ class Trainer:
                     self.config,
                     self.trainset,
                     self.valset,
+                    self.evals,
                     self.run_dir,
-                    evals=self.evals,
                 )
                 trainer.checkpointer.load()
                 if final_save_to is None and dist.get_rank() == 0:

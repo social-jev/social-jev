@@ -186,7 +186,7 @@ def test_training_enables_benchmarks_without_a_validation_set(monkeypatch, tmp_p
     monkeypatch.setattr(TitanTrainer.Config, "build", lambda self: self)
     evals = {"benchmark": benchmark(1)}
     config = TrainConfig(steps=4, eval_steps=None)
-    titan = TitanTrainer.from_checkpoint(tmp_path, config, list, None, "run", evals=evals)
+    titan = TitanTrainer.from_checkpoint(tmp_path, config, list, None, evals, "run")
     assert titan.validator.is_enabled
     assert titan.validator.evals == evals
     assert titan.validator.eval_steps is None

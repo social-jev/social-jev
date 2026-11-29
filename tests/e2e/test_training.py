@@ -235,7 +235,7 @@ def test_run_validates_before_training_and_once_at_end(checkpoint, monkeypatch):
     )
     assert events == [("load", 2), ("validate", 2), ("train", 2), ("validate", 3), ("close", 3)]
     assert trained is None
-    assert "benchmark" in build_trainer.call_args.kwargs["evals"]
+    assert "benchmark" in build_trainer.call_args.args[4]
 
 
 @pytest.mark.parametrize(("shards", "replicas"), [(1, 4), (2, 2), (4, 1)])
@@ -247,8 +247,8 @@ def test_training_configures_replication_and_checkpoints(tmp_path, monkeypatch, 
         TrainConfig(steps=100, data_parallel_shard_degree=shards, checkpoint_steps=25),
         source,
         None,
+        {},
         tmp_path / "run",
-        evals={},
     )
     assert config.parallelism.data_parallel_replicate_degree == replicas
     assert config.parallelism.data_parallel_shard_degree == shards
@@ -278,8 +278,8 @@ def test_default_run_directory_keeps_checkpointing_enabled(monkeypatch):
         trainer.config,
         source,
         None,
+        trainer.evals,
         trainer.run_dir,
-        evals=trainer.evals,
     )
     assert config.run_dir == "artifacts/train-%Y-%m-%d--%H-%M"
     assert config.checkpoint.enable
@@ -377,7 +377,7 @@ def test_final_checkpoint_retains_optimizer_state(checkpoint, tmp_path, monkeypa
 
     monkeypatch.setattr(TitanTrainer.Config, "build", lambda self: self)
     config = TitanTrainer.from_checkpoint(
-        tmp_path, TrainConfig(steps=2, checkpoint_steps=2), source, None, tmp_path / "run", evals={}
+        tmp_path, TrainConfig(steps=2, checkpoint_steps=2), source, None, {}, tmp_path / "run"
     )
     torch.distributed.init_process_group(
         "gloo", init_method=(tmp_path / "rendezvous").as_uri(), rank=0, world_size=1
@@ -482,7 +482,7 @@ def test_final_checkpoint_retains_optimizer_state(checkpoint, tmp_path, monkeypa
 def test_training_initializes_from_hf_weights(checkpoint, tmp_path, monkeypatch):
     monkeypatch.setattr(TitanTrainer.Config, "build", lambda self: self)
     config = TitanTrainer.from_checkpoint(
-        checkpoint, TrainConfig(steps=1), source, None, tmp_path / "run", evals={}
+        checkpoint, TrainConfig(steps=1), source, None, {}, tmp_path / "run"
     )
     torch.distributed.init_process_group(
         "gloo", init_method=(tmp_path / "rendezvous").as_uri(), rank=0, world_size=1
