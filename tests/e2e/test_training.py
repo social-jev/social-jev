@@ -17,6 +17,7 @@ from torch.distributed import checkpoint as dcp
 
 from social_jev import SocialJev
 from social_jev.data import Sample, SampleStep, TokenizedSample, packed_batches
+from social_jev.evaluation import OnlineEval
 
 pytest.importorskip("torchtitan")
 pytest.importorskip("triton")
@@ -216,7 +217,8 @@ def test_run_validates_before_training_and_once_at_end(checkpoint, monkeypatch):
         tokenizer=SimpleNamespace(tokenizer=None),
         close=lambda: events.append(("close", 3)),
     )
-    monkeypatch.setattr(TitanTrainer, "from_checkpoint", lambda *_args: trainer)
+    build_trainer = Mock(return_value=trainer)
+    monkeypatch.setattr(TitanTrainer, "from_checkpoint", build_trainer)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
@@ -226,12 +228,14 @@ def test_run_validates_before_training_and_once_at_end(checkpoint, monkeypatch):
         revision=None,
         trainset=source,
         valset=source,
+        evals={"benchmark": OnlineEval(data=[])},
         config=TrainConfig(steps=3),
         run_dir=None,
         final_save_to=None,
     )
     assert events == [("load", 2), ("validate", 2), ("train", 2), ("validate", 3), ("close", 3)]
     assert trained is None
+    assert "benchmark" in build_trainer.call_args.args[4]
 
 
 @pytest.mark.parametrize(("shards", "replicas"), [(1, 4), (2, 2), (4, 1)])
@@ -243,6 +247,7 @@ def test_training_configures_replication_and_checkpoints(tmp_path, monkeypatch, 
         TrainConfig(steps=100, data_parallel_shard_degree=shards, checkpoint_steps=25),
         source,
         None,
+        {},
         tmp_path / "run",
     )
     assert config.parallelism.data_parallel_replicate_degree == replicas
@@ -269,7 +274,12 @@ def test_default_run_directory_keeps_checkpointing_enabled(monkeypatch):
     monkeypatch.setattr(TitanTrainer.Config, "build", lambda self: self)
     trainer = Trainer(TrainConfig(steps=3, checkpoint_steps=1), repo="org/model", trainset=source)
     config = TitanTrainer.from_checkpoint(
-        Path("checkpoint").resolve(), trainer.config, source, None, trainer.run_dir
+        Path("checkpoint").resolve(),
+        trainer.config,
+        source,
+        None,
+        trainer.evals,
+        trainer.run_dir,
     )
     assert config.run_dir == "artifacts/train-%Y-%m-%d--%H-%M"
     assert config.checkpoint.enable
@@ -319,7 +329,7 @@ def test_training_saves_requested_destination_and_cleans_up(tmp_path, monkeypatc
         tokenizer=SimpleNamespace(tokenizer=object()),
         close=Mock(),
     )
-    monkeypatch.setattr(TitanTrainer, "from_checkpoint", lambda *_args: trainer)
+    monkeypatch.setattr(TitanTrainer, "from_checkpoint", lambda *_args, **_kwargs: trainer)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
@@ -367,7 +377,7 @@ def test_final_checkpoint_retains_optimizer_state(checkpoint, tmp_path, monkeypa
 
     monkeypatch.setattr(TitanTrainer.Config, "build", lambda self: self)
     config = TitanTrainer.from_checkpoint(
-        tmp_path, TrainConfig(steps=2, checkpoint_steps=2), source, None, tmp_path / "run"
+        tmp_path, TrainConfig(steps=2, checkpoint_steps=2), source, None, {}, tmp_path / "run"
     )
     torch.distributed.init_process_group(
         "gloo", init_method=(tmp_path / "rendezvous").as_uri(), rank=0, world_size=1
@@ -472,7 +482,7 @@ def test_final_checkpoint_retains_optimizer_state(checkpoint, tmp_path, monkeypa
 def test_training_initializes_from_hf_weights(checkpoint, tmp_path, monkeypatch):
     monkeypatch.setattr(TitanTrainer.Config, "build", lambda self: self)
     config = TitanTrainer.from_checkpoint(
-        checkpoint, TrainConfig(steps=1), source, None, tmp_path / "run"
+        checkpoint, TrainConfig(steps=1), source, None, {}, tmp_path / "run"
     )
     torch.distributed.init_process_group(
         "gloo", init_method=(tmp_path / "rendezvous").as_uri(), rank=0, world_size=1

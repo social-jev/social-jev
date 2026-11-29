@@ -68,7 +68,7 @@ def orchestrator(tokenizer, evaluation, metrics, *, valset=None, group=None):
         valset=valset,
         loss_function=CrossEntropy(),
         val_steps=2,
-        evaluations={"benchmark": evaluation},
+        evals={"benchmark": evaluation},
         eval_steps=3,
         total_steps=5,
     ).build(
@@ -184,10 +184,11 @@ def test_online_evaluation_partitions_data_and_excludes_placeholder_scores(
 
 def test_training_enables_benchmarks_without_a_validation_set(monkeypatch, tmp_path):
     monkeypatch.setattr(TitanTrainer.Config, "build", lambda self: self)
-    config = TrainConfig(steps=4, evaluations={"benchmark": benchmark(1)}, eval_steps=None)
-    titan = TitanTrainer.from_checkpoint(tmp_path, config, list, None, "run")
+    evals = {"benchmark": benchmark(1)}
+    config = TrainConfig(steps=4, eval_steps=None)
+    titan = TitanTrainer.from_checkpoint(tmp_path, config, list, None, evals, "run")
     assert titan.validator.is_enabled
-    assert titan.validator.evaluations == config.evaluations
+    assert titan.validator.evals == evals
     assert titan.validator.eval_steps is None
 
 
