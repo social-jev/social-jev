@@ -24,11 +24,9 @@ from .types import (
 class OnlineEval:
     """A benchmark evaluated periodically during training.
 
-    Describes the examples, questions and metrics for one benchmark.
-    Constructing this object does not run the model. Pass named instances
-    through `SocialJev.train(evals=...)`; the trainer evaluates each benchmark
-    with the current weights before training, at `eval_steps` intervals,
-    and at the end.
+    Pass named instances through `SocialJev.train(evals=...)`. The trainer
+    evaluates each benchmark with the current model weights before training,
+    at `eval_steps` intervals, and at the end.
 
     The data and metrics follow the same conventions as
     `SocialJev.evaluate()`.
