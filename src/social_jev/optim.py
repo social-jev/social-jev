@@ -4,18 +4,13 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
 from importlib.util import find_spec
-from typing import TYPE_CHECKING
 
 from async_gepa import EvaluationBatch
 from async_gepa.strategies.scheduling import ContinuousRollouts
 from pydantic import ValidationInfo, field_validator
 
 from .types import Query, Request
-
-if TYPE_CHECKING:
-    from async_gepa import GEPAResult
 
 DEFAULT_REFLECTION_MODEL = "openrouter/z-ai/glm-5.3-flash"
 
@@ -58,14 +53,6 @@ Current query and ordered options:
 Evaluation feedback:
 <side_info>
 """
-
-
-@dataclass(frozen=True)
-class OptimizationResult:
-    """The winning query and the original GEPA optimization result."""
-
-    query: Query
-    result: GEPAResult
 
 
 class ReflectedQuery(Query):

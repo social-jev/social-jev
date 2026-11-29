@@ -7,7 +7,7 @@ from unittest.mock import Mock
 import httpx
 import pytest
 
-from social_jev import Query, Request, Result, SocialJev
+from social_jev import Query, QueryResult, Request, SocialJev
 from social_jev.integrations import VastAI, vast
 
 
@@ -25,7 +25,7 @@ def test_vast_runs_queries_and_destroys_rental(monkeypatch, backend, serve):
 
     def predict(requests):
         return [
-            [Result(choice=request.state, probabilities={request.state: 1.0})]
+            [QueryResult(choice=request.state, probabilities={request.state: 1.0})]
             for request in requests
         ]
 

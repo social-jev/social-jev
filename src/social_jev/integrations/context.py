@@ -8,15 +8,15 @@ from typing import TYPE_CHECKING, Any, Protocol, Self
 if TYPE_CHECKING:
     from types import TracebackType
 
-    from ..types import Request, Result
+    from ..types import QueryResult, Request
 
 
 class RemoteClient(Protocol):
     """Send complete queries to rented compute."""
 
-    def submit(self, requests: Request | list[Request]) -> list[list[Result]]: ...
+    def submit(self, requests: Request | list[Request]) -> list[list[QueryResult]]: ...
 
-    async def asubmit(self, requests: Request | list[Request]) -> list[list[Result]]: ...
+    async def asubmit(self, requests: Request | list[Request]) -> list[list[QueryResult]]: ...
 
     def close(self) -> None: ...
 

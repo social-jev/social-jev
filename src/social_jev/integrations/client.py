@@ -6,12 +6,12 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import TypeAdapter
 
-from ..types import Request, Result
+from ..types import QueryResult, Request
 
 if TYPE_CHECKING:
     from contextlib import ExitStack
 
-RESULTS = TypeAdapter(list[list[Result]])
+RESULTS = TypeAdapter(list[list[QueryResult]])
 
 
 class HttpClient:
@@ -23,11 +23,11 @@ class HttpClient:
         self.session = session
         self.backend = backend
 
-    def submit(self, requests: Request | list[Request]) -> list[list[Result]]:
+    def submit(self, requests: Request | list[Request]) -> list[list[QueryResult]]:
         response = self.http.post("/query", json=request_payload(requests))
         return RESULTS.validate_json(response.raise_for_status().content)
 
-    async def asubmit(self, requests: Request | list[Request]) -> list[list[Result]]:
+    async def asubmit(self, requests: Request | list[Request]) -> list[list[QueryResult]]:
         if self.backend == "transformers":
             message = "aquery requires backend='vllm'"
             raise RuntimeError(message)

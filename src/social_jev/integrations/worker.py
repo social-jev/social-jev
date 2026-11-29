@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 import uvicorn  # ty: ignore[unresolved-import] -- Optional compute dependency.
 from fastapi import FastAPI  # ty: ignore[unresolved-import] -- Optional compute dependency.
 
-from social_jev import Request, Result, SocialJev
+from social_jev import QueryResult, Request, SocialJev
 
 
 def create_app(repo: str, *, backend: str, serve: bool, settings: dict):  # noqa: C901
@@ -32,13 +32,13 @@ def create_app(repo: str, *, backend: str, serve: bool, settings: dict):  # noqa
 
     if backend == "transformers":
 
-        @app.post("/query", response_model=list[list[Result]])
+        @app.post("/query", response_model=list[list[QueryResult]])
         def query(requests: list[Request]):
             return model.query(requests)
 
     else:
 
-        @app.post("/query", response_model=list[list[Result]])
+        @app.post("/query", response_model=list[list[QueryResult]])
         async def query(requests: list[Request]):
             return await model.aquery(requests)
 

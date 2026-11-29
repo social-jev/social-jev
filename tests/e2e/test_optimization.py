@@ -5,7 +5,7 @@ from importlib.util import find_spec
 
 import pytest
 
-from social_jev import Query, Result, SocialJev
+from social_jev import OptimizationResult, Query, QueryResult, SocialJev
 from social_jev.metrics import f1
 
 
@@ -20,7 +20,7 @@ class ParityModel(SocialJev):
             predicted = label if query.text == "improved" else 1 - label
             choice = query.options[predicted]
             probabilities = {option: float(option == choice) for option in reversed(query.options)}
-            rows.append([Result(choice=choice, probabilities=probabilities)])
+            rows.append([QueryResult(choice=choice, probabilities=probabilities)])
         return rows
 
     async def aquery(self, requests):
@@ -139,6 +139,7 @@ def test_optimization_returns_the_winning_query_and_scores(monkeypatch, continuo
         **kwargs,
     )
 
+    assert isinstance(optimization, OptimizationResult)
     assert optimization.query == improved
     assert optimization.result.val_aggregate_scores == [0.0, 1.0]
     assert optimization.result.total_metric_calls == 8

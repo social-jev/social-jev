@@ -80,7 +80,7 @@ When loading a model directly through Transformers, the corresponding constructo
 
 ## Results
 
-Each query produces a typed `Result` with two attributes:
+Each query produces a typed `QueryResult` with two attributes:
 
 - **`choice`**: the supplied option with the highest probability.
 - **`probabilities`**: a mapping from each supplied option to its probability.

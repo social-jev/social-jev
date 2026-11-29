@@ -36,7 +36,7 @@ def test_release_docs_and_wheel_keep_tooling_separate(tmp_path):
     assert "Processor" not in reference
     assert "VLLM_BATCH_INVARIANT" in reference
     assert "Additional backend arguments" in reference
-    for name in ("SocialJev", "Request", "Query", "Result"):
+    for name in ("SocialJev", "Request", "Query", "QueryResult"):
         assert name in reference
     assert (site / "search/search_index.json").is_file()
     subprocess.run(["uv", "build", "--wheel", "--out-dir", str(tmp_path)], cwd=root, check=True)

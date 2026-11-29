@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from contextvars import Token
     from types import TracebackType
 
-    from ..types import Request, Result
+    from ..types import QueryResult, Request
     from .context import Provider
 
 
@@ -29,10 +29,10 @@ class ModalClient:
         self.in_flight = 0
         self.warned_about_overlap = False
 
-    def submit(self, requests: Request | list[Request]) -> list[list[Result]]:
+    def submit(self, requests: Request | list[Request]) -> list[list[QueryResult]]:
         return self.worker.run_query.remote(requests)
 
-    async def asubmit(self, requests: Request | list[Request]) -> list[list[Result]]:
+    async def asubmit(self, requests: Request | list[Request]) -> list[list[QueryResult]]:
         if self.backend == "transformers":
             message = "aquery requires backend='vllm'"
             raise RuntimeError(message)

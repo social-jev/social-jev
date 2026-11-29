@@ -3,7 +3,7 @@
 import pytest
 from datasets import Dataset
 
-from social_jev import Query, Result, SocialJev
+from social_jev import Query, QueryResult, SocialJev
 from social_jev.evaluation import compute_calibration
 from social_jev.metrics import accuracy, f1
 
@@ -18,7 +18,7 @@ class EvaluationModel(SocialJev):
         self.calls.append(requests)
         return [
             [
-                Result(
+                QueryResult(
                     choice=query.options[int(request.state)],
                     # Reverse insertion order to test query-option alignment.
                     probabilities={
