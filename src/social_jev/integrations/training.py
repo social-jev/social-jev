@@ -7,15 +7,15 @@ import torch
 from torch.distributed.launcher.api import LaunchConfig, elastic_launch
 
 
-def train_rank(payload: bytes) -> None:
+def train_on_rank(pickled_training_arguments: bytes) -> None:
     """Run the existing training entry point on one GPU."""
     from social_jev import SocialJev  # noqa: PLC0415 -- import inside the spawned rank.
 
     # spawned processes have no active remote-provider context
-    SocialJev.train(**cloudpickle.loads(payload))
+    SocialJev.train(**cloudpickle.loads(pickled_training_arguments))
 
 
-def launch_training(payload: bytes) -> None:
+def with_torchrun_run_training(pickled_training_arguments: bytes) -> None:
     """Wait for training to finish across the rented machine's GPUs."""
     config = LaunchConfig(
         min_nodes=1,
@@ -27,8 +27,8 @@ def launch_training(payload: bytes) -> None:
         start_method="spawn",
         max_restarts=0,
     )
-    elastic_launch(config, train_rank)(payload)
+    elastic_launch(config, train_on_rank)(pickled_training_arguments)
 
 
 if __name__ == "__main__":
-    launch_training(sys.stdin.buffer.read())
+    with_torchrun_run_training(sys.stdin.buffer.read())

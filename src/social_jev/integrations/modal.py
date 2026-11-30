@@ -8,7 +8,7 @@ from importlib.metadata import version
 from typing import TYPE_CHECKING, Any, Self, cast
 from warnings import warn
 
-from .context import active_provider
+from .context import active_provider, print_training_connection_info
 
 if TYPE_CHECKING:
     from contextvars import Token
@@ -104,31 +104,41 @@ class Modal:
         if self.context_token is None or self.session is not None:
             message = "Start training in a Modal context without active inference"
             raise RuntimeError(message)
-        payload = cloudpickle.dumps(kwargs)
+        pickled_training_arguments = cloudpickle.dumps(kwargs)
         options = cast("dict[str, Any]", self.options.copy())
         options.pop("max_inputs")
         options["retries"] = 0
         if "image" not in options:
             python_version = f"{sys.version_info.major}.{sys.version_info.minor}"
-            options["image"] = modal.Image.debian_slim(python_version=python_version).pip_install(
+            options["image"] = modal.Image.debian_slim(
+                python_version=python_version
+            ).uv_pip_install(
                 f"social-jev[train]=={version('social-jev')}",
                 f"cloudpickle=={version('cloudpickle')}",
             )
         volumes = options.get("volumes", {})
         app = modal.App("social-jev-training")
 
-        def run_training(payload):
-            from social_jev.integrations.training import launch_training  # noqa: PLC0415
+        def train_and_commit_volumes(pickled_training_arguments):
+            from social_jev.integrations.training import with_torchrun_run_training  # noqa: PLC0415
 
             try:
-                launch_training(payload)
+                with_torchrun_run_training(pickled_training_arguments)
             finally:
                 for volume in volumes.values():
                     volume.commit()
 
-        remote = app.function(serialized=True, include_source=False, **options)(run_training)
-        with modal.enable_output(), app.run():
-            remote.remote(payload)
+        training_function = app.function(serialized=True, include_source=False, **options)(
+            train_and_commit_volumes
+        )
+        with modal.enable_output(), app.run(detach=True):
+            training_call = training_function.spawn(pickled_training_arguments)
+            print_training_connection_info(
+                job_id=training_call.object_id,
+                watch_command=f"uv run modal app logs {app.app_id} --follow",
+                dashboard_url=app.get_dashboard_url(),
+            )
+            training_call.get()
 
     def start(self, repo: str, *, backend: str, serve: bool, **settings: Any) -> ModalClient:
         """Start one worker and wait for the checkpoint to load."""

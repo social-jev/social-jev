@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import shlex
 import subprocess
-from contextlib import ExitStack
+import sys
+from contextlib import ExitStack, suppress
 from importlib.metadata import version
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -14,13 +16,21 @@ from time import monotonic, sleep
 from typing import TYPE_CHECKING, Any, Self
 
 from .client import HttpClient
-from .context import DEFAULT_IMAGE, active_provider
+from .context import (
+    DEFAULT_IMAGE,
+    active_provider,
+    print_training_connection_info,
+    write_temporary_pickled_arguments,
+)
 
 if TYPE_CHECKING:
     from contextvars import Token
     from types import TracebackType
 
     from .context import Provider
+
+
+SSH_CONNECTION_ERROR = 255
 
 
 class VastAI:
@@ -86,8 +96,11 @@ class VastAI:
             self.session = None
 
     def train(self, **kwargs) -> None:
-        """Rent one machine and run training through its private SSH connection."""
-        import cloudpickle  # noqa: PLC0415  # ty: ignore[unresolved-import] -- optional compute dependency.
+        """Watch detached training; the rental stops remotely after training exits.
+
+        The stopped rental retains files and incurs storage charges until destroyed.
+        Dataset factories execute remotely; imported dependencies belong in the image.
+        """
         from vastai import (  # noqa: PLC0415  # ty: ignore[unresolved-import] -- optional provider SDK.
             VastAI as VastSDK,
         )
@@ -95,10 +108,9 @@ class VastAI:
         if self.context_token is None or self.session is not None:
             message = "Start training in a VastAI context without active inference"
             raise RuntimeError(message)
-        payload = cloudpickle.dumps(kwargs)
         vast = VastSDK()
         offer = self.select_offer(vast)
-        with ExitStack() as session:
+        with write_temporary_pickled_arguments(kwargs) as arguments_path, ExitStack() as setup:
             rental = vast.create_instance(
                 id=offer["id"],
                 ssh=True,
@@ -106,40 +118,109 @@ class VastAI:
                 **self.rental_options,
             )
             instance_id = rental["new_contract"]
-            session.callback(destroy_instance, vast, instance_id)
+            setup.callback(destroy_instance, vast, instance_id)
             host, port = wait_for_ssh(vast, instance_id, monotonic() + 600)
-            install = shlex.join(
+            ssh = [
+                "ssh",
+                "-T",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "StrictHostKeyChecking=yes",
+                "-o",
+                "ConnectTimeout=10",
+                "-a",
+                "-p",
+                str(port),
+                "--",
+                f"root@{host}",
+            ]
+            install_command = shlex.join(
                 [
-                    "/tmp/socialjev/bin/pip",
+                    "uv",
+                    "pip",
                     "install",
+                    "--python",
+                    "/tmp/socialjev/bin/python",
                     f"social-jev[train]=={version('social-jev')}",
                     f"cloudpickle=={version('cloudpickle')}",
+                    f"vastai=={version('vastai')}",
                 ]
             )
-            command = (
-                f"python -m venv --system-site-packages /tmp/socialjev && {install} && "
-                "exec /tmp/socialjev/bin/python -m social_jev.integrations.training"
+            setup_command = (
+                'test -n "$CONTAINER_ID" && test -n "$CONTAINER_API_KEY" && '
+                "python -m pip install uv >&2 && "
+                "uv venv --system-site-packages /tmp/socialjev >&2 && "
+                f"{install_command} >&2 && mktemp -d /tmp/socialjev-job.XXXXXXXX"
             )
-            subprocess.run(
-                [
-                    "ssh",
-                    "-T",
-                    "-o",
-                    "BatchMode=yes",
-                    "-o",
-                    "StrictHostKeyChecking=yes",
-                    "-o",
-                    "ConnectTimeout=10",
-                    "-a",
-                    "-p",
-                    str(port),
-                    "--",
-                    f"root@{host}",
-                    command,
-                ],
-                input=payload,
+            job_directory = subprocess.run(
+                [*ssh, setup_command],
                 check=True,
+                stdout=subprocess.PIPE,
+                text=True,
+            ).stdout.strip()
+            quoted_directory = shlex.quote(job_directory)
+            with arguments_path.open("rb") as arguments:
+                subprocess.run(
+                    [*ssh, f"cat > {quoted_directory}/arguments.pkl"],
+                    stdin=arguments,
+                    check=True,
+                )
+            training_command = shlex.join(
+                [
+                    "/tmp/socialjev/bin/python",
+                    "-u",
+                    "-c",
+                    (
+                        "from social_jev.integrations.vast import train_and_stop_instance; "
+                        "import sys; train_and_stop_instance(sys.argv[1])"
+                    ),
+                    job_directory,
+                ]
             )
+            watch_command = shlex.join(
+                [
+                    "/tmp/socialjev/bin/python",
+                    "-u",
+                    "-c",
+                    (
+                        "from social_jev.integrations.vast import watch_training; "
+                        "import sys; watch_training(sys.argv[1])"
+                    ),
+                    job_directory,
+                ]
+            )
+            print_training_connection_info(
+                job_id=str(instance_id),
+                watch_command=shlex.join(
+                    [
+                        *ssh,
+                        f"tail -n 100 -F {quoted_directory}/console.log",
+                    ]
+                ),
+            )
+            # submission may succeed even if its SSH response is lost
+            setup.pop_all()
+            result = subprocess.run(
+                [
+                    *ssh,
+                    (
+                        f": > {quoted_directory}/console.log; "
+                        f"nohup {training_command} >> {quoted_directory}/console.log "
+                        f"2>&1 < /dev/null & exec {watch_command}"
+                    ),
+                ],
+                check=False,
+            )
+            if result.returncode != SSH_CONNECTION_ERROR:
+                # stopping the instance can close this acknowledgement connection
+                with suppress(subprocess.TimeoutExpired, OSError):
+                    subprocess.run(
+                        [*ssh, f"touch {quoted_directory}/completion-observed"],
+                        check=False,
+                        timeout=5,
+                    )
+            result.check_returncode()
 
     def start(self, repo: str, *, backend: str, serve: bool, **settings: Any) -> HttpClient:
         """Rent one instance and wait for its SocialJev worker to load."""
@@ -328,3 +409,47 @@ def stop_ssh(worker: subprocess.Popen) -> None:
         except subprocess.TimeoutExpired:
             worker.kill()
             worker.wait()
+
+
+def train_and_stop_instance(job_directory: str) -> None:
+    """Training supervised on the rental, independent of the SSH watcher."""
+    from vastai import (  # noqa: PLC0415  # ty: ignore[unresolved-import] -- optional provider SDK.
+        VastAI as VastSDK,
+    )
+
+    directory = Path(job_directory)
+    vast = VastSDK(api_key=os.environ["CONTAINER_API_KEY"])
+    instance_id = int(os.environ["CONTAINER_ID"])
+    try:
+        with (directory / "arguments.pkl").open("rb") as arguments:
+            result = subprocess.run(
+                [sys.executable, "-m", "social_jev.integrations.training"],
+                stdin=arguments,
+                check=False,
+            )
+        # publish the complete status atomically so the watcher cannot read an empty file
+        status = directory / "exit-code.tmp"
+        status.write_text(str(result.returncode))
+        status.replace(directory / "exit-code")
+        # training has exited; give the watcher time to report that before SSH stops
+        for _ in range(10):
+            if (directory / "completion-observed").exists():
+                break
+            sleep(1)
+    finally:
+        response = vast.stop_instance(id=instance_id)
+        if not response["success"]:
+            message = f"Could not stop Vast.ai instance {instance_id}; check the Vast.ai console"
+            raise RuntimeError(message)
+
+
+def watch_training(job_directory: str) -> None:
+    """Stream the detached training log and exit with the training process's status."""
+    directory = Path(job_directory)
+    status = directory / "exit-code"
+    with (directory / "console.log").open() as log:
+        while not status.exists():
+            print(log.read(), end="", flush=True)
+            sleep(0.5)
+        print(log.read(), end="", flush=True)
+    raise SystemExit(int(status.read_text()))

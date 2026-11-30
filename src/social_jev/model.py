@@ -274,7 +274,10 @@ class SocialJev:
             revision: Repository revision to load. Applies to Hugging Face
                 repositories.
             trainset: Callable returning a fresh iterable of labeled Sample
-                objects.
+                objects. For remote training, load the dataset inside this callable
+                so fetching happens on the rented machine. Script-defined helper
+                functions can travel with it; imported modules must be installed
+                remotely. Captured in-memory data may also be serialized.
             valset: Optional callable returning validation samples.
             evals: Optional named benchmarks evaluated using the current model
                 weights. Each name identifies its results in the logs.

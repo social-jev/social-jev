@@ -8,12 +8,15 @@ from contextlib import ExitStack, suppress
 from importlib.metadata import version
 from pathlib import Path
 from secrets import token_urlsafe
-from tempfile import TemporaryDirectory
 from time import sleep
 from typing import TYPE_CHECKING, Any, Self
 
 from .client import HttpClient
-from .context import active_provider
+from .context import (
+    active_provider,
+    print_training_connection_info,
+    write_temporary_pickled_arguments,
+)
 
 if TYPE_CHECKING:
     from contextvars import Token
@@ -66,14 +69,12 @@ class HuggingFaceJobs:
             self.session = None
 
     def train(self, **kwargs) -> None:
-        """Mount trusted training arguments, stream job logs, and check completion."""
-        import cloudpickle  # noqa: PLC0415  # ty: ignore[unresolved-import] -- optional compute dependency.
+        """Submit training and watch its logs without owning the job's lifetime."""
         from huggingface_hub import HfApi  # noqa: PLC0415
 
         if self.context_token is None or self.session is not None:
             message = "Start training in a HuggingFaceJobs context without active inference"
             raise RuntimeError(message)
-        payload = cloudpickle.dumps(kwargs)
         options = self.options.copy()
         api = HfApi(token=options.pop("token", True))
         namespace = options.get("namespace") or api.whoami()["name"]
@@ -83,50 +84,47 @@ class HuggingFaceJobs:
             message = "The jobs-artifacts bucket must be private for training arguments"
             raise ValueError(message)
 
-        with TemporaryDirectory(prefix="socialjev-inputs-") as directory, ExitStack() as session:
-            Path(directory, "inputs.pkl").write_bytes(payload)
-            # only this run's argument file is temporary; output volumes stay intact
-            folder = token_urlsafe(24)
-            session.callback(api.batch_bucket_files, bucket, delete=[f"{folder}/inputs.pkl"])
-            inputs = api.sync_job_volume(
-                directory,
-                "/socialjev-inputs",
+        folder = token_urlsafe(24)
+        with write_temporary_pickled_arguments(kwargs) as arguments_path:
+            arguments_mount = api.sync_job_volume(
+                str(arguments_path.parent),
+                "/socialjev-arguments",
                 namespace=namespace,
                 remote_name=folder,
             )
-            options["volumes"] = [*(options.get("volumes") or []), inputs]
-            install = shlex.join(
-                [
-                    "python",
-                    "-m",
-                    "pip",
-                    "install",
-                    f"social-jev[train]=={version('social-jev')}",
-                    f"cloudpickle=={version('cloudpickle')}",
-                ]
-            )
-            command = [
-                "sh",
-                "-c",
-                (
-                    f"{install} && exec python -m "
-                    "social_jev.integrations.training < /socialjev-inputs/inputs.pkl"
-                ),
+        options["volumes"] = [*(options.get("volumes") or []), arguments_mount]
+        install_command = shlex.join(
+            [
+                "uv",
+                "pip",
+                "install",
+                "--system",
+                f"social-jev[train]=={version('social-jev')}",
+                f"cloudpickle=={version('cloudpickle')}",
             ]
-            job = api.run_job(command=command, **options)
-            try:
-                for line in api.fetch_job_logs(
-                    job_id=job.id, namespace=job.owner.name, follow=True
-                ):
-                    print(line, end="", flush=True)
-                finished = api.wait_for_job(job_id=job.id, namespace=job.owner.name)
-            except BaseException:
-                api.cancel_job(job_id=job.id, namespace=job.owner.name)
-                api.wait_for_job(job_id=job.id, namespace=job.owner.name)
-                raise
-            if finished.status.stage != "COMPLETED":
-                message = f"Training failed: {finished.status.message}"
-                raise RuntimeError(message)
+        )
+        training_command = [
+            "sh",
+            "-c",
+            (
+                f"python -m pip install uv && {install_command} && "
+                "exec python -m social_jev.integrations.training "
+                "< /socialjev-arguments/arguments.pkl"
+            ),
+        ]
+        job = api.run_job(command=training_command, **options)
+        print_training_connection_info(
+            job_id=f"{job.owner.name}/{job.id}",
+            watch_command=(f"uv run hf jobs logs {job.id} --namespace {job.owner.name} --follow"),
+        )
+        for line in api.fetch_job_logs(job_id=job.id, namespace=job.owner.name, follow=True):
+            print(line, end="", flush=True)
+        finished_job = api.wait_for_job(job_id=job.id, namespace=job.owner.name)
+        # a disconnected client must leave inputs available to a queued job
+        api.batch_bucket_files(bucket, delete=[f"{folder}/arguments.pkl"])
+        if finished_job.status.stage != "COMPLETED":
+            message = f"Training failed: {finished_job.status.message}"
+            raise RuntimeError(message)
 
     def start(self, repo: str, *, backend: str, serve: bool, **settings: Any) -> HttpClient:
         """Start a job and connect to the worker through the authenticated Jobs proxy."""
