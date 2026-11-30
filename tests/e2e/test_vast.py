@@ -82,11 +82,18 @@ def test_vast_destroys_rental_when_ssh_fails(monkeypatch):
     assert sdk.search_offers.call_args.kwargs["storage"] == 80
     assert "dph_total<=1.0" in sdk.search_offers.call_args.kwargs["query"]
     sdk.create_instance.assert_called_once_with(
-        id=5, image="custom:latest", disk=80, ssh=True, direct=True, cancel_unavail=True
+        id=5,
+        image="custom:latest",
+        disk=80,
+        ssh=True,
+        direct=True,
+        cancel_unavail=True,
+        onstart_cmd="env >> /etc/environment\n",
     )
 
 
 def fake_rental(monkeypatch):
+    monkeypatch.setattr(vast.subprocess, "run", Mock(return_value=SimpleNamespace(returncode=0)))
     sdk = Mock()
     sdk.search_offers.return_value = [{"id": 5, "dph_total": 0.5}]
     sdk.create_instance.return_value = {"new_contract": 12}

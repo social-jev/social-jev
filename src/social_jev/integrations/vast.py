@@ -36,8 +36,9 @@ SSH_CONNECTION_ERROR = 255
 class VastAI:
     """Run SocialJev on an on-demand Vast.ai rental for the duration of a with block.
 
-    Register an SSH public key with Vast.ai and configure trusted SSH host keys
-    in OpenSSH before connecting. The Vast SDK reads the local API key.
+    Register an SSH public key with Vast.ai before connecting. OpenSSH remembers
+    new host keys automatically and rejects changed keys. The Vast SDK reads
+    the local API key.
 
     Args:
         gpu: Vast.ai GPU name, such as "H100_SXM".
@@ -69,6 +70,9 @@ class VastAI:
             "disk": 10,
             "cancel_unavail": True,
         } | kwargs
+        # SSH sessions need the environment supplied when the container starts.
+        onstart = self.rental_options.get("onstart_cmd") or ""
+        self.rental_options["onstart_cmd"] = "env >> /etc/environment\n" + onstart
         self.max_hourly_price = max_hourly_price
         self.context_token: Token[Provider | None] | None = None
         self.session: ExitStack | None = None
@@ -126,7 +130,7 @@ class VastAI:
                 "-o",
                 "BatchMode=yes",
                 "-o",
-                "StrictHostKeyChecking=yes",
+                "StrictHostKeyChecking=accept-new",
                 "-o",
                 "ConnectTimeout=10",
                 "-a",
@@ -148,9 +152,8 @@ class VastAI:
                 ]
             )
             setup_command = (
-                'test -n "$CONTAINER_ID" && test -n "$CONTAINER_API_KEY" && '
-                "python -m pip install uv >&2 && "
-                "uv venv --system-site-packages /tmp/socialjev >&2 && "
+                "uv venv --python /venv/main/bin/python "
+                "--system-site-packages /tmp/socialjev >&2 && "
                 f"{install_command} >&2 && mktemp -d /tmp/socialjev-job.XXXXXXXX"
             )
             job_directory = subprocess.run(
@@ -292,16 +295,49 @@ def destroy_instance(vast: Any, instance_id: int) -> None:
 
 
 def wait_for_ssh(vast: Any, instance_id: int, deadline: float) -> tuple[str, int]:
-    """Wait for Vast to publish the running instance's SSH address."""
+    """Wait until the rental accepts an authenticated SSH connection."""
     while monotonic() < deadline:
         instance = vast.show_instance(id=instance_id)
-        if instance and instance["actual_status"] == "running":
-            direct = instance.get("ports", {}).get("22/tcp")
-            if direct and instance.get("public_ipaddr"):
-                return instance["public_ipaddr"], int(direct[0]["HostPort"])
-            if instance.get("ssh_host") and instance.get("ssh_port"):
-                return instance["ssh_host"], int(instance["ssh_port"])
+        if not instance or instance["actual_status"] != "running":
+            sleep(1)
+            continue
+
+        direct = instance.get("ports", {}).get("22/tcp")
+        if direct and instance.get("public_ipaddr"):
+            host = instance["public_ipaddr"]
+            port = int(direct[0]["HostPort"])
+        elif instance.get("ssh_host") and instance.get("ssh_port"):
+            host = instance["ssh_host"]
+            port = int(instance["ssh_port"])
+        else:
+            sleep(1)
+            continue
+
+        # Vast can report "running" before SSH starts accepting connections.
+        result = subprocess.run(
+            [
+                "ssh",
+                "-T",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "StrictHostKeyChecking=accept-new",
+                "-o",
+                "ConnectTimeout=10",
+                "-a",
+                "-p",
+                str(port),
+                "--",
+                f"root@{host}",
+                "true",
+            ],
+            stdout=subprocess.DEVNULL,
+            check=False,
+        )
+        if result.returncode == 0:
+            return host, port
         sleep(1)
+
     message = f"Vast.ai instance {instance_id} did not become ready for SSH"
     raise TimeoutError(message)
 
@@ -317,18 +353,25 @@ def connect_worker(startup: ExitStack, address, config, backend, deadline):
     socket = str(directory / "query.sock")
     log = directory / "worker.log"
     package = "social-jev[vllm]" if backend == "vllm" else "social-jev"
-    install = shlex.join(
+    install_command = shlex.join(
         [
-            "/tmp/socialjev/bin/pip",
+            "uv",
+            "pip",
             "install",
+            "--python",
+            "/tmp/socialjev/bin/python",
             f"{package}=={version('social-jev')}",
             "fastapi",
             "uvicorn",
         ]
     )
-    source = Path(__file__).with_name("worker.py").read_text()
-    run = shlex.join(["/tmp/socialjev/bin/python", "-c", source])
-    command = f"python -m venv /tmp/socialjev && {install} && exec {run}"
+    worker_source = Path(__file__).with_name("worker.py").read_text()
+    start_worker_command = shlex.join(["/tmp/socialjev/bin/python", "-c", worker_source])
+    command = (
+        "uv venv --python /venv/main/bin/python "
+        "--system-site-packages /tmp/socialjev && "
+        f"{install_command} && exec {start_worker_command}"
+    )
     with log.open("wb") as output:
         worker = subprocess.Popen(
             [
@@ -337,7 +380,7 @@ def connect_worker(startup: ExitStack, address, config, backend, deadline):
                 "-o",
                 "BatchMode=yes",
                 "-o",
-                "StrictHostKeyChecking=yes",
+                "StrictHostKeyChecking=accept-new",
                 "-o",
                 "ExitOnForwardFailure=yes",
                 "-o",
