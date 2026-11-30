@@ -13,7 +13,11 @@ from typing import TYPE_CHECKING, Any, Self
 
 from .client import HttpClient
 from .context import active_provider
-from .utils import print_training_connection_info, write_temporary_pickled_arguments
+from .utils import (
+    print_training_completion,
+    print_training_connection_info,
+    write_temporary_pickled_arguments,
+)
 
 if TYPE_CHECKING:
     from contextvars import Token
@@ -129,6 +133,14 @@ class HuggingFaceJobs:
         if finished_job.status.stage != "COMPLETED":
             message = f"Training failed: {finished_job.status.message}"
             raise RuntimeError(message)
+        print_training_completion(
+            job_id=f"{job.owner.name}/{job.id}",
+            storage=(
+                "Files written to persistent Hub storage remain available there. "
+                "Storage may continue to incur charges; manage it on Hugging Face. "
+                "Files saved only on the job's local disk are temporary."
+            ),
+        )
 
     def start(self, repo: str, *, backend: str, serve: bool, **settings: Any) -> HttpClient:
         """Start a job and connect to the worker through the authenticated Jobs proxy."""

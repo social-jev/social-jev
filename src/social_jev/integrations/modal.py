@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Self, cast
 from warnings import warn
 
 from .context import active_provider
-from .utils import print_training_connection_info
+from .utils import print_training_completion, print_training_connection_info
 
 if TYPE_CHECKING:
     from contextvars import Token
@@ -146,6 +146,14 @@ class Modal:
                 dashboard_url=app.get_dashboard_url(),
             )
             training_call.get()
+            print_training_completion(
+                job_id=training_call.object_id,
+                storage=(
+                    "Files written to persistent Modal volumes remain available there. "
+                    "Volume storage may continue to incur charges; manage it in the "
+                    "Modal console. Files outside persistent storage are temporary."
+                ),
+            )
 
     def start(self, repo: str, *, backend: str, serve: bool, **settings: Any) -> ModalClient:
         """Start one worker and wait for the checkpoint to load."""

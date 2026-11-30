@@ -17,7 +17,11 @@ from typing import TYPE_CHECKING, Any, Self
 
 from .client import HttpClient
 from .context import DEFAULT_IMAGE, active_provider
-from .utils import print_training_connection_info, write_temporary_pickled_arguments
+from .utils import (
+    print_training_completion,
+    print_training_connection_info,
+    write_temporary_pickled_arguments,
+)
 
 if TYPE_CHECKING:
     from contextvars import Token
@@ -225,6 +229,15 @@ class VastAI:
                         timeout=5,
                     )
             result.check_returncode()
+            print_training_completion(
+                job_id=str(instance_id),
+                storage=(
+                    "The instance stops automatically after training. "
+                    "Checkpoints and logs remain on its disk, which continues to incur "
+                    "storage charges. Restart the instance in the Vast console to "
+                    "retrieve them, or destroy it to delete its files and end storage charges."
+                ),
+            )
 
     def start(self, repo: str, *, backend: str, serve: bool, **settings: Any) -> HttpClient:
         """Rent one instance and wait for its SocialJev worker to load."""

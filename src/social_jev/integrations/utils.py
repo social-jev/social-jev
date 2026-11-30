@@ -29,3 +29,8 @@ def print_training_connection_info(
     )
     if dashboard_url is not None:
         print(f"Dashboard: {dashboard_url}", flush=True)
+
+
+def print_training_completion(*, job_id: str, storage: str) -> None:
+    """Describe where outputs remain after successful remote training."""
+    print(f"\nTraining completed: {job_id}\n{storage}", flush=True)
