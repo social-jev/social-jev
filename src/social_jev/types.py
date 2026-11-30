@@ -120,14 +120,14 @@ class EvaluationResult:
 
     Attributes:
         scores: Results keyed by metric name.
-        predictions: One result per query, in dataset and query order.
-        labels: Reference labels in the same order as predictions.
+        predictions: Results grouped by dataset row, then query within that row.
+        labels: Reference labels grouped in the same way as predictions.
         calibration: Comparison of prediction confidence and correctness.
     """
 
     scores: dict[str, float | int]
-    predictions: list[QueryResult]
-    labels: list[QueryLabel]
+    predictions: list[list[QueryResult]]
+    labels: list[list[QueryLabel]]
     calibration: CalibrationMetrics
 
 
