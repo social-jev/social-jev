@@ -12,11 +12,8 @@ from time import sleep
 from typing import TYPE_CHECKING, Any, Self
 
 from .client import HttpClient
-from .context import (
-    active_provider,
-    print_training_connection_info,
-    write_temporary_pickled_arguments,
-)
+from .context import active_provider
+from .utils import print_training_connection_info, write_temporary_pickled_arguments
 
 if TYPE_CHECKING:
     from contextvars import Token
