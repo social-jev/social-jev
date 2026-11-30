@@ -211,10 +211,20 @@ def score_evaluation(  # noqa: PLR0913 -- shared evaluation inputs.
                 [probabilities[index] for index in indices],
                 [labels[index] for index in indices],
             )
+    # metrics use flat query lists; public results preserve request grouping
+    grouped_predictions = []
+    grouped_labels = []
+    offset = 0
+    for request in requests:
+        end = offset + len(request.queries)
+        grouped_predictions.append(predictions[offset:end])
+        grouped_labels.append(labels[offset:end])
+        offset = end
+
     return EvaluationResult(
         scores=scores,
-        predictions=predictions,
-        labels=labels,
+        predictions=grouped_predictions,
+        labels=grouped_labels,
         calibration=compute_calibration(probabilities, labels, bins=calibration_bins),
     )
 

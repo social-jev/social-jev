@@ -39,8 +39,11 @@ def test_shared_query_reports_named_metrics_and_order():
     data = iter([{"state": "0", "label": 0}, {"state": "0", "label": 1}])
     result = model.evaluate(queries=query, data=data, metrics=[accuracy, f1])
     assert result.scores == {"accuracy": 0.5, "f1": pytest.approx(2 / 3)}
-    assert result.labels == [0, 1]
-    assert [prediction.choice for prediction in result.predictions] == ["Yes", "Yes"]
+    assert result.labels == [[0], [1]]
+    assert [[prediction.choice for prediction in row] for row in result.predictions] == [
+        ["Yes"],
+        ["Yes"],
+    ]
     assert len(model.calls) == 1
     assert [request.queries for request in model.calls[0]] == [[query], [query]]
 
@@ -57,12 +60,10 @@ def test_all_shared_queries_apply_to_all_rows_even_when_lengths_match():
         data=[{"state": "0", "label": [0, 1]}, {"state": "1", "label": [1, 2]}],
     )
     assert result.scores == {"accuracy": 0.5}
-    assert result.labels == [0, 1, 1, 2]
-    assert [prediction.choice for prediction in result.predictions] == [
-        "Yes",
-        "Budget",
-        "No",
-        "Audits",
+    assert result.labels == [[0, 1], [1, 2]]
+    assert [[prediction.choice for prediction in row] for row in result.predictions] == [
+        ["Yes", "Budget"],
+        ["No", "Audits"],
     ]
     assert len(model.calls) == 1
     assert [request.queries for request in model.calls[0]] == [queries, queries]
@@ -100,8 +101,12 @@ def test_custom_huggingface_rows_select_metrics():
         data=data, metrics={"correct": accuracy, "positive_f1": f1, "unused": accuracy}
     )
     assert result.scores == {"correct": 1.0, "positive_f1": pytest.approx(2 / 3)}
-    assert result.labels == [0, 1, 1]
-    assert [prediction.choice for prediction in result.predictions] == ["Yes", "Yes", "C"]
+    assert result.labels == [[0], [1], [1]]
+    assert [[prediction.choice for prediction in row] for row in result.predictions] == [
+        ["Yes"],
+        ["Yes"],
+        ["C"],
+    ]
     assert len(model.calls) == 1
     assert [request.queries[0].text for request in model.calls[0]] == [
         "Relevant?",
@@ -131,7 +136,7 @@ def test_shared_queries_expand_metric_selections():
         ],
     )
     assert result.scores == {"accuracy": 0.5}
-    assert len(result.predictions) == 4
+    assert [len(row) for row in result.predictions] == [2, 2]
 
 
 def distribution_score(probabilities, labels):
@@ -156,6 +161,9 @@ def test_distributional_labels(mode):
         row.update(query=query.text, options=query.options)
     result = model.evaluate(data=[row], metrics=distribution_score, queries=kwargs.get("queries"))
     assert result.scores["distribution_score"] == pytest.approx(0.6 if mode == "multiple" else 0.8)
+    expected_labels = row["label"] if mode == "multiple" else [row["label"]]
+    assert result.labels == [expected_labels]
+    assert len(result.predictions[0]) == len(expected_labels)
 
 
 @pytest.mark.parametrize(
@@ -272,3 +280,11 @@ def test_calibration_rounds_final_ece_only():
     result = compute_calibration([[0.987654, 0.012346]], [0], bins=10)
     assert result.ece == 0.01
     assert result.bins[9]["confidence"] == 0.987654
+
+
+def test_empty_evaluation_returns_empty_groups():
+    result = EvaluationModel().evaluate(data=[])
+    assert result.predictions == []
+    assert result.labels == []
+    assert result.scores == {}
+    assert result.calibration.ece is None
