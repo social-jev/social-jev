@@ -109,7 +109,7 @@ class HuggingFaceJob:
 
         job_id, namespace = self.job.id, self.job.owner.name
         for line in self.api.fetch_job_logs(job_id=job_id, namespace=namespace, follow=True):
-            print(line, end="", flush=True)
+            print(line, flush=True)
         finished_job = self.api.wait_for_job(job_id=job_id, namespace=namespace)
         if finished_job.status.stage != "COMPLETED":
             message = f"Remote function failed: {finished_job.status.message}"

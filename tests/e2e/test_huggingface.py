@@ -20,7 +20,7 @@ def hub(monkeypatch):
     api.bucket_info.return_value.private = True
     api.run_job.return_value = SimpleNamespace(id="job", owner=SimpleNamespace(name="org"))
     api.wait_for_job.return_value.status = SimpleNamespace(stage="COMPLETED", message="")
-    api.fetch_job_logs.return_value = iter(["remote output\n"])
+    api.fetch_job_logs.return_value = iter(["remote output", "next line"])
     filesystem = Mock()
 
     def sync(directory, mount, **kwargs):
@@ -45,7 +45,7 @@ def test_hub_returns_result_and_removes_transport_files(hub, capsys):
     deleted = api.batch_bucket_files.call_args.kwargs["delete"]
     assert [name.split("/")[-1] for name in deleted] == ["arguments.pkl", "result.pkl"]
     assert filesystem.open.call_args.args[0].endswith("/result.pkl")
-    assert "remote output" in capsys.readouterr().out
+    assert "remote output\nnext line\n" in capsys.readouterr().out
     api.cancel_job.assert_not_called()
 
 
