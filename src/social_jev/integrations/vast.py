@@ -32,8 +32,7 @@ SSH_CONNECTION_ERROR = 255
 class VastAI:
     """Run SocialJev on an on-demand Vast.ai rental for the duration of a with block.
 
-    Register an SSH public key with Vast.ai before connecting. OpenSSH remembers
-    new host keys automatically and rejects changed keys. The Vast SDK reads
+    Register an SSH public key with Vast.ai before connecting. The Vast SDK reads
     the local API key.
 
     Args:
