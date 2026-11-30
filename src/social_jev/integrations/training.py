@@ -1,21 +1,19 @@
 """Execute training on the GPUs available to a remote job."""
 
-import sys
-
-import cloudpickle  # ty: ignore[unresolved-import] -- optional compute dependency.
+import cloudpickle
 import torch
 from torch.distributed.launcher.api import LaunchConfig, elastic_launch
 
 
 def train_on_rank(pickled_training_arguments: bytes) -> None:
     """Run the existing training entry point on one GPU."""
-    from social_jev import SocialJev  # noqa: PLC0415 -- import inside the spawned rank.
+    from social_jev.training.trainer import Trainer  # noqa: PLC0415 -- spawned GPU rank.
 
-    # spawned processes have no active remote-provider context
-    SocialJev.train(**cloudpickle.loads(pickled_training_arguments))
+    training_arguments, final_save_to = cloudpickle.loads(pickled_training_arguments)
+    Trainer(**training_arguments).run(final_save_to=final_save_to)
 
 
-def with_torchrun_run_training(pickled_training_arguments: bytes) -> None:
+def run_training_with_torchrun(pickled_training_arguments: bytes) -> None:
     """Wait for training to finish across the rented machine's GPUs."""
     config = LaunchConfig(
         min_nodes=1,
@@ -28,7 +26,3 @@ def with_torchrun_run_training(pickled_training_arguments: bytes) -> None:
         max_restarts=0,
     )
     elastic_launch(config, train_on_rank)(pickled_training_arguments)
-
-
-if __name__ == "__main__":
-    with_torchrun_run_training(sys.stdin.buffer.read())

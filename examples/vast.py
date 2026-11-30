@@ -1,13 +1,21 @@
-"""Rent a GPU on Vast.ai, process requests, and destroy the instance on exit."""
+"""Run a complete inference function remotely with VastAI."""
 
 from social_jev import Query, Request, SocialJev
 from social_jev.integrations import VastAI
 
-if __name__ == "__main__":
+
+@VastAI(gpu="H100_SXM")
+def main():
     request = Request(
         state="The council expanded the bus network.",
         queries=[Query(text="Which policy area is discussed?", options=["Transport", "Education"])],
     )
-    with VastAI(gpu="H100_SXM"):
-        model = SocialJev.from_pretrained("social-jev/social-jev-0.6B-preview", backend="vllm")
-        print(model.query(request)[0][0].choice)
+    model = SocialJev.from_pretrained("social-jev/social-jev-0.6B-preview", backend="vllm")
+    try:
+        return model.query(request)[0][0]
+    finally:
+        model.stop()
+
+
+if __name__ == "__main__":
+    print(main())

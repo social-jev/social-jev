@@ -1,69 +1,75 @@
-import asyncio
-import json
-from contextlib import asynccontextmanager
+"""Exercise job submission and persisted results without calling Hugging Face."""
+
+from io import BytesIO
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-import httpx
+import cloudpickle
 import pytest
 
-from social_jev import Query, QueryResult, Request, SocialJev
 from social_jev.integrations import HuggingFaceJobs
-from social_jev.integrations.context import active_provider
+from social_jev.integrations.jobs import execute_function
 
 
-@pytest.mark.parametrize("job_stage", ["RUNNING", "ERROR"])
-def test_huggingface_job_queries_and_cancels(monkeypatch, job_stage):
-    hub = pytest.importorskip("huggingface_hub")
+@pytest.fixture
+def hub(monkeypatch):
+    import huggingface_hub  # noqa: PLC0415
+
     api = Mock()
-    api.run_job.return_value = SimpleNamespace(id="test-job", owner=SimpleNamespace(name="org"))
-    api.inspect_job.return_value = SimpleNamespace(
-        status=SimpleNamespace(stage=job_stage, message="test status")
-    )
-    monkeypatch.setattr(hub, "HfApi", Mock(return_value=api))
-    token = Mock()
-    token.return_value = {"Authorization": "Bearer test-token"}
-    monkeypatch.setattr(hub.utils, "build_hf_headers", token)
-    request = Request(state="A", queries=[Query(text="Pick a label", options=["A", "B"])])
-    result = QueryResult(choice="A", probabilities={"A": 1.0})
+    api.bucket_info.return_value.private = True
+    api.run_job.return_value = SimpleNamespace(id="job", owner=SimpleNamespace(name="org"))
+    api.wait_for_job.return_value.status = SimpleNamespace(stage="COMPLETED", message="")
+    api.fetch_job_logs.return_value = iter(["remote output\n"])
+    filesystem = Mock()
 
-    def respond(incoming):
-        assert incoming.headers["Authorization"] == "Bearer test-token"
-        assert incoming.url.host == "test-job--8000.hf.jobs"
-        if incoming.url.path == "/health":
-            return httpx.Response(200)
-        assert incoming.url.path == "/query"
-        assert json.loads(incoming.content) == [request.model_dump(mode="json")]
-        return httpx.Response(200, json=[[result.model_dump(mode="json")]])
+    def sync(directory, mount, **kwargs):
+        assert mount == "/socialjev-job"
+        assert kwargs["read_only"] is False
+        result = execute_function(Path(directory, "arguments.pkl").read_bytes())
+        filesystem.open.return_value = BytesIO(result)
+        return SimpleNamespace(source="org/jobs-artifacts", path=kwargs["remote_name"])
 
-    sync_client, async_client = httpx.Client, httpx.AsyncClient
-    transport = httpx.MockTransport(respond)
-    monkeypatch.setattr(
-        httpx, "Client", lambda **kwargs: sync_client(transport=transport, **kwargs)
-    )
+    api.sync_job_volume.side_effect = sync
+    monkeypatch.setattr(huggingface_hub, "HfApi", lambda **_kwargs: api)
+    monkeypatch.setattr(huggingface_hub, "HfFileSystem", lambda **_kwargs: filesystem)
+    return api, filesystem
 
-    @asynccontextmanager
-    async def async_http(**kwargs):
-        async with async_client(transport=transport, **kwargs) as client:
-            yield client
 
-    monkeypatch.setattr(httpx, "AsyncClient", async_http)
-    provider = HuggingFaceJobs(flavor="a100-large", timeout="1h", namespace="org")
-    if job_stage == "RUNNING":
-        with provider:
-            model = SocialJev.from_pretrained("test/model", backend="vllm")
-            assert model.query(request) == [[result]]
-            assert asyncio.run(model.aquery(request)) == [[result]]
-    else:
-        with provider, pytest.raises(RuntimeError, match="ended during startup"):
-            SocialJev.from_pretrained("test/model", backend="vllm")
+def test_hub_returns_result_and_removes_transport_files(hub, capsys):
+    api, filesystem = hub
+    assert HuggingFaceJobs(namespace="org")(lambda: {"accuracy": 0.8})() == {"accuracy": 0.8}
+    command = api.run_job.call_args.kwargs["command"][-1]
+    assert "execute_from_file" in command
+    assert "/socialjev-job" in command
+    deleted = api.batch_bucket_files.call_args.kwargs["delete"]
+    assert [name.split("/")[-1] for name in deleted] == ["arguments.pkl", "result.pkl"]
+    assert filesystem.open.call_args.args[0].endswith("/result.pkl")
+    assert "remote output" in capsys.readouterr().out
+    api.cancel_job.assert_not_called()
 
-    options = api.run_job.call_args.kwargs
-    assert options["expose"] == [8000]
-    assert options["flavor"] == "a100-large"
-    assert options["timeout"] == "1h"
-    assert options["namespace"] == "org"
-    assert json.loads(options["secrets"]["MODEL_CONFIG"])["repo"] == "test/model"
-    api.inspect_job.assert_called_once_with(job_id="test-job", namespace="org")
-    api.cancel_job.assert_called_once_with(job_id="test-job", namespace="org")
-    assert active_provider.get() is None
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt, ConnectionError])
+def test_hub_disconnect_preserves_job_and_result(hub, error):
+    api, _filesystem = hub
+    api.fetch_job_logs.side_effect = error
+    with pytest.raises(error):
+        HuggingFaceJobs(namespace="org")(lambda: 1)()
+    api.cancel_job.assert_not_called()
+    api.batch_bucket_files.assert_not_called()
+
+
+def test_hub_failed_job_reports_error_without_reading_result(hub):
+    api, filesystem = hub
+    api.wait_for_job.return_value.status = SimpleNamespace(stage="ERROR", message="worker died")
+    with pytest.raises(RuntimeError, match="worker died"):
+        HuggingFaceJobs(namespace="org")(lambda: None)()
+    filesystem.open.assert_not_called()
+
+
+def test_hub_refuses_public_argument_bucket(hub):
+    api, _filesystem = hub
+    api.bucket_info.return_value.private = False
+    with pytest.raises(ValueError, match="private"):
+        HuggingFaceJobs(namespace="org").submit_function(cloudpickle.dumps((print, (), {})))
+    api.sync_job_volume.assert_not_called()

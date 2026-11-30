@@ -60,7 +60,7 @@ jobs:
             extras+=(--extra optim)
           fi
           if [ "$HOOKS" = ty ]; then
-            extras+=(--extra train)
+            extras+=(--extra train --extra compute)
           fi
           uv sync --group dev "${extras[@]}"
       - run: uv run --frozen prek run ${{ matrix.hooks }} --all-files

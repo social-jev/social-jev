@@ -6,24 +6,22 @@ from tempfile import TemporaryDirectory
 
 
 @contextmanager
-def write_temporary_pickled_arguments(training_arguments):
-    """A temporary argument file for upload to a training job."""
-    import cloudpickle  # noqa: PLC0415  # ty: ignore[unresolved-import] -- optional compute dependency.
-
+def write_temporary_pickled_arguments(serialized_call):
+    """A temporary argument file for upload to a remote job."""
     with TemporaryDirectory(prefix="socialjev-arguments-") as directory:
         arguments_path = Path(directory, "arguments.pkl")
-        arguments_path.write_bytes(cloudpickle.dumps(training_arguments))
+        arguments_path.write_bytes(serialized_call)
         yield arguments_path
 
 
-def print_training_connection_info(
+def print_job_connection_info(
     *, job_id: str, watch_command: str, dashboard_url: str | None = None
 ) -> None:
-    """Connection details for watching training after a client disconnects."""
+    """Connection details for watching a job after a client disconnects."""
     print(
-        f"Training submitted: {job_id}\n"
+        f"Job submitted: {job_id}\n"
         "Streaming logs below. If this connection is lost, "
-        "remote training should continue.\n"
+        "the remote job should continue.\n"
         f"To continue watching:\n  {watch_command}",
         flush=True,
     )
@@ -31,6 +29,6 @@ def print_training_connection_info(
         print(f"Dashboard: {dashboard_url}", flush=True)
 
 
-def print_training_completion(*, job_id: str, storage: str) -> None:
-    """Describe where outputs remain after successful remote training."""
-    print(f"\nTraining completed: {job_id}\n{storage}", flush=True)
+def print_job_completion(*, job_id: str, storage: str) -> None:
+    """Describe where outputs remain after successful remote execution."""
+    print(f"\nJob completed: {job_id}\n{storage}", flush=True)

@@ -6087,11 +6087,8 @@ dependencies = [
 [package.optional-dependencies]
 compute = [
     { name = "cloudpickle" },
-    { name = "fastapi" },
-    { name = "httpx" },
     { name = "huggingface-hub" },
     { name = "modal" },
-    { name = "uvicorn" },
     { name = "vastai" },
 ]
 optim = [
@@ -6140,8 +6137,6 @@ docs = [
 requires-dist = [
     { name = "async-gepa", marker = "extra == 'optim'" },
     { name = "cloudpickle", marker = "extra == 'compute'" },
-    { name = "fastapi", marker = "extra == 'compute'" },
-    { name = "httpx", marker = "extra == 'compute'" },
     { name = "httpx", marker = "extra == 'vllm'" },
     { name = "huggingface-hub", marker = "extra == 'compute'", specifier = ">=1.33" },
     { name = "huggingface-hub", marker = "extra == 'train'" },
@@ -6151,7 +6146,6 @@ requires-dist = [
     { name = "torch", specifier = ">=2.14,<2.15" },
     { name = "torchtitan", marker = "sys_platform == 'linux' and extra == 'train'", specifier = "==0.3.0" },
     { name = "transformers", specifier = ">=5.17,<6" },
-    { name = "uvicorn", marker = "extra == 'compute'" },
     { name = "vastai", marker = "extra == 'compute'" },
     { name = "vllm", marker = "extra == 'vllm'", specifier = "==0.33.0" },
 ]
