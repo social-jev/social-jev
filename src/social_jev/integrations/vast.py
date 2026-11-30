@@ -77,7 +77,9 @@ class VastAI(ComputeProvider):
             "disk": 40,
             "cancel_unavail": True,
             # SSH mode skips environment and SSH-key setup; run it without optional updates.
-            "onstart_cmd": "/opt/instance-tools/bin/entrypoint.sh --no-update-vast --no-update-portal",
+            "onstart_cmd": (
+                "/opt/instance-tools/bin/entrypoint.sh --no-update-vast --no-update-portal"
+            ),
         } | kwargs
         self.max_hourly_price = max_hourly_price
 
