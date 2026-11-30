@@ -46,7 +46,7 @@ def test_vast_submits_function_and_retrieves_result(rental):
     sdk.destroy_instance.assert_not_called()
     assert (
         sdk.create_instance.call_args.kwargs["onstart_cmd"]
-        == "/opt/instance-tools/bin/entrypoint.sh"
+        == "/opt/instance-tools/bin/entrypoint.sh --no-update-vast --no-update-portal"
     )
     assert any("nohup" in call.args[0][-1] for call in run.call_args_list)
     assert "completion-observed" in run.call_args.args[0][-1]

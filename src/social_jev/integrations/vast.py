@@ -76,8 +76,8 @@ class VastAI(ComputeProvider):
             "image": DEFAULT_IMAGE,
             "disk": 40,
             "cancel_unavail": True,
-            # SSH mode skips the image entrypoint, including environment and SSH-key setup.
-            "onstart_cmd": "/opt/instance-tools/bin/entrypoint.sh",
+            # SSH mode skips environment and SSH-key setup; run it without optional updates.
+            "onstart_cmd": "/opt/instance-tools/bin/entrypoint.sh --no-update-vast --no-update-portal",
         } | kwargs
         self.max_hourly_price = max_hourly_price
 
