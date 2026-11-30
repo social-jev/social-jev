@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import shlex
 import subprocess
 import sys
 from contextlib import ExitStack, suppress
-from importlib.metadata import version
 from pathlib import Path
 from time import monotonic, sleep
 from typing import Any
+from urllib.request import Request, urlopen
 
 from .jobs import ComputeProvider, remote_requirements
 from .utils import (
@@ -45,7 +46,9 @@ class VastAI(ComputeProvider):
         requirements: Additional Python requirements installed alongside SocialJev.
         instance_id: Existing rental to restart and reuse, with its disk retained.
         **kwargs: Vast instance options such as image and disk. Disk defaults
-            to 40 GB and is also used to price offers.
+            to 40 GB and is also used to price offers. With a custom image, set
+            onstart_cmd to its startup command; SSH mode does not run the image's
+            entrypoint automatically.
 
     """
 
@@ -73,10 +76,9 @@ class VastAI(ComputeProvider):
             "image": DEFAULT_IMAGE,
             "disk": 40,
             "cancel_unavail": True,
+            # SSH mode skips the image entrypoint, including environment and SSH-key setup.
+            "onstart_cmd": "/opt/instance-tools/bin/entrypoint.sh",
         } | kwargs
-        # SSH sessions need the environment supplied when the container starts.
-        custom_startup_command = self.rental_options.get("onstart_cmd") or ""
-        self.rental_options["onstart_cmd"] = "env >> /etc/environment\n" + custom_startup_command
         self.max_hourly_price = max_hourly_price
 
     def submit_function(self, serialized_call: bytes) -> VastJob:
@@ -134,7 +136,6 @@ class VastAI(ComputeProvider):
                     "--python",
                     "/tmp/socialjev/bin/python",
                     *remote_requirements(self.requirements),
-                    f"vastai=={version('vastai')}",
                 ]
             )
             python_version = f"{sys.version_info.major}.{sys.version_info.minor}"
@@ -265,12 +266,7 @@ def wait_for_ssh(vast: Any, instance_id: int, deadline: float) -> tuple[str, int
 
 def execute_and_stop_instance(job_directory: str) -> None:
     """Function execution supervised on the rental, independent of the SSH watcher."""
-    from vastai import (  # noqa: PLC0415
-        VastAI as VastSDK,
-    )
-
     directory = Path(job_directory)
-    vast = VastSDK(api_key=os.environ["CONTAINER_API_KEY"])
     instance_id = int(os.environ["CONTAINER_ID"])
     try:
         result = subprocess.run(
@@ -296,8 +292,19 @@ def execute_and_stop_instance(job_directory: str) -> None:
                 break
             sleep(1)
     finally:
-        response = vast.stop_instance(id=instance_id)
-        if not response["success"]:
+        # the SDK's image dependencies conflict with vLLM; stopping needs only this API call
+        request = Request(
+            f"https://console.vast.ai/api/v0/instances/{instance_id}/",
+            data=b'{"state": "stopped"}',
+            headers={
+                "Authorization": f"Bearer {os.environ['CONTAINER_API_KEY']}",
+                "Content-Type": "application/json",
+            },
+            method="PUT",
+        )
+        with urlopen(request, timeout=30) as response:
+            stopped = json.load(response)
+        if not stopped["success"]:
             message = f"Could not stop Vast.ai instance {instance_id}; check the Vast.ai console"
             raise RuntimeError(message)
 
