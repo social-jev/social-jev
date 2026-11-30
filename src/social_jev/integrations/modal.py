@@ -58,6 +58,12 @@ class ModalClient:
 class Modal:
     """Run SocialJev inference on Modal within a with block.
 
+    Prerequisites:
+        - Install the compute dependencies:
+          `uv pip install "social-jev[compute]"`.
+        - Create a Modal account and enable GPU billing.
+        - Authenticate this machine: `uv run modal setup`.
+
     Args:
         gpu: Modal GPU type, defaulting to "H100!". Add a count with "H100:2".
         max_inputs: Concurrent calls per container, defaulting to one.

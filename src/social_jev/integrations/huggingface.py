@@ -25,6 +25,13 @@ if TYPE_CHECKING:
 class HuggingFaceJobs:
     """Run SocialJev inference on a Hugging Face Job within a with block.
 
+    Prerequisites:
+        - Install the compute dependencies:
+          `uv pip install "social-jev[compute]"`.
+        - Enable Hugging Face Jobs billing for the account paying for the run.
+        - Authenticate this machine: `uv run hf auth login`.
+          Use a token with permission to start and manage Jobs.
+
     Args:
         **kwargs: Hugging Face job options such as flavor, timeout, image, and secrets.
             The local Hub login authenticates job management and query requests.

@@ -32,8 +32,14 @@ SSH_CONNECTION_ERROR = 255
 class VastAI:
     """Run SocialJev on an on-demand Vast.ai rental for the duration of a with block.
 
-    Register an SSH public key with Vast.ai before connecting. The Vast SDK reads
-    the local API key.
+    Prerequisites:
+        - Install the compute dependencies:
+          `uv pip install "social-jev[compute]"`.
+        - Create a Vast.ai account and add credit.
+        - Create an API key in the Vast.ai console, then configure it locally:
+          `uv run vastai set api-key KEY`.
+        - Add this machine's SSH public key under SSH Keys in the Vast.ai
+          console. Make its matching private key available to your SSH client.
 
     Args:
         gpu: Vast.ai GPU name, such as "H100_SXM".
