@@ -12,15 +12,14 @@ import subprocess
 import sys
 from pathlib import Path
 from time import sleep
-from contextlib import nullcontext
-from io import BytesIO
+from types import SimpleNamespace
 
 from social_jev.integrations import vast
 
 
-def stop_instance(request, **kwargs):
-    (directory / "stopped").write_text(request.full_url.rstrip("/").split("/")[-1])
-    return nullcontext(BytesIO(b'{"success": true}'))
+def stop_instance(**kwargs):
+    (directory / "stopped").write_text(str(kwargs["id"]))
+    return {"success": True}
 
 
 def train(command, **kwargs):
@@ -32,7 +31,9 @@ def train(command, **kwargs):
 
 directory = Path(sys.argv[2])
 if sys.argv[1] == "supervise":
-    vast.urlopen = stop_instance
+    sys.modules["vastai"] = SimpleNamespace(
+        VastAI=lambda **kwargs: SimpleNamespace(stop_instance=stop_instance)
+    )
     os.environ["CONTAINER_API_KEY"] = "test-key"
     os.environ["CONTAINER_ID"] = "12"
     vast.subprocess.run = train

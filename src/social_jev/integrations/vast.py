@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import math
 import os
 import shlex
@@ -12,7 +11,6 @@ from contextlib import ExitStack, suppress
 from pathlib import Path
 from time import monotonic, sleep
 from typing import Any
-from urllib.request import Request, urlopen
 
 from .jobs import ComputeProvider, remote_requirements
 from .utils import (
@@ -98,8 +96,7 @@ class VastAI(ComputeProvider):
                 offer = self.select_offer(vast)
                 rental = vast.create_instance(
                     id=offer["id"],
-                    ssh=True,
-                    direct=True,
+                    runtype="ssh_direc ssh_proxy",
                     **self.rental_options,
                 )
                 instance_id = rental["new_contract"]
@@ -138,6 +135,7 @@ class VastAI(ComputeProvider):
                     "--python",
                     "/tmp/socialjev/bin/python",
                     *remote_requirements(self.requirements),
+                    "vastai==1.0.9",
                 ]
             )
             python_version = f"{sys.version_info.major}.{sys.version_info.minor}"
@@ -268,7 +266,10 @@ def wait_for_ssh(vast: Any, instance_id: int, deadline: float) -> tuple[str, int
 
 def execute_and_stop_instance(job_directory: str) -> None:
     """Function execution supervised on the rental, independent of the SSH watcher."""
+    from vastai import VastAI as VastSDK  # noqa: PLC0415 -- optional provider SDK.
+
     directory = Path(job_directory)
+    vast = VastSDK(api_key=os.environ["CONTAINER_API_KEY"])
     instance_id = int(os.environ["CONTAINER_ID"])
     try:
         result = subprocess.run(
@@ -294,19 +295,8 @@ def execute_and_stop_instance(job_directory: str) -> None:
                 break
             sleep(1)
     finally:
-        # the SDK's image dependencies conflict with vLLM; stopping needs only this API call
-        request = Request(
-            f"https://console.vast.ai/api/v0/instances/{instance_id}/",
-            data=b'{"state": "stopped"}',
-            headers={
-                "Authorization": f"Bearer {os.environ['CONTAINER_API_KEY']}",
-                "Content-Type": "application/json",
-            },
-            method="PUT",
-        )
-        with urlopen(request, timeout=30) as response:
-            stopped = json.load(response)
-        if not stopped["success"]:
+        response = vast.stop_instance(id=instance_id)
+        if not response["success"]:
             message = f"Could not stop Vast.ai instance {instance_id}; check the Vast.ai console"
             raise RuntimeError(message)
 

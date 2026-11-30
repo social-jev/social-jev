@@ -2,8 +2,6 @@
 
 import subprocess
 import sys
-from contextlib import nullcontext
-from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -101,8 +99,9 @@ def test_vast_reused_rental_is_stopped_not_destroyed_on_startup_failure(rental):
 def test_remote_supervisor_stops_after_completion(monkeypatch, tmp_path, exit_code, acknowledged):
     if acknowledged:
         (tmp_path / "completion-observed").touch()
-    stop = Mock(return_value=nullcontext(BytesIO(b'{"success": true}')))
-    monkeypatch.setattr(vast, "urlopen", stop)
+    sdk = Mock()
+    sdk.stop_instance.return_value = {"success": True}
+    monkeypatch.setitem(sys.modules, "vastai", SimpleNamespace(VastAI=lambda **_kwargs: sdk))
     monkeypatch.setenv("CONTAINER_API_KEY", "test-key")
     monkeypatch.setenv("CONTAINER_ID", "12")
     monkeypatch.setattr(
@@ -113,10 +112,7 @@ def test_remote_supervisor_stops_after_completion(monkeypatch, tmp_path, exit_co
     vast.execute_and_stop_instance(str(tmp_path))
     assert (tmp_path / "exit-code").read_text() == str(exit_code)
     assert sleep.call_count == (0 if acknowledged else 60)
-    request = stop.call_args.args[0]
-    assert request.full_url == "https://console.vast.ai/api/v0/instances/12/"
-    assert request.data == b'{"state": "stopped"}'
-    assert request.get_header("Authorization") == "Bearer test-key"
+    sdk.stop_instance.assert_called_once_with(id=12)
 
 
 def test_watcher_returns_remote_failure(tmp_path, capsys):
