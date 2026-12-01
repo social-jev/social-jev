@@ -61,6 +61,7 @@ class HuggingFaceJobs(ComputeProvider):
     def submit_function(self, serialized_call: bytes) -> HuggingFaceJob:
         """Stage the function and submit a job with a writable result directory."""
         from huggingface_hub import HfApi, get_token  # noqa: PLC0415
+        from huggingface_hub.errors import HfHubHTTPError  # noqa: PLC0415
 
         options = self.options.copy()
         api = HfApi(token=options.pop("token", True))
@@ -105,7 +106,13 @@ class HuggingFaceJobs(ComputeProvider):
             "-c",
             (f"python -m pip install uv && {install_command} && exec {execute_command}"),
         ]
-        job = api.run_job(command=command, **options)
+        try:
+            job = api.run_job(command=command, **options)
+        except HfHubHTTPError as error:
+            # explicit rejection means no job can still need these arguments
+            if error.response.status_code in {400, 401, 402, 403, 404, 422, 429}:
+                api.batch_bucket_files(bucket, delete=[f"{folder}/arguments.pkl"])
+            raise
         return HuggingFaceJob(api, job, bucket, folder)
 
 

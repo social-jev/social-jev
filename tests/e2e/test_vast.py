@@ -59,6 +59,7 @@ def test_vast_submits_function_and_retrieves_result(rental):
         == "/opt/instance-tools/bin/entrypoint.sh --no-update-vast --no-update-portal"
     )
     assert any("nohup" in call.args[0][-1] for call in run.call_args_list)
+    assert any("uv venv --allow-existing" in call.args[0][-1] for call in run.call_args_list)
     assert "stream_job_logs" in run.call_args.args[0][-1]
 
 
@@ -223,7 +224,7 @@ def test_result_transfer_keeps_shutdown_waiting_until_delivery_finishes(tmp_path
                 receipt.result(timeout=0.1)
             assert sender.stdout.read(size) == payload
             if acknowledge:
-                sender.stdin.write(b"received\n")
+                sender.stdin.write(b"\x01")
                 sender.stdin.flush()
                 assert sender.stdout.readline() == b"confirmed\n"
             assert receipt.result(timeout=5) is acknowledge
@@ -260,3 +261,45 @@ def test_no_download_closes_delivery_without_deleting_result(tmp_path):
     assert (tmp_path / "result.pkl").exists()
     with pytest.raises(RuntimeError, match="delivery closed"):
         vast.send_result(str(tmp_path))
+
+
+def test_existing_environment_can_be_prepared_again(tmp_path):
+    environment = tmp_path / "venv"
+    command = [
+        "uv",
+        "venv",
+        "--offline",
+        "--allow-existing",
+        "--python",
+        sys.executable,
+        "--system-site-packages",
+        str(environment),
+    ]
+    subprocess.run(command, check=True, capture_output=True)
+    saved_file = environment / "existing-file"
+    saved_file.write_text("preserved")
+    subprocess.run(command, check=True, capture_output=True)
+    assert saved_file.read_text() == "preserved"
+
+
+def test_unrecognized_acknowledgement_does_not_block_or_delete_result(tmp_path):
+    (tmp_path / "result.pkl").write_bytes(b"saved result")
+    command = [
+        sys.executable,
+        "-u",
+        "-c",
+        (
+            "from social_jev.integrations.vast import send_result; "
+            "import sys; send_result(sys.argv[1], acknowledgement_timeout=0.1)"
+        ),
+        str(tmp_path),
+    ]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as sender:
+        assert sender.stdout is not None
+        assert sender.stdin is not None
+        size = struct.unpack("!Q", sender.stdout.read(8))[0]
+        assert sender.stdout.read(size) == b"saved result"
+        sender.stdin.write(b"r")
+        sender.stdin.flush()
+        assert sender.wait(timeout=5) == 0
+    assert (tmp_path / "result.pkl").read_bytes() == b"saved result"

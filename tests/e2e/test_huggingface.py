@@ -116,3 +116,32 @@ def test_hub_uses_standard_token_without_overriding_user_secrets(hub, remote_tok
         "HF_TOKEN": remote_token or "test-token",
         "OTHER_SECRET": "preserved",
     }
+
+
+@pytest.mark.parametrize("status", [400, 401, 402, 403, 404, 422, 429, 408, 500, 503])
+def test_submission_cleans_arguments_only_after_definitive_rejection(hub, status):
+    import httpx  # noqa: PLC0415
+    from huggingface_hub.errors import HfHubHTTPError  # noqa: PLC0415
+
+    api, _filesystem = hub
+    response = httpx.Response(status, request=httpx.Request("POST", "https://example.invalid/jobs"))
+    error = HfHubHTTPError("submission failed", response=response)
+    api.run_job.side_effect = error
+    with pytest.raises(HfHubHTTPError) as caught:
+        HuggingFaceJobs(namespace="org").submit_function(cloudpickle.dumps((str, (), {})))
+    assert caught.value is error
+    if status in {408, 500, 503}:
+        api.batch_bucket_files.assert_not_called()
+    else:
+        folder = api.sync_job_volume.call_args.kwargs["remote_name"]
+        api.batch_bucket_files.assert_called_once_with(
+            "org/jobs-artifacts", delete=[f"{folder}/arguments.pkl"]
+        )
+
+
+def test_submission_connection_failure_preserves_arguments(hub):
+    api, _filesystem = hub
+    api.run_job.side_effect = ConnectionError("connection lost")
+    with pytest.raises(ConnectionError, match="connection lost"):
+        HuggingFaceJobs(namespace="org").submit_function(cloudpickle.dumps((str, (), {})))
+    api.batch_bucket_files.assert_not_called()

@@ -166,7 +166,7 @@ class VastAI(ComputeProvider):
             )
             python_version = f"{sys.version_info.major}.{sys.version_info.minor}"
             setup_command = (
-                f"uv venv --python {python_version} "
+                f"uv venv --allow-existing --python {python_version} "
                 "--system-site-packages /tmp/socialjev >&2 && "
                 f"{install_command} >&2 && mktemp -d /tmp/socialjev-job.XXXXXXXX"
             )
@@ -371,7 +371,7 @@ def send_result(job_directory: str, acknowledgement_timeout: float = 60) -> None
             shutil.copyfileobj(result, output)
         output.flush()
         readable, _, _ = select.select([sys.stdin.buffer], [], [], acknowledgement_timeout)
-        if readable and sys.stdin.buffer.readline() == b"received\n":
+        if readable and os.read(sys.stdin.fileno(), 1) == b"\x01":
             result_path.unlink()
             (directory / "result-received").touch()
             output.write(b"confirmed\n")
@@ -454,7 +454,7 @@ class VastJob:
             if len(serialized_result) != result_size:
                 message = "Connection closed before receiving the complete result"
                 raise ConnectionError(message)
-            transfer.stdin.write(b"received\n")
+            transfer.stdin.write(b"\x01")
             transfer.stdin.flush()
             confirmed = transfer.stdout.readline() == b"confirmed\n"
         print("Result received.", flush=True)
