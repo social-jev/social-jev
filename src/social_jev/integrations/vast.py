@@ -1,48 +1,89 @@
-"""Rent a Vast.ai instance and submit SocialJev queries through SSH."""
+"""Execute complete Python functions on a Vast.ai rental."""
 
 from __future__ import annotations
 
-import json
 import math
+import os
 import shlex
+import shutil
+import struct
 import subprocess
+import sys
 from contextlib import ExitStack
-from importlib.metadata import version
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from time import monotonic, sleep
-from typing import TYPE_CHECKING, Any, Self
+from typing import Any, Literal
 
-from .client import HttpClient
-from .context import DEFAULT_IMAGE, active_provider
+from .jobs import ComputeProvider, remote_requirements
+from .utils import (
+    print_job_completion,
+    print_job_connection_info,
+    write_temporary_pickled_arguments,
+)
 
-if TYPE_CHECKING:
-    from contextvars import Token
-    from types import TracebackType
-
-    from .context import Provider
+DEFAULT_IMAGE = "vastai/base-image:cuda-13.2-mini-py312-2026-10-23"
 
 
-class VastAI:
-    """Run SocialJev on an on-demand Vast.ai rental for the duration of a with block.
+class VastAI(ComputeProvider):
+    """A decorator for executing a Python function on a Vast.ai instance.
 
-    Register an SSH public key with Vast.ai and configure trusted SSH host keys
-    in OpenSSH before connecting. The Vast SDK reads the local API key.
+    Calling the decorated function runs its entire body remotely, streams
+    its logs, and returns its result. Losing the local connection does not
+    cancel the remote function.
+
+    By default, the instance stops afterward and retains its disk. Destruction
+    is optional and happens only after confirmed result delivery. Failed
+    deliveries retain the result and stop the instance. Stopped instances can
+    incur storage charges.
+
+    Prerequisites:
+        - Install the compute dependencies:
+          `uv pip install "social-jev[compute]"`.
+        - Create a Vast.ai account and add credit.
+        - Create an API key in the Vast.ai console, then configure it locally:
+          `uv run vastai set api-key KEY`.
+        - Add this machine's SSH public key under SSH Keys in the Vast.ai
+          console. Make its matching private key available to your SSH client.
 
     Args:
         gpu: Vast.ai GPU name, such as "H100_SXM".
         num_gpus: Number of GPUs on one instance.
         max_hourly_price: Maximum advertised instance rate in USD per hour, if supplied.
+        requirements: Additional Python packages to install remotely.
+            SocialJev and its workload dependencies are installed automatically.
+            Include any project packages imported by the decorated function.
+        instance_id: Existing rental to restart and reuse.
+        on_completion: Whether to stop or destroy the instance after confirmed
+            result delivery. Defaults to "stop", which retains its disk.
+            "destroy" deletes the entire disk, including saved outputs and
+            files on a reused instance. Failed deliveries always stop.
         **kwargs: Vast instance options such as image and disk. Disk defaults
-            to 10 GB and is also used to price offers.
+            to 40 GB and is also used to price offers. With a custom image, set
+            onstart_cmd to its startup command; SSH mode does not run the image's
+            entrypoint automatically.
 
     Examples:
-        >>> with VastAI():  # doctest: +SKIP
+        >>> @VastAI()  # doctest: +SKIP
+        ... def main(repo, requests):
         ...     model = SocialJev.from_pretrained(repo, backend="vllm")
-        ...     results = model.query(requests)
+        ...     return model.query(requests)
+        >>> results = main(repo, requests)  # doctest: +SKIP
     """
 
-    def __init__(self, **kwargs: Any):
+    def __init__(
+        self,
+        *,
+        requirements: list[str] | None = None,
+        instance_id: int | None = None,
+        on_completion: Literal["stop", "destroy"] = "stop",
+        **kwargs: Any,
+    ):
+        self.requirements = requirements or []
+        self.instance_id = instance_id
+        if on_completion not in {"stop", "destroy"}:
+            message = "on_completion must be stop or destroy"
+            raise ValueError(message)
+        self.on_completion = on_completion
         max_hourly_price = kwargs.pop("max_hourly_price", None)
         if max_hourly_price is not None and (
             not math.isfinite(max_hourly_price) or max_hourly_price <= 0
@@ -56,71 +97,118 @@ class VastAI:
             raise ValueError(message)
         self.rental_options: dict[str, Any] = {
             "image": DEFAULT_IMAGE,
-            "disk": 10,
+            "disk": 40,
             "cancel_unavail": True,
+            # SSH mode skips environment and SSH-key setup; run it without optional updates.
+            "onstart_cmd": (
+                "/opt/instance-tools/bin/entrypoint.sh --no-update-vast --no-update-portal"
+            ),
         } | kwargs
         self.max_hourly_price = max_hourly_price
-        self.context_token: Token[Provider | None] | None = None
-        self.session: ExitStack | None = None
 
-    def __enter__(self) -> Self:
-        if self.context_token is not None:
-            message = "Use a separate VastAI instance for each nested context"
-            raise RuntimeError(message)
-        self.context_token = active_provider.set(self)
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        traceback: TracebackType | None,
-    ) -> None:
-        assert self.context_token is not None
-        try:
-            if self.session is not None:
-                self.session.__exit__(exc_type, exc, traceback)
-        finally:
-            active_provider.reset(self.context_token)
-            self.context_token = None
-            self.session = None
-
-    def start(self, repo: str, *, backend: str, serve: bool, **settings: Any) -> HttpClient:
-        """Rent one instance and wait for its SocialJev worker to load."""
-        if self.context_token is None or self.session is not None:
-            message = "Load one model per VastAI context"
-            raise RuntimeError(message)
-        if backend == "transformers" and self.num_gpus != 1:
-            message = (
-                "Transformers on VastAI uses one GPU. Request one GPU or choose "
-                'backend="vllm" and configure parallelism for your workload.'
-            )
-            raise ValueError(message)
-
-        from vastai import VastAI as VastSDK  # noqa: PLC0415  # ty: ignore[unresolved-import]
-
-        config = json.dumps(
-            {"repo": repo, "backend": backend, "serve": serve, "settings": settings}
+    def submit_function(self, serialized_call: bytes) -> VastJob:
+        """Submit a detached process that owns result delivery and rental shutdown."""
+        from vastai import (  # noqa: PLC0415
+            VastAI as VastSDK,
         )
+
         vast = VastSDK()
-        offer = self.select_offer(vast)
-        deadline = monotonic() + 600
-        with ExitStack() as startup:
-            rental = vast.create_instance(
-                id=offer["id"],
-                ssh=True,
-                direct=True,
-                **self.rental_options,
+        with (
+            write_temporary_pickled_arguments(serialized_call) as arguments_path,
+            ExitStack() as setup,
+        ):
+            if self.instance_id is None:
+                offer = self.select_offer(vast)
+                rental = vast.create_instance(
+                    id=offer["id"],
+                    runtype="ssh_direc ssh_proxy",
+                    **self.rental_options,
+                )
+                instance_id = rental["new_contract"]
+                setup.callback(destroy_instance, vast, instance_id)
+            else:
+                instance_id = self.instance_id
+                setup.callback(vast.stop_instance, id=instance_id)
+                instance = vast.show_instance(id=instance_id)
+                assert instance is not None
+                if instance["cur_state"] == "stopped":
+                    response = vast.start_instance(id=instance_id)
+                    if not response["success"]:
+                        message = f"Could not start Vast.ai instance {instance_id}"
+                        raise RuntimeError(message)
+            host, port = wait_for_ssh(vast, instance_id, monotonic() + 600)
+            ssh = [
+                "ssh",
+                "-T",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "StrictHostKeyChecking=accept-new",
+                "-o",
+                "ConnectTimeout=10",
+                "-a",
+                "-p",
+                str(port),
+                "--",
+                f"root@{host}",
+            ]
+            install_command = shlex.join(
+                [
+                    "uv",
+                    "pip",
+                    "install",
+                    "--python",
+                    "/tmp/socialjev/bin/python",
+                    *remote_requirements(self.requirements),
+                    "vastai==1.0.9",
+                ]
             )
-            instance_id = rental["new_contract"]
-            startup.callback(destroy_instance, vast, instance_id)
-
-            host, port = wait_for_ssh(vast, instance_id, deadline)
-            http, async_http = connect_worker(startup, (host, port), config, backend, deadline)
-            session = startup.pop_all()
-
-        self.session = session
-        return HttpClient(http, async_http, session, backend=backend)
+            python_version = f"{sys.version_info.major}.{sys.version_info.minor}"
+            setup_command = (
+                f"uv venv --allow-existing --python {python_version} "
+                "--system-site-packages /tmp/socialjev >&2 && "
+                f"{install_command} >&2 && mktemp -d /tmp/socialjev-job.XXXXXXXX"
+            )
+            job_directory = subprocess.run(
+                [*ssh, setup_command],
+                check=True,
+                stdout=subprocess.PIPE,
+                text=True,
+            ).stdout.strip()
+            quoted_directory = shlex.quote(job_directory)
+            with arguments_path.open("rb") as arguments:
+                subprocess.run(
+                    [*ssh, f"cat > {quoted_directory}/arguments.pkl"],
+                    stdin=arguments,
+                    check=True,
+                )
+            execute_command = shlex.join(
+                [
+                    "/tmp/socialjev/bin/python",
+                    "-u",
+                    "-c",
+                    (
+                        "from social_jev.integrations.vast import execute_and_close_instance; "
+                        "import sys; execute_and_close_instance(sys.argv[1], sys.argv[2])"
+                    ),
+                    job_directory,
+                    self.on_completion,
+                ]
+            )
+            # the process owns cleanup once submission starts, even if the SSH reply is lost
+            setup.pop_all()
+            subprocess.run(
+                [
+                    *ssh,
+                    (
+                        f": > {quoted_directory}/console.log; "
+                        f"nohup {execute_command} >> {quoted_directory}/console.log "
+                        "2>&1 < /dev/null &"
+                    ),
+                ],
+                check=True,
+            )
+        return VastJob(instance_id, ssh, job_directory, self.on_completion)
 
     def select_offer(self, vast: Any) -> dict:
         """Select the cheapest available offer inside the configured ceiling."""
@@ -155,120 +243,229 @@ def destroy_instance(vast: Any, instance_id: int) -> None:
 
 
 def wait_for_ssh(vast: Any, instance_id: int, deadline: float) -> tuple[str, int]:
-    """Wait for Vast to publish the running instance's SSH address."""
+    """Wait until the rental accepts an authenticated SSH connection."""
     while monotonic() < deadline:
         instance = vast.show_instance(id=instance_id)
-        if instance and instance["actual_status"] == "running":
-            direct = instance.get("ports", {}).get("22/tcp")
-            if direct and instance.get("public_ipaddr"):
-                return instance["public_ipaddr"], int(direct[0]["HostPort"])
-            if instance.get("ssh_host") and instance.get("ssh_port"):
-                return instance["ssh_host"], int(instance["ssh_port"])
-        sleep(1)
-    message = f"Vast.ai instance {instance_id} did not become ready for SSH"
-    raise TimeoutError(message)
+        if not instance or instance["actual_status"] != "running":
+            sleep(1)
+            continue
 
+        ssh_ports = instance.get("ports", {}).get("22/tcp")
+        if ssh_ports and instance.get("public_ipaddr"):
+            host = instance["public_ipaddr"]
+            port = int(ssh_ports[0]["HostPort"])
+        elif instance.get("ssh_host") and instance.get("ssh_port"):
+            host = instance["ssh_host"]
+            port = int(instance["ssh_port"])
+        else:
+            sleep(1)
+            continue
 
-def connect_worker(startup: ExitStack, address, config, backend, deadline):
-    """Run a worker through OpenSSH and wait for its private HTTP endpoint."""
-    import httpx  # noqa: PLC0415 -- Optional compute dependency.
-
-    host, port = address
-    directory = Path(
-        startup.enter_context(TemporaryDirectory(dir="/tmp", prefix="socialjev-vast-"))
-    )
-    socket = str(directory / "query.sock")
-    log = directory / "worker.log"
-    package = "social-jev[vllm]" if backend == "vllm" else "social-jev"
-    install = shlex.join(
-        [
-            "/tmp/socialjev/bin/pip",
-            "install",
-            f"{package}=={version('social-jev')}",
-            "fastapi",
-            "uvicorn",
-        ]
-    )
-    source = Path(__file__).with_name("worker.py").read_text()
-    run = shlex.join(["/tmp/socialjev/bin/python", "-c", source])
-    command = f"python -m venv /tmp/socialjev && {install} && exec {run}"
-    with log.open("wb") as output:
-        worker = subprocess.Popen(
+        # Vast can report "running" before SSH starts accepting connections.
+        result = subprocess.run(
             [
                 "ssh",
                 "-T",
                 "-o",
                 "BatchMode=yes",
                 "-o",
-                "StrictHostKeyChecking=yes",
-                "-o",
-                "ExitOnForwardFailure=yes",
+                "StrictHostKeyChecking=accept-new",
                 "-o",
                 "ConnectTimeout=10",
                 "-a",
-                "-L",
-                f"{socket}:127.0.0.1:8000",
                 "-p",
                 str(port),
                 "--",
                 f"root@{host}",
-                command,
+                "true",
             ],
-            stdin=subprocess.PIPE,
-            stdout=output,
-            stderr=subprocess.STDOUT,
-            text=True,
+            stdout=subprocess.DEVNULL,
+            check=False,
         )
-    startup.callback(stop_ssh, worker)
-    assert worker.stdin is not None
-    with worker.stdin:
-        worker.stdin.write(config)
-
-    http = startup.enter_context(
-        httpx.Client(
-            base_url="http://localhost",
-            transport=httpx.HTTPTransport(uds=socket),
-            timeout=None,
-            trust_env=False,
-        )
-    )
-
-    def async_http():
-        return httpx.AsyncClient(
-            base_url="http://localhost",
-            transport=httpx.AsyncHTTPTransport(uds=socket),
-            timeout=None,
-            trust_env=False,
-        )
-
-    wait_for_worker(http, worker, log, deadline)
-    return http, async_http
-
-
-def wait_for_worker(http, worker, log: Path, deadline: float) -> None:
-    """Report SSH or model startup errors instead of waiting for an inference call."""
-    import httpx  # noqa: PLC0415 -- Optional compute dependency.
-
-    while monotonic() < deadline and worker.poll() is None:
-        try:
-            if http.get("/health", timeout=1).is_success:
-                return
-        except httpx.TransportError:
-            pass  # The worker has not opened its listening socket yet.
+        if result.returncode == 0:
+            return host, port
         sleep(1)
-    with log.open("rb") as stream:
-        stream.seek(max(0, log.stat().st_size - 4000))
-        details = stream.read().decode(errors="replace").strip()
-    message = f"Vast.ai worker did not start:\n{details}"
-    raise RuntimeError(message)
+
+    message = f"Vast.ai instance {instance_id} did not become ready for SSH"
+    raise TimeoutError(message)
 
 
-def stop_ssh(worker: subprocess.Popen) -> None:
-    """Close the query tunnel before destroying its instance."""
-    if worker.poll() is None:
-        worker.terminate()
+def execute_and_close_instance(job_directory: str, on_completion: str = "stop") -> None:
+    """Function execution supervised on the rental, independent of the SSH watcher."""
+    from vastai import VastAI as VastSDK  # noqa: PLC0415 -- optional provider SDK.
+
+    directory = Path(job_directory)
+    vast = VastSDK(api_key=os.environ["CONTAINER_API_KEY"])
+    instance_id = int(os.environ["CONTAINER_ID"])
+    result_received = False
+    try:
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-u",
+                "-c",
+                (
+                    "from social_jev.integrations.jobs import execute_from_file; "
+                    "import sys; execute_from_file(sys.argv[1])"
+                ),
+                job_directory,
+            ],
+            check=False,
+        )
+        # publish the complete status atomically so the watcher cannot read an empty file
+        status = directory / "exit-code.tmp"
+        status.write_text(str(result.returncode))
+        status.replace(directory / "exit-code")
+        if result.returncode == 0:
+            result_received = wait_for_result_receipt(directory)
+    finally:
         try:
-            worker.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            worker.kill()
-            worker.wait()
+            (directory / "arguments.pkl").unlink(missing_ok=True)
+            (directory / "result.tmp").unlink(missing_ok=True)
+        finally:
+            if result_received and on_completion == "destroy":
+                print(f"Destroying Vast instance {instance_id} and its disk.", flush=True)
+                destroy_instance(vast, instance_id)
+            else:
+                print(f"Stopping Vast instance {instance_id}; disk retained.", flush=True)
+                response = vast.stop_instance(id=instance_id)
+                if not response["success"]:
+                    message = (
+                        f"Could not stop Vast.ai instance {instance_id}; check the Vast.ai console"
+                    )
+                    raise RuntimeError(message)
+
+
+def wait_for_result_receipt(directory: Path, grace_seconds: float = 60) -> bool:
+    """Allow retrieval to start, then wait for any active transfer before shutdown."""
+    import fcntl  # noqa: PLC0415 -- runs on the rental, not the caller's OS.
+
+    deadline = monotonic() + grace_seconds
+    while not (directory / "transfer-started").exists() and monotonic() < deadline:
+        sleep(min(0.1, max(0, deadline - monotonic())))
+
+    with (directory / "transfer.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        # late retrieval must not start once the supervisor has decided to stop
+        (directory / "delivery-closed").touch()
+        return (directory / "result-received").exists()
+
+
+def send_result(job_directory: str, acknowledgement_timeout: float = 60) -> None:
+    """Send the result over SSH and delete it only after the caller acknowledges it."""
+    import fcntl  # noqa: PLC0415 -- runs only on the rental.
+    import select  # noqa: PLC0415
+
+    directory = Path(job_directory)
+    result_path = directory / "result.pkl"
+    with (directory / "transfer.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if (directory / "delivery-closed").exists():
+            message = "Result delivery closed; restart the instance to retrieve the saved result"
+            raise RuntimeError(message)
+        (directory / "transfer-started").touch()
+        output = sys.stdout.buffer
+        output.write(struct.pack("!Q", result_path.stat().st_size))
+        with result_path.open("rb") as result:
+            shutil.copyfileobj(result, output)
+        output.flush()
+        readable, _, _ = select.select([sys.stdin.buffer], [], [], acknowledgement_timeout)
+        if readable and os.read(sys.stdin.fileno(), 1) == b"\x01":
+            result_path.unlink()
+            (directory / "result-received").touch()
+            output.write(b"confirmed\n")
+            output.flush()
+
+
+def stream_job_logs(job_directory: str) -> None:
+    """Stream the remote log and exit with the function process's status."""
+    directory = Path(job_directory)
+    status = directory / "exit-code"
+    with (directory / "console.log").open() as log:
+        while not status.exists():
+            print(log.read(), end="", flush=True)
+            sleep(0.5)
+        print(log.read(), end="", flush=True)
+    raise SystemExit(int(status.read_text()))
+
+
+class VastJob:
+    """SSH observation and result retrieval for an independently running rental."""
+
+    def __init__(
+        self, instance_id: int, ssh: list[str], job_directory: str, on_completion: str = "stop"
+    ):
+        self.instance_id = instance_id
+        self.ssh = ssh
+        self.job_directory = job_directory
+        self.on_completion = on_completion
+
+    def print_connection_info(self) -> None:
+        directory = shlex.quote(self.job_directory)
+        print_job_connection_info(
+            job_id=str(self.instance_id),
+            watch_command=shlex.join([*self.ssh, f"tail -n 100 -F {directory}/console.log"]),
+        )
+        print(f"Result on instance {self.instance_id}: {self.job_directory}/result.pkl", flush=True)
+
+    def result(self) -> bytes:
+        stream_logs_command = shlex.join(
+            [
+                "/tmp/socialjev/bin/python",
+                "-u",
+                "-c",
+                (
+                    "from social_jev.integrations.vast import stream_job_logs; "
+                    "import sys; stream_job_logs(sys.argv[1])"
+                ),
+                self.job_directory,
+            ]
+        )
+        process = subprocess.run([*self.ssh, stream_logs_command], check=False)
+        process.check_returncode()
+        send_result_command = shlex.join(
+            [
+                "/tmp/socialjev/bin/python",
+                "-u",
+                "-c",
+                (
+                    "from social_jev.integrations.vast import send_result; "
+                    "import sys; send_result(sys.argv[1])"
+                ),
+                self.job_directory,
+            ]
+        )
+        print("Downloading result.", flush=True)
+        with subprocess.Popen(
+            [*self.ssh, send_result_command],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+        ) as transfer:
+            assert transfer.stdout is not None
+            assert transfer.stdin is not None
+            header_size = struct.calcsize("!Q")
+            header = transfer.stdout.read(header_size)
+            if len(header) != header_size:
+                message = "Connection closed before receiving the result size"
+                raise ConnectionError(message)
+            result_size = struct.unpack("!Q", header)[0]
+            serialized_result = transfer.stdout.read(result_size)
+            if len(serialized_result) != result_size:
+                message = "Connection closed before receiving the complete result"
+                raise ConnectionError(message)
+            transfer.stdin.write(b"\x01")
+            transfer.stdin.flush()
+            confirmed = transfer.stdout.readline() == b"confirmed\n"
+        print("Result received.", flush=True)
+        print_job_completion(
+            job_id=str(self.instance_id),
+            storage=(
+                "The instance will be destroyed, including its disk."
+                if confirmed and self.on_completion == "destroy"
+                else "Receipt acknowledgement could not be confirmed; check the Vast console "
+                "for the instance status."
+                if not confirmed
+                else "The instance stops and retains its disk."
+            ),
+        )
+        return serialized_result

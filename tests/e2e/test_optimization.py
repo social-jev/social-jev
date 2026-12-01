@@ -12,6 +12,9 @@ from social_jev.metrics import f1
 class ParityModel(SocialJev):
     """Score the test query without loading a checkpoint."""
 
+    def __init__(self):
+        """Inference is supplied directly by this test double."""
+
     def query(self, requests):
         rows = []
         for request in requests if isinstance(requests, list) else [requests]:
@@ -34,7 +37,7 @@ def test_custom_reflection_model_explains_missing_dependency(monkeypatch):
 
     monkeypatch.setattr(optim, "find_spec", lambda _name: None)
     monkeypatch.setattr(async_gepa, "optimize", lambda **_kwargs: pytest.fail("Started optimizer"))
-    model = ParityModel(processor=None, engine=None)
+    model = ParityModel()
 
     with pytest.raises(ImportError, match=r"custom reflection model.*uv pip install litellm"):
         model.optimize(
@@ -46,7 +49,7 @@ def test_custom_reflection_model_explains_missing_dependency(monkeypatch):
 
 def test_evaluation_accuracy_counts_exact_matches():
     """Average correct and incorrect predictions with the default metric."""
-    model = ParityModel(processor=None, engine=None)
+    model = ParityModel()
     query = Query(text="improved", options=["Even", "Odd"])
     data = [{"state": "2", "label": 0}, {"state": "4", "label": 1}]
 
@@ -55,7 +58,7 @@ def test_evaluation_accuracy_counts_exact_matches():
 
 def test_evaluation_f1_uses_first_option():
     """Distinguish first-option and second-option F1 on asymmetric predictions."""
-    model = ParityModel(processor=None, engine=None)
+    model = ParityModel()
     query = Query(text="improved", options=["Even", "Odd"])
     data = [
         {"state": "0", "label": 0},
@@ -129,7 +132,7 @@ def test_optimization_returns_the_winning_query_and_scores(monkeypatch, continuo
     else:
         kwargs = {"scheduler": None, "custom_candidate_proposer": propose}
 
-    model = ParityModel(processor=None, engine=None)
+    model = ParityModel()
     optimization = model.optimize(
         query=original,
         trainset=trainset,

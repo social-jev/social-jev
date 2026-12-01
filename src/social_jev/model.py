@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -11,7 +12,6 @@ from transformers import AutoTokenizer
 from .config import SocialJevConfig
 from .data import Processor
 from .evaluation import evaluate
-from .integrations.context import active_provider
 from .metrics import accuracy
 from .types import OptimizationResult
 
@@ -22,7 +22,6 @@ if TYPE_CHECKING:
 
     from .data import Sample
     from .evaluation import OnlineEval
-    from .integrations.context import RemoteClient
     from .training import TrainConfig
     from .types import EvaluationResult, Metrics, Query, QueryResult, Request
 
@@ -57,37 +56,17 @@ class SocialJev:
         >>> model.stop()  # doctest: +SKIP
     """
 
-    def __init__(
-        self,
-        processor: Processor | None,
-        engine,
-        *,
-        serve: bool = False,
-        remote: RemoteClient | None = None,
-    ):
-        """A model assembled from local components or a remote connection.
-
-        Users normally construct instances through `from_pretrained()`.
+    def __init__(self, processor: Processor, engine, *, serve: bool = False):
+        """A model assembled from its request processor and inference engine.
 
         Args:
-            processor: Converts requests into model inputs and scores into
-                answers. None when processing happens on a remote machine.
-            engine: Runs the model locally. None for a remote model.
+            processor: Converts requests into model inputs and scores into answers.
+            engine: Executes the model on this machine.
             serve: Whether this instance uses a managed vLLM server.
-            remote: Connection to a model running on a remote machine.
         """
-        self.local_processor = processor
+        self.processor = processor
         self.engine = engine
         self.serve = serve
-        self.remote = remote
-
-    @property
-    def processor(self) -> Processor:
-        """Access request processing on the machine that loaded the model."""
-        if self.local_processor is None:
-            message = "Request processing runs on the remote worker"
-            raise AttributeError(message)
-        return self.local_processor
 
     @classmethod
     def from_pretrained(cls, repo, *, backend=None, serve=False, **kwargs):
@@ -129,10 +108,6 @@ class SocialJev:
         if backend not in {"transformers", "vllm"} or (serve and backend != "vllm"):
             message = "Choose transformers offline, vllm offline, or vllm with serve=True"
             raise ValueError(message)
-        provider = active_provider.get()
-        if provider is not None:
-            remote = provider.start(str(repo), backend=backend, serve=serve, **kwargs)
-            return cls(None, None, serve=serve, remote=remote)
         if isinstance(repo, Path):
             repo = repo.expanduser().resolve()
         else:
@@ -166,16 +141,12 @@ class SocialJev:
 
     def query(self, requests: Request | list[Request]) -> list[list[QueryResult]]:
         """Submit requests synchronously; results are ordered by document, then query."""
-        if self.remote is not None:
-            return self.remote.submit(requests)
         encoded = self.processor.encode(requests)
         scores = self.engine.process(encoded.inputs)
         return self.processor.decode(scores, encoded)
 
     async def aquery(self, requests: Request | list[Request]) -> list[list[QueryResult]]:
         """Submit requests asynchronously with vLLM; results are ordered by document, then query."""
-        if self.remote is not None:
-            return await self.remote.asubmit(requests)
         if not hasattr(self.engine, "aprocess"):
             message = "aquery requires backend='vllm'"
             raise RuntimeError(message)
@@ -237,10 +208,7 @@ class SocialJev:
 
     def stop(self):
         """Release model resources and stop any server launched by this instance."""
-        if self.remote is not None:
-            self.remote.close()
-        else:
-            self.engine.stop()
+        self.engine.stop()
 
     @staticmethod
     def train(  # noqa: PLR0913 -- public training inputs and output destinations.
@@ -264,7 +232,8 @@ class SocialJev:
         DCP training checkpoint restores the saved training state so the run
         can continue.
 
-        For multiple GPUs, launch the calling script with `torchrun`.
+        For multiple GPUs locally, launch the calling script with `torchrun`.
+        Inside a compute-provider decorator, training launches its own GPU processes.
         Each process participates in training; only the main process writes
         the final Hugging Face export.
 
@@ -274,7 +243,10 @@ class SocialJev:
             revision: Repository revision to load. Applies to Hugging Face
                 repositories.
             trainset: Callable returning a fresh iterable of labeled Sample
-                objects.
+                objects. For remote training, load the dataset inside this callable
+                so fetching happens on the rented machine. Script-defined helper
+                functions can travel with it; imported modules must be installed
+                remotely. Captured in-memory data may also be serialized.
             valset: Optional callable returning validation samples.
             evals: Optional named benchmarks evaluated using the current model
                 weights. Each name identifies its results in the logs.
@@ -291,14 +263,23 @@ class SocialJev:
         Returns:
             None. Outputs are saved before training resources are released.
         """
-        from .training import Trainer  # noqa: PLC0415 -- optional training dependencies.
+        inputs = {
+            "config": config,
+            "repo": repo,
+            "revision": revision,
+            "trainset": trainset,
+            "valset": valset,
+            "evals": evals,
+            "run_dir": run_dir,
+        }
+        if os.environ.get("SOCIAL_JEV_REMOTE_JOB") == "1" and "LOCAL_RANK" not in os.environ:
+            import cloudpickle  # noqa: PLC0415 -- optional remote runtime.
 
-        Trainer(
-            config,
-            repo=repo,
-            revision=revision,
-            trainset=trainset,
-            valset=valset,
-            evals=evals,
-            run_dir=run_dir,
-        ).run(final_save_to=final_save_to)
+            from .integrations.training import run_training_with_torchrun  # noqa: PLC0415
+
+            run_training_with_torchrun(cloudpickle.dumps((inputs, final_save_to)))
+            return
+
+        from .training.trainer import Trainer  # noqa: PLC0415 -- optional training runtime.
+
+        Trainer(**inputs).run(final_save_to=final_save_to)

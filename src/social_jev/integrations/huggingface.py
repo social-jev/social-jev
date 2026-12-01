@@ -1,130 +1,172 @@
-"""Run SocialJev on a temporary Hugging Face Job."""
+"""Execute complete Python functions on Hugging Face Jobs."""
 
 from __future__ import annotations
 
-import json
 import shlex
-from contextlib import ExitStack, suppress
-from importlib.metadata import version
-from pathlib import Path
-from time import sleep
-from typing import TYPE_CHECKING, Any, Self
+import sys
+from secrets import token_urlsafe
+from typing import Any
 
-from .client import HttpClient
-from .context import active_provider
-
-if TYPE_CHECKING:
-    from contextvars import Token
-    from types import TracebackType
-
-    from .context import Provider
+from .jobs import ComputeProvider, execute_from_file, remote_requirements
+from .utils import (
+    print_job_completion,
+    print_job_connection_info,
+    write_temporary_pickled_arguments,
+)
 
 
-class HuggingFaceJobs:
-    """Run SocialJev inference on a Hugging Face Job within a with block.
+class HuggingFaceJobs(ComputeProvider):
+    """A decorator for executing a Python function on Hugging Face Jobs.
+
+    Calling the decorated function runs its entire body remotely, streams
+    its logs, and returns its result. Losing the local connection does not
+    cancel the remote function.
+
+    Arguments and return values are transferred through a private Hub bucket.
+    Arguments are deleted after loading, and return values after successful
+    retrieval. Failed deliveries retain their result for recovery. Files
+    explicitly saved by the function are not deleted.
+
+    Prerequisites:
+        - Install `social-jev[compute]` with `uv pip install`.
+        - Enable Hugging Face Jobs billing.
+        - Authenticate with `uv run hf auth login`, using a token with Jobs
+          and bucket permissions.
 
     Args:
-        **kwargs: Hugging Face job options such as flavor, timeout, image, and secrets.
-            The local Hub login authenticates job management and query requests.
+        requirements: Additional Python packages to install remotely.
+            SocialJev and its workload dependencies are installed automatically.
+            Include any project packages imported by the decorated function.
+        **kwargs: Jobs options, including flavor, timeout, image, volumes and secrets.
+            The default flavor is "h200". The submission credential is supplied
+            remotely as HF_TOKEN unless secrets already specifies HF_TOKEN.
 
     Examples:
-        >>> with HuggingFaceJobs(flavor="h200", timeout="1h"):  # doctest: +SKIP
+        >>> @HuggingFaceJobs(flavor="h200", timeout="1h")  # doctest: +SKIP
+        ... def main(repo, requests):
         ...     model = SocialJev.from_pretrained(repo, backend="vllm")
-        ...     results = model.query(requests)
+        ...     return model.query(requests)
+        >>> results = main(repo, requests)  # doctest: +SKIP
     """
 
-    def __init__(self, **kwargs: Any):
-        if kwargs.get("expose_public"):
-            message = "HuggingFaceJobs requires authenticated access to its worker"
-            raise ValueError(message)
-        self.options: dict[str, Any] = {"image": "python:3.12", "flavor": "h200"} | kwargs
-        self.context_token: Token[Provider | None] | None = None
-        self.session: ExitStack | None = None
+    def __init__(self, *, requirements: list[str] | None = None, **kwargs: Any):
+        self.requirements = requirements or []
+        python_version = f"{sys.version_info.major}.{sys.version_info.minor}"
+        self.options: dict[str, Any] = {
+            "image": f"python:{python_version}",
+            "flavor": "h200",
+        } | kwargs
 
-    def __enter__(self) -> Self:
-        if self.context_token is not None:
-            message = "Use a separate HuggingFaceJobs instance for each nested context"
-            raise RuntimeError(message)
-        self.context_token = active_provider.set(self)
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        traceback: TracebackType | None,
-    ) -> None:
-        assert self.context_token is not None
-        try:
-            if self.session is not None:
-                self.session.__exit__(exc_type, exc, traceback)
-        finally:
-            active_provider.reset(self.context_token)
-            self.context_token = None
-            self.session = None
-
-    def start(self, repo: str, *, backend: str, serve: bool, **settings: Any) -> HttpClient:
-        """Start a job and connect to the worker through the authenticated Jobs proxy."""
-        if self.context_token is None or self.session is not None:
-            message = "Load one model per HuggingFaceJobs context"
-            raise RuntimeError(message)
-
-        import httpx  # noqa: PLC0415 -- Optional compute dependency.
-        from huggingface_hub import HfApi  # noqa: PLC0415 -- Optional compute dependency.
-        from huggingface_hub.utils import build_hf_headers  # noqa: PLC0415
+    def submit_function(self, serialized_call: bytes) -> HuggingFaceJob:
+        """Stage the function and submit a job with a writable result directory."""
+        from huggingface_hub import HfApi, get_token  # noqa: PLC0415
+        from huggingface_hub.errors import HfHubHTTPError  # noqa: PLC0415
 
         options = self.options.copy()
-        hf_token = options.pop("token", True)
-        headers = build_hf_headers(token=hf_token)
-        api = HfApi(token=hf_token)
-        config = json.dumps(
-            {"repo": repo, "backend": backend, "serve": serve, "settings": settings}
-        )
-        options["secrets"] = {**(options.get("secrets") or {}), "MODEL_CONFIG": config}
-
-        with ExitStack() as startup:
-            job = api.run_job(command=worker_command(backend), expose=[8000], **options)
-            namespace = job.owner.name
-            startup.callback(api.cancel_job, job_id=job.id, namespace=namespace)
-            url = f"https://{job.id}--8000.hf.jobs"
-            http = startup.enter_context(httpx.Client(base_url=url, headers=headers, timeout=None))
-            wait_for_worker(api, job.id, namespace, http)
-
-            def async_http():
-                return httpx.AsyncClient(base_url=url, headers=headers, timeout=None)
-
-            session = startup.pop_all()
-
-        self.session = session
-        return HttpClient(http, async_http, session, backend=backend)
-
-
-def worker_command(backend: str) -> list[str]:
-    """Install the matching release and run the shared worker inside the job."""
-    package = "social-jev[vllm]" if backend == "vllm" else "social-jev"
-    requirement = f"{package}=={version('social-jev')}"
-    install = shlex.join(["python", "-m", "pip", "install", requirement, "fastapi", "uvicorn"])
-    source = Path(__file__).with_name("worker.py").read_text()
-    run = shlex.join(["python", "-c", source, "--job"])
-    return ["sh", "-c", f"{install} && exec {run}"]
-
-
-def wait_for_worker(api: Any, job_id: str, namespace: str, http: Any) -> None:
-    """Wait for the model to load or report the job's terminal status."""
-    import httpx  # noqa: PLC0415 -- Optional compute dependency.
-
-    while True:
-        status = api.inspect_job(job_id=job_id, namespace=namespace).status
-        if status.stage in {"ERROR", "COMPLETED", "CANCELED", "DELETED"}:
-            message = (
-                f"Hugging Face Job {job_id} ended during startup: {status.stage} {status.message}"
+        api = HfApi(token=options.pop("token", True))
+        namespace = options.get("namespace") or api.whoami()["name"]
+        bucket = f"{namespace}/jobs-artifacts"
+        api.create_bucket(bucket_id=bucket, exist_ok=True, private=True)
+        if not api.bucket_info(bucket_id=bucket).private:
+            message = "The jobs-artifacts bucket must be private for serialized function calls"
+            raise ValueError(message)
+        folder = token_urlsafe(24)
+        with write_temporary_pickled_arguments(serialized_call) as arguments_path:
+            arguments_mount = api.sync_job_volume(
+                str(arguments_path.parent),
+                "/socialjev-job",
+                namespace=namespace,
+                remote_name=folder,
+                read_only=False,
             )
+        options["secrets"] = {
+            "HF_TOKEN": api.token if isinstance(api.token, str) else get_token(),
+            **(options.get("secrets") or {}),
+        }
+        options["volumes"] = [*(options.get("volumes") or []), arguments_mount]
+        install_command = shlex.join(
+            ["uv", "pip", "install", "--system", *remote_requirements(self.requirements)]
+        )
+        execute_command = shlex.join(
+            [
+                "python",
+                "-u",
+                "-c",
+                (
+                    "from social_jev.integrations.huggingface import execute_hub_function; "
+                    "import sys; execute_hub_function('/socialjev-job', sys.argv[1], sys.argv[2])"
+                ),
+                bucket,
+                folder,
+            ]
+        )
+        command = [
+            "sh",
+            "-c",
+            (f"python -m pip install uv && {install_command} && exec {execute_command}"),
+        ]
+        try:
+            job = api.run_job(command=command, **options)
+        except HfHubHTTPError as error:
+            # explicit rejection means no job can still need these arguments
+            if error.response.status_code in {400, 401, 402, 403, 404, 422, 429}:
+                api.batch_bucket_files(bucket, delete=[f"{folder}/arguments.pkl"])
+            raise
+        return HuggingFaceJob(api, job, bucket, folder)
+
+
+def execute_hub_function(job_directory: str, bucket: str, folder: str) -> None:
+    """Load the submitted call and remove its bucket copy before execution."""
+    from huggingface_hub import HfApi  # noqa: PLC0415
+
+    api = HfApi()
+
+    def delete_arguments():
+        api.batch_bucket_files(bucket, delete=[f"{folder}/arguments.pkl"])
+
+    execute_from_file(job_directory, delete_arguments=delete_arguments)
+
+
+class HuggingFaceJob:
+    """Job observation and return-value retrieval through the Hub bucket."""
+
+    def __init__(self, api, job, bucket: str, folder: str):
+        self.api = api
+        self.job = job
+        self.bucket = bucket
+        self.folder = folder
+
+    def print_connection_info(self) -> None:
+        print_job_connection_info(
+            job_id=f"{self.job.owner.name}/{self.job.id}",
+            watch_command=(
+                f"uv run hf jobs logs {self.job.id} --namespace {self.job.owner.name} --follow"
+            ),
+        )
+        print(f"Result: hf://buckets/{self.bucket}/{self.folder}/result.pkl", flush=True)
+
+    def result(self) -> bytes:
+        from huggingface_hub import HfFileSystem  # noqa: PLC0415
+
+        job_id, namespace = self.job.id, self.job.owner.name
+        for line in self.api.fetch_job_logs(job_id=job_id, namespace=namespace, follow=True):
+            print(line, flush=True)
+        finished_job = self.api.wait_for_job(job_id=job_id, namespace=namespace)
+        if finished_job.status.stage != "COMPLETED":
+            message = f"Remote function failed: {finished_job.status.message}"
             raise RuntimeError(message)
-        if status.stage == "RUNNING":
-            with suppress(httpx.TransportError):
-                response = http.get("/health", timeout=5)
-                if response.status_code in {401, 403}:
-                    response.raise_for_status()
-                if response.is_success:
-                    return
-        sleep(1)
+        filesystem = HfFileSystem(token=self.api.token)
+        print("Downloading result.", flush=True)
+        with filesystem.open(f"buckets/{self.bucket}/{self.folder}/result.pkl", "rb") as result:
+            serialized_result = result.read()
+        print("Result received.", flush=True)
+        # disconnects leave the result available for later retrieval with Hub tools
+        self.api.batch_bucket_files(
+            self.bucket,
+            delete=[f"{self.folder}/result.pkl"],
+        )
+        print_job_completion(
+            job_id=f"{namespace}/{job_id}",
+            storage="Files on persistent Hub storage remain there and may incur storage charges.",
+        )
+        return serialized_result

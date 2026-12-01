@@ -1,128 +1,305 @@
-import asyncio
-import json
+"""Exercise rental ownership and result transport without renting compute."""
+
+import struct
+import subprocess
 import sys
+from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-import httpx
 import pytest
 
-from social_jev import Query, QueryResult, Request, SocialJev
 from social_jev.integrations import VastAI, vast
+from social_jev.integrations.jobs import execute_decorated_user_function
 
 
-@pytest.mark.parametrize(
-    ("backend", "serve"), [("transformers", False), ("vllm", False), ("vllm", True)]
-)
-def test_vast_runs_queries_and_destroys_rental(monkeypatch, backend, serve):
-    pytest.importorskip("uvicorn")
-    testclient = pytest.importorskip("fastapi.testclient")
-    from social_jev.integrations import worker  # noqa: PLC0415
-
-    sdk = fake_rental(monkeypatch)
-    active = 0
-    both_started = asyncio.Event()
-
-    def predict(requests):
-        return [
-            [QueryResult(choice=request.state, probabilities={request.state: 1.0})]
-            for request in requests
-        ]
-
-    async def apredict(requests):
-        nonlocal active
-        active += 1
-        if active == 2:
-            both_started.set()
-        await asyncio.wait_for(both_started.wait(), timeout=2)
-        return predict(requests)
-
-    remote = SimpleNamespace(
-        query=predict, aquery=apredict, stop=Mock(), engine=SimpleNamespace(model=Mock())
-    )
-    load = Mock(return_value=remote)
-
-    def connect(startup, _address, config, _backend, _deadline):
-        with monkeypatch.context() as patch:
-            patch.setattr(worker.SocialJev, "from_pretrained", load)
-            app = worker.create_app(**json.loads(config))
-        http = startup.enter_context(testclient.TestClient(app))
-
-        def async_http():
-            return httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app), base_url="http://worker"
-            )
-
-        return http, async_http
-
-    monkeypatch.setattr(vast, "connect_worker", connect)
-    query = Query(text="Pick a topic", options=["Transport", "Education"])
-    requests = [Request(state=topic, queries=[query]) for topic in query.options]
-
-    with VastAI():
-        model = SocialJev.from_pretrained("test/model", backend=backend, serve=serve)
-        check_queries(model, requests, backend, query.options)
-
-    load.assert_called_once_with("test/model", backend=backend, serve=serve)
-    remote.stop.assert_called_once_with()
-    sdk.destroy_instance.assert_called_once_with(id=12)
-    assert sdk.search_offers.call_args.kwargs["storage"] == 10
-    assert "dph_total<=" not in sdk.search_offers.call_args.kwargs["query"]
-    assert sdk.create_instance.call_args.kwargs["disk"] == 10
-
-
-def test_vast_destroys_rental_when_ssh_fails(monkeypatch):
-    sdk = fake_rental(monkeypatch)
-    connect = Mock(side_effect=RuntimeError("Host key verification failed"))
-    monkeypatch.setattr(vast, "connect_worker", connect)
-    provider = VastAI(max_hourly_price=1.0, disk=80, image="custom:latest")
-    with provider, pytest.raises(RuntimeError, match="Host key verification"):
-        SocialJev.from_pretrained("test/model", backend="vllm")
-    sdk.destroy_instance.assert_called_once_with(id=12)
-    assert sdk.search_offers.call_args.kwargs["storage"] == 80
-    assert "dph_total<=1.0" in sdk.search_offers.call_args.kwargs["query"]
-    sdk.create_instance.assert_called_once_with(
-        id=5, image="custom:latest", disk=80, ssh=True, direct=True, cancel_unavail=True
-    )
-
-
-def fake_rental(monkeypatch):
+@pytest.fixture
+def rental(monkeypatch):
     sdk = Mock()
     sdk.search_offers.return_value = [{"id": 5, "dph_total": 0.5}]
     sdk.create_instance.return_value = {"new_contract": 12}
-    sdk.show_instance.return_value = {
-        "actual_status": "running",
-        "ssh_host": "test.invalid",
-        "ssh_port": 2200,
-    }
     sdk.destroy_instance.return_value = {"success": True}
-    monkeypatch.setitem(sys.modules, "vastai", SimpleNamespace(VastAI=Mock(return_value=sdk)))
-    return sdk
+    sdk.start_instance.return_value = {"success": True}
+    sdk.show_instance.return_value = {"cur_state": "stopped"}
+    monkeypatch.setitem(sys.modules, "vastai", SimpleNamespace(VastAI=lambda **_kwargs: sdk))
+    monkeypatch.setattr(vast, "wait_for_ssh", lambda *_args: ("host", 22))
+    result = []
+
+    def ssh(command, **kwargs):
+        output = None
+        if "mktemp" in command[-1]:
+            output = "/tmp/socialjev-job.example\n"
+        elif "cat >" in command[-1]:
+            result.append(execute_decorated_user_function(kwargs["stdin"].read()))
+        return subprocess.CompletedProcess(command, 0, stdout=output)
+
+    run = Mock(side_effect=ssh)
+    monkeypatch.setattr(subprocess, "run", run)
+
+    def download(command, **_kwargs):
+        if "send_result" not in command[-1]:
+            raise AssertionError(command)
+        process = Mock()
+        process.stdout = BytesIO(struct.pack("!Q", len(result[0])) + result[0] + b"confirmed\n")
+        process.stdin = BytesIO()
+        process.__enter__ = Mock(return_value=process)
+        process.__exit__ = Mock(return_value=False)
+        return process
+
+    monkeypatch.setattr(subprocess, "Popen", download)
+    return sdk, run
 
 
-def check_queries(model, requests, backend, options):
-    if backend == "transformers":
-        assert [row[0].choice for row in model.query(requests)] == options
-        with pytest.raises(RuntimeError, match="aquery requires"):
-            asyncio.run(model.aquery(requests))
+def test_vast_submits_function_and_retrieves_result(rental):
+    sdk, run = rental
+    assert VastAI(max_hourly_price=1.0)(lambda: {"result": 7})() == {"result": 7}
+    sdk.destroy_instance.assert_not_called()
+    assert (
+        sdk.create_instance.call_args.kwargs["onstart_cmd"]
+        == "/opt/instance-tools/bin/entrypoint.sh --no-update-vast --no-update-portal"
+    )
+    assert any("nohup" in call.args[0][-1] for call in run.call_args_list)
+    assert any("uv venv --allow-existing" in call.args[0][-1] for call in run.call_args_list)
+    assert "stream_job_logs" in run.call_args.args[0][-1]
+
+
+@pytest.mark.parametrize("stage", ["setup", "upload", "submit", "watch"])
+def test_vast_disconnect_only_destroys_unsubmitted_rental(rental, stage):
+    sdk, run = rental
+    original = run.side_effect
+    marker = {
+        "setup": "mktemp",
+        "upload": "cat >",
+        "submit": "nohup",
+        "watch": "stream_job_logs",
+    }[stage]
+
+    def disconnect(command, **kwargs):
+        if marker in command[-1]:
+            raise subprocess.CalledProcessError(255, command)
+        return original(command, **kwargs)
+
+    run.side_effect = disconnect
+    with pytest.raises(subprocess.CalledProcessError):
+        VastAI()(lambda: 1)()
+    if stage in {"setup", "upload"}:
+        sdk.destroy_instance.assert_called_once_with(id=12)
     else:
-
-        async def overlap():
-            return await asyncio.gather(*(model.aquery(item) for item in requests))
-
-        assert [batch[0][0].choice for batch in asyncio.run(overlap())] == options
+        sdk.destroy_instance.assert_not_called()
 
 
-def test_vast_destroys_rental_on_keyboard_interrupt(monkeypatch):
-    sdk = fake_rental(monkeypatch)
-    monkeypatch.setattr(vast, "connect_worker", Mock(return_value=(Mock(), Mock())))
-    with pytest.raises(KeyboardInterrupt):
-        interrupt_query()
+def test_vast_reuses_and_restarts_existing_rental(rental):
+    sdk, _run = rental
+    assert VastAI(instance_id=42)(lambda: "resumed")() == "resumed"
+    sdk.start_instance.assert_called_once_with(id=42)
+    sdk.create_instance.assert_not_called()
+    sdk.search_offers.assert_not_called()
+    sdk.destroy_instance.assert_not_called()
 
-    sdk.destroy_instance.assert_called_once_with(id=12)
+
+def test_vast_reused_rental_is_stopped_not_destroyed_on_startup_failure(rental):
+    sdk, run = rental
+    run.side_effect = ConnectionError("SSH unavailable")
+    with pytest.raises(ConnectionError, match="SSH unavailable"):
+        VastAI(instance_id=42)(lambda: None)()
+    sdk.stop_instance.assert_called_once_with(id=42)
+    sdk.destroy_instance.assert_not_called()
 
 
-def interrupt_query():
-    with VastAI(max_hourly_price=1.0):
-        SocialJev.from_pretrained("test/model", backend="vllm")
-        raise KeyboardInterrupt
+@pytest.mark.parametrize("exit_code", [0, 3])
+@pytest.mark.parametrize("acknowledged", [False, True])
+@pytest.mark.parametrize("on_completion", ["stop", "destroy"])
+def test_remote_supervisor_closes_after_delivery(
+    monkeypatch, tmp_path, exit_code, acknowledged, on_completion
+):
+    sdk = Mock()
+    sdk.stop_instance.return_value = {"success": True}
+    sdk.destroy_instance.return_value = {"success": True}
+    monkeypatch.setitem(sys.modules, "vastai", SimpleNamespace(VastAI=lambda **_kwargs: sdk))
+    monkeypatch.setenv("CONTAINER_API_KEY", "test-key")
+    monkeypatch.setenv("CONTAINER_ID", "12")
+    monkeypatch.setattr(
+        subprocess, "run", lambda *args, **_kwargs: subprocess.CompletedProcess(args, exit_code)
+    )
+    receipt = Mock(return_value=acknowledged)
+    monkeypatch.setattr(vast, "wait_for_result_receipt", receipt)
+    (tmp_path / "arguments.pkl").write_bytes(b"arguments")
+    (tmp_path / "result.tmp").write_bytes(b"partial")
+    (tmp_path / "user-checkpoint").write_bytes(b"keep")
+    vast.execute_and_close_instance(str(tmp_path), on_completion)
+    assert (tmp_path / "exit-code").read_text() == str(exit_code)
+    assert not (tmp_path / "arguments.pkl").exists()
+    assert not (tmp_path / "result.tmp").exists()
+    assert (tmp_path / "user-checkpoint").read_bytes() == b"keep"
+    if exit_code == 0 and acknowledged and on_completion == "destroy":
+        sdk.destroy_instance.assert_called_once_with(id=12)
+        sdk.stop_instance.assert_not_called()
+    else:
+        sdk.stop_instance.assert_called_once_with(id=12)
+        sdk.destroy_instance.assert_not_called()
+    assert receipt.call_count == (exit_code == 0)
+
+
+def test_watcher_returns_remote_failure(tmp_path, capsys):
+    (tmp_path / "console.log").write_text("function failed\n")
+    (tmp_path / "exit-code").write_text("3")
+    with pytest.raises(SystemExit) as error:
+        vast.stream_job_logs(str(tmp_path))
+    assert error.value.code == 3
+    assert capsys.readouterr().out == "function failed\n"
+
+
+@pytest.mark.parametrize("direct", [False, True])
+def test_ssh_readiness_retries_until_authenticated(monkeypatch, direct):
+    sdk = Mock()
+    sdk.show_instance.return_value = (
+        {
+            "actual_status": "running",
+            "public_ipaddr": "host",
+            "ports": {"22/tcp": [{"HostPort": "22"}]},
+        }
+        if direct
+        else {"actual_status": "running", "ssh_host": "host", "ssh_port": 22}
+    )
+    connection = Mock(side_effect=[SimpleNamespace(returncode=255), SimpleNamespace(returncode=0)])
+    monkeypatch.setattr(subprocess, "run", connection)
+    monkeypatch.setattr(vast, "sleep", lambda _seconds: None)
+    assert vast.wait_for_ssh(sdk, 12, vast.monotonic() + 10) == ("host", 22)
+    assert connection.call_count == 2
+    assert connection.call_args.args[0][-1] == "true"
+
+
+def test_ssh_readiness_times_out_without_connecting(monkeypatch):
+    sdk = Mock()
+    connection = Mock()
+    monkeypatch.setattr(subprocess, "run", connection)
+    with pytest.raises(TimeoutError, match="did not become ready"):
+        vast.wait_for_ssh(sdk, 12, vast.monotonic() - 1)
+    connection.assert_not_called()
+
+
+def test_offer_selection_respects_price_and_disk():
+    sdk = Mock()
+    sdk.search_offers.return_value = [{"id": 5, "dph_total": 0.5}]
+    provider = VastAI(max_hourly_price=1, disk=80)
+    assert provider.select_offer(sdk)["id"] == 5
+    assert "dph_total<=1" in sdk.search_offers.call_args.kwargs["query"]
+    assert sdk.search_offers.call_args.kwargs["storage"] == 80
+    sdk.search_offers.return_value = []
+    with pytest.raises(ValueError, match=r"No Vast\.ai offer"):
+        provider.select_offer(sdk)
+
+
+def test_custom_image_startup_command_is_preserved():
+    provider = VastAI(image="custom/image", onstart_cmd="/app/start.sh", disk=80)
+    assert provider.rental_options["onstart_cmd"] == "/app/start.sh"
+    assert provider.rental_options["disk"] == 80
+
+
+@pytest.mark.parametrize("acknowledge", [True, False])
+def test_result_transfer_keeps_shutdown_waiting_until_delivery_finishes(tmp_path, acknowledge):
+    from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
+
+    payload = b"result" * 100_000
+    (tmp_path / "result.pkl").write_bytes(payload)
+    command = [
+        sys.executable,
+        "-u",
+        "-c",
+        (
+            "from social_jev.integrations.vast import send_result; "
+            "import sys; send_result(sys.argv[1], acknowledgement_timeout=0.2)"
+        ),
+        str(tmp_path),
+    ]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as sender:
+        assert sender.stdout is not None
+        assert sender.stdin is not None
+        size = struct.unpack("!Q", sender.stdout.read(8))[0]
+        assert size == len(payload)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            receipt = executor.submit(vast.wait_for_result_receipt, tmp_path, grace_seconds=0.01)
+            # The pipe fills while the laptop is slow to read. Shutdown must still wait.
+            with pytest.raises(TimeoutError):
+                receipt.result(timeout=0.1)
+            assert sender.stdout.read(size) == payload
+            if acknowledge:
+                sender.stdin.write(b"\x01")
+                sender.stdin.flush()
+                assert sender.stdout.readline() == b"confirmed\n"
+            assert receipt.result(timeout=5) is acknowledge
+        assert sender.wait(timeout=5) == 0
+    assert (tmp_path / "result.pkl").exists() is not acknowledge
+
+
+def test_disconnected_transfer_preserves_result(tmp_path):
+    (tmp_path / "result.pkl").write_bytes(b"saved result")
+    command = [
+        sys.executable,
+        "-u",
+        "-c",
+        (
+            "from social_jev.integrations.vast import send_result; "
+            "import sys; send_result(sys.argv[1])"
+        ),
+        str(tmp_path),
+    ]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as sender:
+        assert sender.stdout is not None
+        assert sender.stdin is not None
+        size = struct.unpack("!Q", sender.stdout.read(8))[0]
+        assert sender.stdout.read(size) == b"saved result"
+        sender.stdin.close()
+        assert sender.wait(timeout=5) == 0
+    assert vast.wait_for_result_receipt(tmp_path, grace_seconds=0) is False
+    assert (tmp_path / "result.pkl").read_bytes() == b"saved result"
+
+
+def test_no_download_closes_delivery_without_deleting_result(tmp_path):
+    (tmp_path / "result.pkl").write_bytes(b"saved result")
+    assert vast.wait_for_result_receipt(tmp_path, grace_seconds=0) is False
+    assert (tmp_path / "result.pkl").exists()
+    with pytest.raises(RuntimeError, match="delivery closed"):
+        vast.send_result(str(tmp_path))
+
+
+def test_existing_environment_can_be_prepared_again(tmp_path):
+    environment = tmp_path / "venv"
+    command = [
+        "uv",
+        "venv",
+        "--offline",
+        "--allow-existing",
+        "--python",
+        sys.executable,
+        "--system-site-packages",
+        str(environment),
+    ]
+    subprocess.run(command, check=True, capture_output=True)
+    saved_file = environment / "existing-file"
+    saved_file.write_text("preserved")
+    subprocess.run(command, check=True, capture_output=True)
+    assert saved_file.read_text() == "preserved"
+
+
+def test_unrecognized_acknowledgement_does_not_block_or_delete_result(tmp_path):
+    (tmp_path / "result.pkl").write_bytes(b"saved result")
+    command = [
+        sys.executable,
+        "-u",
+        "-c",
+        (
+            "from social_jev.integrations.vast import send_result; "
+            "import sys; send_result(sys.argv[1], acknowledgement_timeout=0.1)"
+        ),
+        str(tmp_path),
+    ]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as sender:
+        assert sender.stdout is not None
+        assert sender.stdin is not None
+        size = struct.unpack("!Q", sender.stdout.read(8))[0]
+        assert sender.stdout.read(size) == b"saved result"
+        sender.stdin.write(b"r")
+        sender.stdin.flush()
+        assert sender.wait(timeout=5) == 0
+    assert (tmp_path / "result.pkl").read_bytes() == b"saved result"
