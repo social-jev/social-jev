@@ -63,12 +63,11 @@ class VastAI(ComputeProvider):
             entrypoint automatically.
 
     Examples:
-        Execute a function on an RTX 4090:
-
-        >>> @VastAI(gpu="RTX_4090")
-        ... def main():
-        ...     return 2 + 2
-        >>> result = main()  # doctest: +SKIP
+        >>> @VastAI()  # doctest: +SKIP
+        ... def main(repo, requests):
+        ...     model = SocialJev.from_pretrained(repo, backend="vllm")
+        ...     return model.query(requests)
+        >>> results = main(repo, requests)  # doctest: +SKIP
     """
 
     def __init__(

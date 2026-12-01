@@ -33,10 +33,11 @@ class Modal(ComputeProvider):
             and timeout. The default GPU setting is "H100!"; use "H100:2" for two GPUs.
 
     Examples:
-        >>> @Modal(gpu="L40S", requirements=["datasets"])
-        ... def main():
-        ...     return 2 + 2
-        >>> result = main()  # doctest: +SKIP
+        >>> @Modal()  # doctest: +SKIP
+        ... def main(repo, requests):
+        ...     model = SocialJev.from_pretrained(repo)
+        ...     return model.query(requests)
+        >>> results = main(repo, requests)  # doctest: +SKIP
     """
 
     def __init__(self, *, requirements: list[str] | None = None, **kwargs: Any):

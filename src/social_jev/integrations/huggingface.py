@@ -42,12 +42,11 @@ class HuggingFaceJobs(ComputeProvider):
             remotely as HF_TOKEN unless secrets already specifies HF_TOKEN.
 
     Examples:
-        Execute a function on an L4:
-
-        >>> @HuggingFaceJobs(flavor="l4x1")
-        ... def main():
-        ...     return 2 + 2
-        >>> result = main()  # doctest: +SKIP
+        >>> @HuggingFaceJobs(flavor="h200", timeout="1h")  # doctest: +SKIP
+        ... def main(repo, requests):
+        ...     model = SocialJev.from_pretrained(repo, backend="vllm")
+        ...     return model.query(requests)
+        >>> results = main(repo, requests)  # doctest: +SKIP
     """
 
     def __init__(self, *, requirements: list[str] | None = None, **kwargs: Any):
