@@ -7,14 +7,14 @@ import cloudpickle
 import pytest
 
 from social_jev import Query, Request, SocialJev
-from social_jev.integrations.jobs import ComputeProvider, execute_function
+from social_jev.integrations.jobs import ComputeProvider, execute_decorated_user_function
 
 
 class InProcessProvider(ComputeProvider):
     """Use the real serialization boundary without renting compute."""
 
     def submit_function(self, serialized_call):
-        return Mock(result=lambda: execute_function(serialized_call))
+        return Mock(result=lambda: execute_decorated_user_function(serialized_call))
 
 
 def test_inference_and_evaluation_use_normal_package_paths(checkpoint):
@@ -47,5 +47,5 @@ def test_executor_restores_process_marker_after_failure(monkeypatch, previous):
         raise ValueError(message)
 
     with pytest.raises(ValueError, match="failed remotely"):
-        execute_function(cloudpickle.dumps((fail, (), {})))
+        execute_decorated_user_function(cloudpickle.dumps((fail, (), {})))
     assert os.environ.get("SOCIAL_JEV_REMOTE_JOB") == previous

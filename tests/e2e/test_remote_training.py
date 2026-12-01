@@ -87,7 +87,7 @@ from types import SimpleNamespace
 
 import torch
 from social_jev import SocialJev
-from social_jev.integrations.jobs import ComputeProvider, execute_function
+from social_jev.integrations.jobs import ComputeProvider, execute_decorated_user_function
 from social_jev.integrations import training
 
 
@@ -117,7 +117,7 @@ class LocalJob:
         pass
 
     def result(self):
-        return execute_function(self.call)
+        return execute_decorated_user_function(self.call)
 
 
 class LocalProvider(ComputeProvider):

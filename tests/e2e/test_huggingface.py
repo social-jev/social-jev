@@ -9,7 +9,7 @@ import cloudpickle
 import pytest
 
 from social_jev.integrations import HuggingFaceJobs
-from social_jev.integrations.jobs import execute_function
+from social_jev.integrations.jobs import execute_decorated_user_function
 
 
 @pytest.fixture
@@ -26,7 +26,7 @@ def hub(monkeypatch):
     def sync(directory, mount, **kwargs):
         assert mount == "/socialjev-job"
         assert kwargs["read_only"] is False
-        result = execute_function(Path(directory, "arguments.pkl").read_bytes())
+        result = execute_decorated_user_function(Path(directory, "arguments.pkl").read_bytes())
         filesystem.open.return_value = BytesIO(result)
         return SimpleNamespace(source="org/jobs-artifacts", path=kwargs["remote_name"])
 

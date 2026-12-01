@@ -8,7 +8,7 @@ from unittest.mock import Mock
 import pytest
 
 from social_jev.integrations import VastAI, vast
-from social_jev.integrations.jobs import execute_function
+from social_jev.integrations.jobs import execute_decorated_user_function
 
 
 @pytest.fixture
@@ -28,7 +28,7 @@ def rental(monkeypatch):
         if "mktemp" in command[-1]:
             output = "/tmp/socialjev-job.example\n"
         elif "cat >" in command[-1]:
-            result.append(execute_function(kwargs["stdin"].read()))
+            result.append(execute_decorated_user_function(kwargs["stdin"].read()))
         elif "cat " in command[-1]:
             output = result[0]
         return subprocess.CompletedProcess(command, 0, stdout=output)

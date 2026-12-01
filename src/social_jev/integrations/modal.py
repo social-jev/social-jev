@@ -53,10 +53,12 @@ class Modal(ComputeProvider):
         app = modal.App("social-jev")
 
         def execute_and_commit_volumes(serialized_call):
-            from social_jev.integrations.jobs import execute_function  # noqa: PLC0415
+            from social_jev.integrations.jobs import (  # noqa: PLC0415
+                execute_decorated_user_function,
+            )
 
             try:
-                return execute_function(serialized_call)
+                return execute_decorated_user_function(serialized_call)
             finally:
                 for volume in volumes.values():
                     volume.commit()

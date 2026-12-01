@@ -56,7 +56,7 @@ def remote_requirements(requirements: list[str]) -> list[str]:
     ]
 
 
-def execute_function(serialized_call: bytes) -> bytes:
+def execute_decorated_user_function(serialized_call: bytes) -> bytes:
     """Execute the original function once and serialize its return value."""
     # train() launches ranks inside this process; the surrounding function runs once.
     previous = os.environ.get("SOCIAL_JEV_REMOTE_JOB")
@@ -77,7 +77,7 @@ def execute_function(serialized_call: bytes) -> bytes:
 def execute_from_file(job_directory: str) -> None:
     """Execute a staged call and publish its complete return value beside it."""
     directory = Path(job_directory)
-    serialized_result = execute_function((directory / "arguments.pkl").read_bytes())
+    serialized_result = execute_decorated_user_function((directory / "arguments.pkl").read_bytes())
     # readers must only see a complete result, including on a mounted remote filesystem
     temporary_result = directory / "result.tmp"
     temporary_result.write_bytes(serialized_result)
