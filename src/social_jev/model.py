@@ -1,16 +1,25 @@
-"""Public typed classification through Transformers or vLLM."""
+"""Model definition and public classification API."""
 
 from __future__ import annotations
 
 import asyncio
 import os
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, ClassVar, cast
 
-from transformers import AutoTokenizer
+import torch
+from torch import nn
+from transformers import (
+    AutoConfig,
+    AutoTokenizer,
+    PretrainedConfig,
+    PreTrainedModel,
+    Qwen3Config,
+    Qwen3Model,
+)
 
-from .config import SocialJevConfig
-from .data import Processor
+from .attention import AttentionMask, Positions
+from .data import Batch, PackedBatch, Processor
 from .evaluation import evaluate
 from .metrics import accuracy
 from .types import OptimizationResult
@@ -24,6 +33,179 @@ if TYPE_CHECKING:
     from .evaluation import OnlineEval
     from .training import TrainConfig
     from .types import EvaluationResult, Metrics, Query, QueryResult, Request
+
+
+# --- Model configuration -----------------------------------------------------
+
+
+class SocialJevConfig(PretrainedConfig):
+    """Describe the Qwen3 backbone used by SocialJev.
+
+    Args:
+        backbone_config: Qwen3 configuration object or serialized configuration.
+        **kwargs: Hugging Face checkpoint metadata.
+
+    Examples:
+        >>> config = SocialJevConfig(backbone_config={"model_type": "qwen3", "hidden_size": 16})
+        >>> config.backbone_config.hidden_size
+        16
+    """
+
+    model_type = "social_jev"
+    """Architecture identifier preserved in mert exports."""
+    sub_configs: ClassVar = {"backbone_config": AutoConfig}
+    """Configuration types used by the nested backbone."""
+
+    def __init__(self, backbone_config=None, **kwargs):
+        """Load the nested backbone configuration without flattening."""
+        if backbone_config is None:
+            backbone_config = {"model_type": "qwen3"}
+        if isinstance(backbone_config, dict):
+            values = dict(backbone_config)
+            backbone_config = AutoConfig.for_model(values.pop("model_type"), **values)
+        if backbone_config.model_type != "qwen3":
+            message = "SocialJev currently supports Qwen3 backbones"
+            raise ValueError(message)
+        assert isinstance(backbone_config, Qwen3Config)
+        self.backbone_config = backbone_config
+        super().__init__(**kwargs)
+        self.tie_word_embeddings = False
+        self.backbone_config.tie_word_embeddings = False
+
+    def get_text_config(self, decoder=None, encoder=None):
+        """Expose the nested text configuration to HF and vLLM introspection."""
+        del decoder, encoder
+        return self.backbone_config
+
+
+AutoConfig.register("social_jev", SocialJevConfig)
+
+
+# --- Checkpoint loading ------------------------------------------------------
+
+
+def is_dcp_checkpoint(source: str | Path) -> bool:
+    """Identify a local distributed checkpoint."""
+    return isinstance(source, Path) and (source / ".metadata").is_file()
+
+
+def load_dcp_weights(source: Path, names: Iterable[str]) -> dict[str, torch.Tensor]:
+    """Read the requested model tensors, preserving their saved dtypes."""
+    import torch.distributed.checkpoint as dcp  # noqa: PLC0415 -- only needed for DCP.
+
+    reader = dcp.FileSystemReader(source)
+    metadata = reader.read_metadata().state_dict_metadata
+    weights = {}
+    for name in names:
+        tensor = metadata[name]
+        assert isinstance(tensor, dcp.TensorStorageMetadata)
+        weights[name] = torch.empty(tensor.size, dtype=tensor.properties.dtype, device="cpu")
+    dcp.load(weights, storage_reader=reader, no_dist=True)
+    return weights
+
+
+# --- Model architecture ------------------------------------------------------
+
+
+class DecisionHead(nn.Module):
+    """Score each candidate with a single linear layer.
+
+    Args:
+        input_dim: Backbone hidden-state width.
+    """
+
+    def __init__(self, input_dim: int):
+        super().__init__()
+        # preserve parameter names used by existing checkpoints
+        self.network = nn.Sequential(nn.Linear(input_dim, 1))
+
+    def forward(self, hidden_states):
+        """Return one score per candidate hidden state."""
+        return self.network(hidden_states).squeeze(-1)
+
+
+class SocialJevModel(PreTrainedModel):
+    """Load the backbone and scalar-head weights from a SocialJev checkpoint.
+
+    Args:
+        config: Qwen3 configuration for the scalar classifier.
+
+    Examples:
+        >>> model = SocialJevModel.from_pretrained(repo)  # doctest: +SKIP
+    """
+
+    config_class = SocialJevConfig
+    """Configuration class for scalar-head checkpoints."""
+    base_model_prefix = "backbone"
+    """Checkpoint prefix for backbone parameters."""
+    _supports_sdpa = True
+    """Enable the backbone's scaled dot-product attention implementation."""
+
+    def __init__(self, config: SocialJevConfig):
+        super().__init__(config)
+        self.tokenizer: PreTrainedTokenizerBase | None = None
+        self.backbone = Qwen3Model(config.backbone_config)
+        self.decision_head = DecisionHead(config.backbone_config.hidden_size)
+        self.post_init()
+
+    @classmethod
+    def from_pretrained(cls, repo: str | Path, **kwargs):
+        """Load an HF repository or a local HF/DCP checkpoint."""
+        source = repo.expanduser().resolve() if isinstance(repo, Path) else repo
+        if is_dcp_checkpoint(source):
+            assert isinstance(source, Path)
+            config = SocialJevConfig.from_pretrained(source)
+            # obtain parameter names without allocating model weights
+            with torch.device("meta"):
+                structure = cls(config)
+            names = tuple(structure.state_dict())
+            del structure
+            kwargs.setdefault("dtype", "auto")
+            model = super().from_pretrained(
+                None,
+                config=config,
+                state_dict=load_dcp_weights(source, names),
+                **kwargs,
+            )
+        else:
+            model = super().from_pretrained(source, **kwargs)
+        model.tokenizer = AutoTokenizer.from_pretrained(source)
+        return model
+
+    def save_pretrained(self, save_directory, **kwargs):
+        """Save weights and configuration with the attached tokenizer and template."""
+        super().save_pretrained(save_directory, **kwargs)
+        if self.tokenizer is not None:
+            self.tokenizer.save_pretrained(save_directory)
+
+    def forward(self, batch: Batch | PackedBatch):
+        """Return a tensor of scores arranged by query and option."""
+        input_ids = batch.input_ids
+        if isinstance(batch, PackedBatch):
+            attention_mask = {"full_attention": AttentionMask(batch).value}
+            position_ids = Positions(batch).value
+            option_positions = batch.option_positions
+            option_indices = batch.option_indices
+        else:
+            attention_mask = batch.attention_mask
+            position_ids = None
+            rows = torch.arange(input_ids.shape[0], device=input_ids.device)
+            positions = attention_mask.sum(dim=-1) - 1
+            option_positions = torch.stack((rows, positions), dim=-1)
+            option_indices = rows[:, None]
+
+        hidden = self.backbone(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            use_cache=False,
+        ).last_hidden_state
+        rows, positions = option_positions.unbind(dim=-1)
+        scores = self.decision_head(hidden[rows, positions])
+        return scores[option_indices.clamp(min=0)].masked_fill(option_indices < 0, -torch.inf)
+
+
+# --- Public API --------------------------------------------------------------
 
 
 class SocialJev:

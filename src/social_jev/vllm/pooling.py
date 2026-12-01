@@ -13,11 +13,11 @@ from vllm.model_executor.models.qwen3 import (  # ty: ignore[unresolved-import]
     Qwen3ForCausalLM,
 )
 
-from ..head import DecisionHeadConfig, ScalarHead
+from ..model import DecisionHead
 
 
 class ScalarPooler(Pooler):
-    """Apply the trained linear or MLP head to completed candidates' terminal tokens.
+    """Apply the trained decision head to completed candidates' terminal tokens.
 
     Args:
         config: Checkpoint backbone and trained head settings.
@@ -29,9 +29,7 @@ class ScalarPooler(Pooler):
     def __init__(self, config):
         """Create the replicated scalar head on the worker's allocation device."""
         super().__init__()
-        self.decision_head = ScalarHead(
-            DecisionHeadConfig(**config.decision_head), config.backbone_config.hidden_size
-        )
+        self.decision_head = DecisionHead(config.backbone_config.hidden_size)
 
     def get_supported_tasks(self):
         """Expose scalar logits through vLLM's pooling transport."""
@@ -47,7 +45,7 @@ class ScalarPooler(Pooler):
 
 
 class PoolingModel(as_embedding_model(Qwen3ForCausalLM)):
-    """Use vLLM's native Qwen3 backbone and the checkpoint's linear or MLP head.
+    """Use vLLM's native Qwen3 backbone and the checkpoint's decision head.
 
     Args:
         vllm_config: Engine-supplied model configuration.

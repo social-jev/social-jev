@@ -29,7 +29,6 @@ def test_checkpoint_classifies_and_preserves_nested_order(checkpoint):
     assert saved_config["backbone_config"]["model_type"] == "qwen3"
     assert saved_config["backbone_config"]["hidden_size"] == 128
     assert "hidden_size" not in saved_config
-    assert saved_config["decision_head"]["type"] in {"linear", "mlp"}
     assert [len(group) for group in actual] == [2, 1]
     for item, group in zip(items, actual, strict=True):
         single = model.query(item)
@@ -202,7 +201,7 @@ def test_packed_training_targets_follow_queries(checkpoint):
 def test_dcp_loading_and_hf_export_preserve_predictions(checkpoint, tmp_path):
     import torch.distributed.checkpoint as dcp  # noqa: PLC0415 -- checkpoint exercise.
 
-    from social_jev.transformers import SocialJevModel  # noqa: PLC0415 -- model export.
+    from social_jev.model import SocialJevModel  # noqa: PLC0415 -- model export.
 
     original = SocialJev.from_pretrained(checkpoint, dtype=torch.bfloat16)
     expected = original.query(requests())
