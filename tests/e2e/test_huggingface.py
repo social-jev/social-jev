@@ -17,6 +17,7 @@ def hub(monkeypatch):
     import huggingface_hub  # noqa: PLC0415
 
     api = Mock()
+    api.token = "test-token"
     api.bucket_info.return_value.private = True
     api.run_job.return_value = SimpleNamespace(id="job", owner=SimpleNamespace(name="org"))
     api.wait_for_job.return_value.status = SimpleNamespace(stage="COMPLETED", message="")
@@ -40,10 +41,10 @@ def test_hub_returns_result_and_removes_transport_files(hub, capsys):
     api, filesystem = hub
     assert HuggingFaceJobs(namespace="org")(lambda: {"accuracy": 0.8})() == {"accuracy": 0.8}
     command = api.run_job.call_args.kwargs["command"][-1]
-    assert "execute_from_file" in command
+    assert "execute_hub_function" in command
     assert "/socialjev-job" in command
     deleted = api.batch_bucket_files.call_args.kwargs["delete"]
-    assert [name.split("/")[-1] for name in deleted] == ["arguments.pkl", "result.pkl"]
+    assert [name.split("/")[-1] for name in deleted] == ["result.pkl"]
     assert filesystem.open.call_args.args[0].endswith("/result.pkl")
     assert "remote output\nnext line\n" in capsys.readouterr().out
     api.cancel_job.assert_not_called()
@@ -73,3 +74,30 @@ def test_hub_refuses_public_argument_bucket(hub):
     with pytest.raises(ValueError, match="private"):
         HuggingFaceJobs(namespace="org").submit_function(cloudpickle.dumps((print, (), {})))
     api.sync_job_volume.assert_not_called()
+
+
+def test_hub_removes_arguments_before_function_runs(monkeypatch, tmp_path, hub):
+    from social_jev.integrations import huggingface  # noqa: PLC0415
+
+    api, _filesystem = hub
+    monkeypatch.setenv("SOCIAL_JEV_BUCKET_TOKEN", "test-token")
+    (tmp_path / "arguments.pkl").write_bytes(b"call")
+
+    def execute(serialized_call):
+        assert serialized_call == b"call"
+        api.batch_bucket_files.assert_called_once_with(
+            "org/jobs-artifacts", delete=["job/arguments.pkl"]
+        )
+        return b"result"
+
+    monkeypatch.setattr("social_jev.integrations.jobs.execute_decorated_user_function", execute)
+    huggingface.execute_hub_function(str(tmp_path), "org/jobs-artifacts", "job")
+    assert (tmp_path / "result.pkl").read_bytes() == b"result"
+
+
+def test_failed_download_does_not_delete_result(hub):
+    api, filesystem = hub
+    filesystem.open.side_effect = ConnectionError("download failed")
+    with pytest.raises(ConnectionError, match="download failed"):
+        HuggingFaceJobs(namespace="org")(lambda: None)()
+    api.batch_bucket_files.assert_not_called()

@@ -1,7 +1,9 @@
 """Exercise rental ownership and result transport without renting compute."""
 
+import struct
 import subprocess
 import sys
+from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -29,12 +31,22 @@ def rental(monkeypatch):
             output = "/tmp/socialjev-job.example\n"
         elif "cat >" in command[-1]:
             result.append(execute_decorated_user_function(kwargs["stdin"].read()))
-        elif "cat " in command[-1]:
-            output = result[0]
         return subprocess.CompletedProcess(command, 0, stdout=output)
 
     run = Mock(side_effect=ssh)
     monkeypatch.setattr(subprocess, "run", run)
+
+    def download(command, **_kwargs):
+        if "send_result" not in command[-1]:
+            raise AssertionError(command)
+        process = Mock()
+        process.stdout = BytesIO(struct.pack("!Q", len(result[0])) + result[0] + b"confirmed\n")
+        process.stdin = BytesIO()
+        process.__enter__ = Mock(return_value=process)
+        process.__exit__ = Mock(return_value=False)
+        return process
+
+    monkeypatch.setattr(subprocess, "Popen", download)
     return sdk, run
 
 
@@ -47,10 +59,10 @@ def test_vast_submits_function_and_retrieves_result(rental):
         == "/opt/instance-tools/bin/entrypoint.sh --no-update-vast --no-update-portal"
     )
     assert any("nohup" in call.args[0][-1] for call in run.call_args_list)
-    assert "completion-observed" in run.call_args.args[0][-1]
+    assert "stream_job_logs" in run.call_args.args[0][-1]
 
 
-@pytest.mark.parametrize("stage", ["setup", "upload", "submit", "watch", "retrieve"])
+@pytest.mark.parametrize("stage", ["setup", "upload", "submit", "watch"])
 def test_vast_disconnect_only_destroys_unsubmitted_rental(rental, stage):
     sdk, run = rental
     original = run.side_effect
@@ -59,7 +71,6 @@ def test_vast_disconnect_only_destroys_unsubmitted_rental(rental, stage):
         "upload": "cat >",
         "submit": "nohup",
         "watch": "stream_job_logs",
-        "retrieve": "cat /",
     }[stage]
 
     def disconnect(command, **kwargs):
@@ -96,23 +107,36 @@ def test_vast_reused_rental_is_stopped_not_destroyed_on_startup_failure(rental):
 
 @pytest.mark.parametrize("exit_code", [0, 3])
 @pytest.mark.parametrize("acknowledged", [False, True])
-def test_remote_supervisor_stops_after_completion(monkeypatch, tmp_path, exit_code, acknowledged):
-    if acknowledged:
-        (tmp_path / "completion-observed").touch()
+@pytest.mark.parametrize("on_completion", ["stop", "destroy"])
+def test_remote_supervisor_closes_after_delivery(
+    monkeypatch, tmp_path, exit_code, acknowledged, on_completion
+):
     sdk = Mock()
     sdk.stop_instance.return_value = {"success": True}
+    sdk.destroy_instance.return_value = {"success": True}
     monkeypatch.setitem(sys.modules, "vastai", SimpleNamespace(VastAI=lambda **_kwargs: sdk))
     monkeypatch.setenv("CONTAINER_API_KEY", "test-key")
     monkeypatch.setenv("CONTAINER_ID", "12")
     monkeypatch.setattr(
         subprocess, "run", lambda *args, **_kwargs: subprocess.CompletedProcess(args, exit_code)
     )
-    sleep = Mock()
-    monkeypatch.setattr(vast, "sleep", sleep)
-    vast.execute_and_stop_instance(str(tmp_path))
+    receipt = Mock(return_value=acknowledged)
+    monkeypatch.setattr(vast, "wait_for_result_receipt", receipt)
+    (tmp_path / "arguments.pkl").write_bytes(b"arguments")
+    (tmp_path / "result.tmp").write_bytes(b"partial")
+    (tmp_path / "user-checkpoint").write_bytes(b"keep")
+    vast.execute_and_close_instance(str(tmp_path), on_completion)
     assert (tmp_path / "exit-code").read_text() == str(exit_code)
-    assert sleep.call_count == (0 if acknowledged else 60)
-    sdk.stop_instance.assert_called_once_with(id=12)
+    assert not (tmp_path / "arguments.pkl").exists()
+    assert not (tmp_path / "result.tmp").exists()
+    assert (tmp_path / "user-checkpoint").read_bytes() == b"keep"
+    if exit_code == 0 and acknowledged and on_completion == "destroy":
+        sdk.destroy_instance.assert_called_once_with(id=12)
+        sdk.stop_instance.assert_not_called()
+    else:
+        sdk.stop_instance.assert_called_once_with(id=12)
+        sdk.destroy_instance.assert_not_called()
+    assert receipt.call_count == (exit_code == 0)
 
 
 def test_watcher_returns_remote_failure(tmp_path, capsys):
@@ -169,3 +193,70 @@ def test_custom_image_startup_command_is_preserved():
     provider = VastAI(image="custom/image", onstart_cmd="/app/start.sh", disk=80)
     assert provider.rental_options["onstart_cmd"] == "/app/start.sh"
     assert provider.rental_options["disk"] == 80
+
+
+@pytest.mark.parametrize("acknowledge", [True, False])
+def test_result_transfer_keeps_shutdown_waiting_until_delivery_finishes(tmp_path, acknowledge):
+    from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
+
+    payload = b"result" * 100_000
+    (tmp_path / "result.pkl").write_bytes(payload)
+    command = [
+        sys.executable,
+        "-u",
+        "-c",
+        (
+            "from social_jev.integrations.vast import send_result; "
+            "import sys; send_result(sys.argv[1], acknowledgement_timeout=0.2)"
+        ),
+        str(tmp_path),
+    ]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as sender:
+        assert sender.stdout is not None
+        assert sender.stdin is not None
+        size = struct.unpack("!Q", sender.stdout.read(8))[0]
+        assert size == len(payload)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            receipt = executor.submit(vast.wait_for_result_receipt, tmp_path, grace_seconds=0.01)
+            # The pipe fills while the laptop is slow to read. Shutdown must still wait.
+            with pytest.raises(TimeoutError):
+                receipt.result(timeout=0.1)
+            assert sender.stdout.read(size) == payload
+            if acknowledge:
+                sender.stdin.write(b"received\n")
+                sender.stdin.flush()
+                assert sender.stdout.readline() == b"confirmed\n"
+            assert receipt.result(timeout=5) is acknowledge
+        assert sender.wait(timeout=5) == 0
+    assert (tmp_path / "result.pkl").exists() is not acknowledge
+
+
+def test_disconnected_transfer_preserves_result(tmp_path):
+    (tmp_path / "result.pkl").write_bytes(b"saved result")
+    command = [
+        sys.executable,
+        "-u",
+        "-c",
+        (
+            "from social_jev.integrations.vast import send_result; "
+            "import sys; send_result(sys.argv[1])"
+        ),
+        str(tmp_path),
+    ]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as sender:
+        assert sender.stdout is not None
+        assert sender.stdin is not None
+        size = struct.unpack("!Q", sender.stdout.read(8))[0]
+        assert sender.stdout.read(size) == b"saved result"
+        sender.stdin.close()
+        assert sender.wait(timeout=5) == 0
+    assert vast.wait_for_result_receipt(tmp_path, grace_seconds=0) is False
+    assert (tmp_path / "result.pkl").read_bytes() == b"saved result"
+
+
+def test_no_download_closes_delivery_without_deleting_result(tmp_path):
+    (tmp_path / "result.pkl").write_bytes(b"saved result")
+    assert vast.wait_for_result_receipt(tmp_path, grace_seconds=0) is False
+    assert (tmp_path / "result.pkl").exists()
+    with pytest.raises(RuntimeError, match="delivery closed"):
+        vast.send_result(str(tmp_path))

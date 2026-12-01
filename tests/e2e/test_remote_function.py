@@ -49,3 +49,18 @@ def test_executor_restores_process_marker_after_failure(monkeypatch, previous):
     with pytest.raises(ValueError, match="failed remotely"):
         execute_decorated_user_function(cloudpickle.dumps((fail, (), {})))
     assert os.environ.get("SOCIAL_JEV_REMOTE_JOB") == previous
+
+
+def test_file_executor_deletes_arguments_even_if_user_function_fails(tmp_path):
+    from social_jev.integrations.jobs import execute_from_file  # noqa: PLC0415
+
+    def fail():
+        message = "user function failed"
+        raise ValueError(message)
+
+    arguments = tmp_path / "arguments.pkl"
+    arguments.write_bytes(cloudpickle.dumps((fail, (), {})))
+    with pytest.raises(ValueError, match="user function failed"):
+        execute_from_file(str(tmp_path))
+    assert not arguments.exists()
+    assert not (tmp_path / "result.pkl").exists()

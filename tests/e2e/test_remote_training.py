@@ -37,8 +37,9 @@ if sys.argv[1] == "supervise":
     os.environ["CONTAINER_API_KEY"] = "test-key"
     os.environ["CONTAINER_ID"] = "12"
     vast.subprocess.run = train
-    vast.sleep = lambda seconds: sleep(0.01)
-    vast.execute_and_stop_instance(str(directory))
+    wait_for_receipt = vast.wait_for_result_receipt
+    vast.wait_for_result_receipt = lambda directory: wait_for_receipt(directory, grace_seconds=0.1)
+    vast.execute_and_close_instance(str(directory))
 else:
     print("watching", flush=True)
     vast.stream_job_logs(str(directory))

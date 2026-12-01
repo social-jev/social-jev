@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import os
 import shlex
 import sys
 from secrets import token_urlsafe
 from typing import Any
 
-from .jobs import ComputeProvider, remote_requirements
+from .jobs import ComputeProvider, execute_from_file, remote_requirements
 from .utils import (
     print_job_completion,
     print_job_connection_info,
@@ -20,7 +21,8 @@ class HuggingFaceJobs(ComputeProvider):
 
     Calls stream logs and return the function's result. Submitted jobs continue
     if the client disconnects. Arguments and results use a private Hub bucket;
-    they are removed after successful result retrieval.
+    arguments are removed once loaded, and results after successful retrieval.
+    Failed deliveries retain their result for recovery.
 
     Prerequisites:
         - Install `social-jev[compute]` with `uv pip install`.
@@ -43,7 +45,7 @@ class HuggingFaceJobs(ComputeProvider):
 
     def submit_function(self, serialized_call: bytes) -> HuggingFaceJob:
         """Stage the function and submit a job with a writable result directory."""
-        from huggingface_hub import HfApi  # noqa: PLC0415
+        from huggingface_hub import HfApi, get_token  # noqa: PLC0415
 
         options = self.options.copy()
         api = HfApi(token=options.pop("token", True))
@@ -62,6 +64,10 @@ class HuggingFaceJobs(ComputeProvider):
                 remote_name=folder,
                 read_only=False,
             )
+        options["secrets"] = {
+            **(options.get("secrets") or {}),
+            "SOCIAL_JEV_BUCKET_TOKEN": api.token if isinstance(api.token, str) else get_token(),
+        }
         options["volumes"] = [*(options.get("volumes") or []), arguments_mount]
         install_command = shlex.join(
             ["uv", "pip", "install", "--system", *remote_requirements(self.requirements)]
@@ -72,9 +78,11 @@ class HuggingFaceJobs(ComputeProvider):
                 "-u",
                 "-c",
                 (
-                    "from social_jev.integrations.jobs import execute_from_file; "
-                    "execute_from_file('/socialjev-job')"
+                    "from social_jev.integrations.huggingface import execute_hub_function; "
+                    "import sys; execute_hub_function('/socialjev-job', sys.argv[1], sys.argv[2])"
                 ),
+                bucket,
+                folder,
             ]
         )
         command = [
@@ -84,6 +92,18 @@ class HuggingFaceJobs(ComputeProvider):
         ]
         job = api.run_job(command=command, **options)
         return HuggingFaceJob(api, job, bucket, folder)
+
+
+def execute_hub_function(job_directory: str, bucket: str, folder: str) -> None:
+    """Load the submitted call and remove its bucket copy before execution."""
+    from huggingface_hub import HfApi  # noqa: PLC0415
+
+    api = HfApi(token=os.environ.pop("SOCIAL_JEV_BUCKET_TOKEN"))
+
+    def delete_arguments():
+        api.batch_bucket_files(bucket, delete=[f"{folder}/arguments.pkl"])
+
+    execute_from_file(job_directory, delete_arguments=delete_arguments)
 
 
 class HuggingFaceJob:
@@ -115,12 +135,14 @@ class HuggingFaceJob:
             message = f"Remote function failed: {finished_job.status.message}"
             raise RuntimeError(message)
         filesystem = HfFileSystem(token=self.api.token)
+        print("Downloading result.", flush=True)
         with filesystem.open(f"buckets/{self.bucket}/{self.folder}/result.pkl", "rb") as result:
             serialized_result = result.read()
+        print("Result received.", flush=True)
         # disconnects leave the result available for later retrieval with Hub tools
         self.api.batch_bucket_files(
             self.bucket,
-            delete=[f"{self.folder}/arguments.pkl", f"{self.folder}/result.pkl"],
+            delete=[f"{self.folder}/result.pkl"],
         )
         print_job_completion(
             job_id=f"{namespace}/{job_id}",

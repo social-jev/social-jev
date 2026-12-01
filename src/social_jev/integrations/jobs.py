@@ -74,10 +74,18 @@ def execute_decorated_user_function(serialized_call: bytes) -> bytes:
             os.environ["SOCIAL_JEV_REMOTE_JOB"] = previous
 
 
-def execute_from_file(job_directory: str) -> None:
+def execute_from_file(
+    job_directory: str, delete_arguments: Callable[[], None] | None = None
+) -> None:
     """Execute a staged call and publish its complete return value beside it."""
     directory = Path(job_directory)
-    serialized_result = execute_decorated_user_function((directory / "arguments.pkl").read_bytes())
+    arguments_file = directory / "arguments.pkl"
+    serialized_call = arguments_file.read_bytes()
+    if delete_arguments is None:
+        arguments_file.unlink()
+    else:
+        delete_arguments()
+    serialized_result = execute_decorated_user_function(serialized_call)
     # readers must only see a complete result, including on a mounted remote filesystem
     temporary_result = directory / "result.tmp"
     temporary_result.write_bytes(serialized_result)
