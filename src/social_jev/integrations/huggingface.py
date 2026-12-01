@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import shlex
 import sys
 from secrets import token_urlsafe
@@ -17,12 +16,16 @@ from .utils import (
 
 
 class HuggingFaceJobs(ComputeProvider):
-    """A decorator for running a complete function on Hugging Face Jobs.
+    """A decorator for executing a Python function on Hugging Face Jobs.
 
-    Calls stream logs and return the function's result. Submitted jobs continue
-    if the client disconnects. Arguments and results use a private Hub bucket;
-    arguments are removed once loaded, and results after successful retrieval.
-    Failed deliveries retain their result for recovery.
+    Calling the decorated function runs its entire body remotely, streams
+    its logs, and returns its result. Losing the local connection does not
+    cancel the remote function.
+
+    Arguments and return values are transferred through a private Hub bucket.
+    Arguments are deleted after loading, and return values after successful
+    retrieval. Failed deliveries retain their result for recovery. Files
+    explicitly saved by the function are not deleted.
 
     Prerequisites:
         - Install `social-jev[compute]` with `uv pip install`.
@@ -31,8 +34,20 @@ class HuggingFaceJobs(ComputeProvider):
           and bucket permissions.
 
     Args:
-        requirements: Additional Python requirements installed alongside SocialJev.
+        requirements: Additional Python packages to install remotely.
+            SocialJev and its workload dependencies are installed automatically.
+            Include any project packages imported by the decorated function.
         **kwargs: Jobs options, including flavor, timeout, image, volumes and secrets.
+            The default flavor is "h200". The submission credential is supplied
+            remotely as HF_TOKEN unless secrets already specifies HF_TOKEN.
+
+    Examples:
+        Execute a function on an L4:
+
+        >>> @HuggingFaceJobs(flavor="l4x1")
+        ... def main():
+        ...     return 2 + 2
+        >>> result = main()  # doctest: +SKIP
     """
 
     def __init__(self, *, requirements: list[str] | None = None, **kwargs: Any):
@@ -65,8 +80,8 @@ class HuggingFaceJobs(ComputeProvider):
                 read_only=False,
             )
         options["secrets"] = {
+            "HF_TOKEN": api.token if isinstance(api.token, str) else get_token(),
             **(options.get("secrets") or {}),
-            "SOCIAL_JEV_BUCKET_TOKEN": api.token if isinstance(api.token, str) else get_token(),
         }
         options["volumes"] = [*(options.get("volumes") or []), arguments_mount]
         install_command = shlex.join(
@@ -98,7 +113,7 @@ def execute_hub_function(job_directory: str, bucket: str, folder: str) -> None:
     """Load the submitted call and remove its bucket copy before execution."""
     from huggingface_hub import HfApi  # noqa: PLC0415
 
-    api = HfApi(token=os.environ.pop("SOCIAL_JEV_BUCKET_TOKEN"))
+    api = HfApi()
 
     def delete_arguments():
         api.batch_bucket_files(bucket, delete=[f"{folder}/arguments.pkl"])

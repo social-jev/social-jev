@@ -5,15 +5,15 @@ import torch
 from torch.distributed.launcher.api import LaunchConfig, elastic_launch
 
 
-def train_on_rank(pickled_training_arguments: bytes) -> None:
+def train_on_rank(serialized_training_arguments: bytes) -> None:
     """Run the existing training entry point on one GPU."""
     from social_jev.training.trainer import Trainer  # noqa: PLC0415 -- spawned GPU rank.
 
-    training_arguments, final_save_to = cloudpickle.loads(pickled_training_arguments)
+    training_arguments, final_save_to = cloudpickle.loads(serialized_training_arguments)
     Trainer(**training_arguments).run(final_save_to=final_save_to)
 
 
-def run_training_with_torchrun(pickled_training_arguments: bytes) -> None:
+def run_training_with_torchrun(serialized_training_arguments: bytes) -> None:
     """Wait for training to finish across the rented machine's GPUs."""
     config = LaunchConfig(
         min_nodes=1,
@@ -25,4 +25,4 @@ def run_training_with_torchrun(pickled_training_arguments: bytes) -> None:
         start_method="spawn",
         max_restarts=0,
     )
-    elastic_launch(config, train_on_rank)(pickled_training_arguments)
+    elastic_launch(config, train_on_rank)(serialized_training_arguments)

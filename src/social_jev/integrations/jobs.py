@@ -59,7 +59,7 @@ def remote_requirements(requirements: list[str]) -> list[str]:
 def execute_decorated_user_function(serialized_call: bytes) -> bytes:
     """Execute the original function once and serialize its return value."""
     # train() launches ranks inside this process; the surrounding function runs once.
-    previous = os.environ.get("SOCIAL_JEV_REMOTE_JOB")
+    previous_remote_job_flag = os.environ.get("SOCIAL_JEV_REMOTE_JOB")
     os.environ["SOCIAL_JEV_REMOTE_JOB"] = "1"
     try:
         function, args, kwargs = cloudpickle.loads(serialized_call)
@@ -68,16 +68,16 @@ def execute_decorated_user_function(serialized_call: bytes) -> bytes:
             result = asyncio.run(result)
         return cloudpickle.dumps(result)
     finally:
-        if previous is None:
+        if previous_remote_job_flag is None:
             del os.environ["SOCIAL_JEV_REMOTE_JOB"]
         else:
-            os.environ["SOCIAL_JEV_REMOTE_JOB"] = previous
+            os.environ["SOCIAL_JEV_REMOTE_JOB"] = previous_remote_job_flag
 
 
 def execute_from_file(
     job_directory: str, delete_arguments: Callable[[], None] | None = None
 ) -> None:
-    """Execute a staged call and publish its complete return value beside it."""
+    """Load and delete the arguments file, then save the function's return value."""
     directory = Path(job_directory)
     arguments_file = directory / "arguments.pkl"
     serialized_call = arguments_file.read_bytes()

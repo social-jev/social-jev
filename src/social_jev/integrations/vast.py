@@ -25,11 +25,16 @@ DEFAULT_IMAGE = "vastai/base-image:cuda-13.2-mini-py312-2026-10-23"
 
 
 class VastAI(ComputeProvider):
-    """A decorator for running a complete function on a Vast.ai rental.
+    """A decorator for executing a Python function on a Vast.ai instance.
 
-    Calls stream logs and retrieve the return value. Jobs survive client disconnects.
-    By default the rental stops and retains its disk. Destruction is optional and
-    happens only after confirmed result delivery; failed deliveries retain the disk.
+    Calling the decorated function runs its entire body remotely, streams
+    its logs, and returns its result. Losing the local connection does not
+    cancel the remote function.
+
+    By default, the instance stops afterward and retains its disk. Destruction
+    is optional and happens only after confirmed result delivery. Failed
+    deliveries retain the result and stop the instance. Stopped instances can
+    incur storage charges.
 
     Prerequisites:
         - Install the compute dependencies:
@@ -44,15 +49,26 @@ class VastAI(ComputeProvider):
         gpu: Vast.ai GPU name, such as "H100_SXM".
         num_gpus: Number of GPUs on one instance.
         max_hourly_price: Maximum advertised instance rate in USD per hour, if supplied.
-        requirements: Additional Python requirements installed alongside SocialJev.
+        requirements: Additional Python packages to install remotely.
+            SocialJev and its workload dependencies are installed automatically.
+            Include any project packages imported by the decorated function.
         instance_id: Existing rental to restart and reuse.
-        on_completion: "stop" retains the disk; "destroy" deletes the rental and
-            its disk after confirmed delivery. Failed deliveries always stop.
+        on_completion: Whether to stop or destroy the instance after confirmed
+            result delivery. Defaults to "stop", which retains its disk.
+            "destroy" deletes the entire disk, including saved outputs and
+            files on a reused instance. Failed deliveries always stop.
         **kwargs: Vast instance options such as image and disk. Disk defaults
             to 40 GB and is also used to price offers. With a custom image, set
             onstart_cmd to its startup command; SSH mode does not run the image's
             entrypoint automatically.
 
+    Examples:
+        Execute a function on an RTX 4090:
+
+        >>> @VastAI(gpu="RTX_4090")
+        ... def main():
+        ...     return 2 + 2
+        >>> result = main()  # doctest: +SKIP
     """
 
     def __init__(
@@ -235,10 +251,10 @@ def wait_for_ssh(vast: Any, instance_id: int, deadline: float) -> tuple[str, int
             sleep(1)
             continue
 
-        direct = instance.get("ports", {}).get("22/tcp")
-        if direct and instance.get("public_ipaddr"):
+        ssh_ports = instance.get("ports", {}).get("22/tcp")
+        if ssh_ports and instance.get("public_ipaddr"):
             host = instance["public_ipaddr"]
-            port = int(direct[0]["HostPort"])
+            port = int(ssh_ports[0]["HostPort"])
         elif instance.get("ssh_host") and instance.get("ssh_port"):
             host = instance["ssh_host"]
             port = int(instance["ssh_port"])

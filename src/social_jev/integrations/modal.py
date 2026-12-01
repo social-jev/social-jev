@@ -11,10 +11,14 @@ from .utils import print_job_completion, print_job_connection_info
 
 
 class Modal(ComputeProvider):
-    """A decorator for running a complete function on Modal.
+    """A decorator for executing a Python function on Modal.
 
-    Calls stream remote logs and return the function's result. A disconnected
-    client leaves the job running; use the printed job details to watch it again.
+    Calling the decorated function runs its entire body remotely, streams
+    its logs, and returns its result. Losing the local connection does not
+    cancel the remote function.
+
+    Files saved to explicitly mounted volumes remain available after the
+    job finishes. No persistent volume is created automatically.
 
     Prerequisites:
         - Install `social-jev[compute]` with `uv pip install`.
@@ -22,10 +26,11 @@ class Modal(ComputeProvider):
         - Authenticate with `uv run modal setup`.
 
     Args:
-        requirements: Additional Python requirements installed alongside SocialJev.
-            Imported project modules must be installed remotely too.
+        requirements: Additional Python packages to install remotely.
+            SocialJev and its workload dependencies are installed automatically.
+            Include any project packages imported by the decorated function.
         **kwargs: Modal function options, including gpu, image, secrets, volumes,
-            and timeout. The default GPU is H100; use "H100:2" for two GPUs.
+            and timeout. The default GPU setting is "H100!"; use "H100:2" for two GPUs.
 
     Examples:
         >>> @Modal(gpu="L40S", requirements=["datasets"])

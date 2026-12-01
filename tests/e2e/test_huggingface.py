@@ -1,5 +1,6 @@
 """Exercise job submission and persisted results without calling Hugging Face."""
 
+import os
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -80,11 +81,12 @@ def test_hub_removes_arguments_before_function_runs(monkeypatch, tmp_path, hub):
     from social_jev.integrations import huggingface  # noqa: PLC0415
 
     api, _filesystem = hub
-    monkeypatch.setenv("SOCIAL_JEV_BUCKET_TOKEN", "test-token")
+    monkeypatch.setenv("HF_TOKEN", "test-token")
     (tmp_path / "arguments.pkl").write_bytes(b"call")
 
     def execute(serialized_call):
         assert serialized_call == b"call"
+        assert os.environ["HF_TOKEN"] == "test-token"
         api.batch_bucket_files.assert_called_once_with(
             "org/jobs-artifacts", delete=["job/arguments.pkl"]
         )
@@ -101,3 +103,16 @@ def test_failed_download_does_not_delete_result(hub):
     with pytest.raises(ConnectionError, match="download failed"):
         HuggingFaceJobs(namespace="org")(lambda: None)()
     api.batch_bucket_files.assert_not_called()
+
+
+@pytest.mark.parametrize("remote_token", [None, "explicit-remote-token"])
+def test_hub_uses_standard_token_without_overriding_user_secrets(hub, remote_token):
+    api, _filesystem = hub
+    secrets = {"OTHER_SECRET": "preserved"}
+    if remote_token is not None:
+        secrets["HF_TOKEN"] = remote_token
+    HuggingFaceJobs(namespace="org", secrets=secrets)(lambda: None)()
+    assert api.run_job.call_args.kwargs["secrets"] == {
+        "HF_TOKEN": remote_token or "test-token",
+        "OTHER_SECRET": "preserved",
+    }
