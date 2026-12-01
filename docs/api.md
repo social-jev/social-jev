@@ -23,7 +23,7 @@ Load a checkpoint and configure its inference backend.
 | `serve` | Launch a managed vLLM HTTP server. Requires `backend="vllm"`; defaults to `False`. |
 | `**kwargs` | Additional keyword arguments forwarded to the selected backend, as described below. |
 
-The tokenizer follows the model's `revision` when one is supplied.
+The checkpoint determines whether the trained head is linear or MLP. The tokenizer follows the model's `revision` when one is supplied.
 
 ```python
 model = SocialJev.from_pretrained("social-jev/social-jev-0.6B-preview")
@@ -74,7 +74,7 @@ VLLM_BATCH_INVARIANT=1 uv run python inference.py
 
 It reaches both local vLLM and the managed server. The engine seed already defaults to `0`; a fixed seed alone does not prevent numerical differences caused by batch composition or scheduling. Our method scores options rather than randomly sampling answers, so there is no request-level sampling seed to set.
 
-vLLM's batch-invariance mode has hardware and operation restrictions and can affect performance. Exact end-to-end batch invariance of SocialJev's inference path has not yet been validated. See [vLLM batch invariance](https://docs.vllm.ai/en/v0.31.0/features/batch_invariance/), [vLLM reproducibility](https://docs.vllm.ai/en/v0.31.0/usage/reproducibility/), and the [inference guide's reproducibility section](inference.md#reproducibility).
+vLLM's batch-invariance mode has hardware and operation restrictions and can affect performance. Exact end-to-end batch invariance of SocialJev's custom linear/MLP inference path has not yet been validated. See [vLLM batch invariance](https://docs.vllm.ai/en/v0.31.0/features/batch_invariance/), [vLLM reproducibility](https://docs.vllm.ai/en/v0.31.0/usage/reproducibility/), and the [inference guide's reproducibility section](inference.md#reproducibility).
 
 ## SocialJev.query()
 

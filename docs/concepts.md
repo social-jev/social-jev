@@ -112,7 +112,7 @@ results[0][1]  # First document: public-service expansion query.
 
 For a collection of requests, `results[1][0]` would select the first query about the second document. Each concurrent submission returns results for its own requests with the same ordering.
 
-The model assigns a score to each document–query–option combination. SocialJev converts the scores into probabilities using softmax across the options for that query. A trained linear decision head produces the scores.
+The model assigns a score to each document–query–option combination. SocialJev converts the scores into probabilities using softmax across the options for that query. A checkpoint can use a trained linear or MLP decision head; the saved checkpoint determines which one is loaded.
 
 Probabilities sum to one within the supplied options. Adding or changing options changes the comparison. The values are not independent probabilities for each label, nor automatically calibrated estimates of real-world certainty.
 
