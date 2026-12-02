@@ -108,7 +108,8 @@ class DecisionHead(nn.Module):
 
     def __init__(self, input_dim: int):
         super().__init__()
-        # preserve parameter names used by existing checkpoints
+        # this could be a plain Linear, but initial checkpoints also supported multi-layer
+        # MLPs; removing Sequential would require translating their saved parameter names
         self.network = nn.Sequential(nn.Linear(input_dim, 1))
 
     def forward(self, hidden_states):
