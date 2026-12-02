@@ -187,25 +187,25 @@ class TokenizedSample:
 
 
 @dataclass
-class Batch:
-    """Padded candidate tensors for offline Transformers execution."""
+class InferenceBatch:
+    """Padded option sequences for ordinary Transformers inference."""
 
     input_ids: torch.Tensor
-    """Candidate token IDs with right padding."""
+    """Option sequence token IDs with right padding."""
     attention_mask: torch.Tensor
     """One for real tokens and zero for padding."""
 
     @classmethod
-    def from_inputs(cls, inputs: list[list[int]], pad_id: int) -> Batch:
-        """Pad candidate sequences to the longest input in this submission."""
+    def from_inputs(cls, inputs: list[list[int]], pad_id: int) -> InferenceBatch:
+        """Pad option sequences to the longest input in this submission."""
         length = max(map(len, inputs))
         return cls(
             torch.tensor([ids + [pad_id] * (length - len(ids)) for ids in inputs]),
             torch.tensor([[1] * len(ids) + [0] * (length - len(ids)) for ids in inputs]),
         )
 
-    def to(self, device) -> Batch:
-        """Transfer padded candidate tensors to the backbone input device."""
+    def to(self, device) -> InferenceBatch:
+        """Transfer padded option tensors to the backbone input device."""
         return replace(
             self, input_ids=self.input_ids.to(device), attention_mask=self.attention_mask.to(device)
         )
@@ -244,8 +244,8 @@ class Encoded:
 
 
 @dataclass
-class PackedBatch:
-    """Tokens, message boundaries, and optional query labels."""
+class TrainingBatch:
+    """Packed sequences for training, validation and online evaluation, with optional labels."""
 
     input_ids: torch.Tensor
     message_boundaries: list[list[int]]
@@ -258,7 +258,7 @@ class PackedBatch:
     """Original query positions aligned with the option rows."""
 
     @classmethod
-    def from_samples(cls, samples: list[TokenizedSample]) -> PackedBatch:  # noqa: C901 -- collate aligned options and labels together.
+    def from_samples(cls, samples: list[TokenizedSample]) -> TrainingBatch:  # noqa: C901 -- collate aligned options and labels together.
         """Stack packed rows and align option coordinates, labels, and metadata."""
         groups: list[list[int]] = []
         positions = []
@@ -306,7 +306,7 @@ class PackedBatch:
         """Mark supplied options rather than padding columns."""
         return self.option_indices >= 0
 
-    def to(self, device) -> PackedBatch:
+    def to(self, device) -> TrainingBatch:
         """Move the tensors used by the model to its device."""
         return replace(
             self,
@@ -496,21 +496,21 @@ class PackAndPadStep(Step[TokenizedSample]):
         return packed
 
 
-class CollateStep(Step[PackedBatch]):
+class CollateStep(Step[TrainingBatch]):
     """Stack packed rows into a CPU batch, retaining a finite source's final rows."""
 
     def __init__(self, parent: Step[TokenizedSample], local_batch_size: int):
         self.parent = parent
         self.local_batch_size = local_batch_size
 
-    def next(self) -> PackedBatch | None:
+    def next(self) -> TrainingBatch | None:
         samples = []
         for _ in range(self.local_batch_size):
             sample = self.parent.next()
             if sample is None:
                 break
             samples.append(sample)
-        return PackedBatch.from_samples(samples) if samples else None
+        return TrainingBatch.from_samples(samples) if samples else None
 
 
 def packed_batches(
