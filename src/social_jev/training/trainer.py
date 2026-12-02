@@ -39,9 +39,8 @@ from torchtitan.tools.logging import init_logger, logger
 from torchtitan.trainer import Trainer as TorchTitanTrainer
 from transformers import AutoTokenizer
 
-from ..config import SocialJevConfig
 from ..data import SampleStep, packed_batches
-from ..transformers import SocialJevModel, is_dcp_checkpoint
+from ..model import SocialJevConfig, SocialJevModel, is_dcp_checkpoint
 from .evaluation import ValAndEvalOrchestrator, autocast
 from .logging import Logger, metadata_metrics
 from .loss import Loss  # noqa: TC001 -- runtime configuration field type.

@@ -4,20 +4,11 @@ from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 
 from social_jev import Processor
-from social_jev.config import SocialJevConfig
-from social_jev.transformers import SocialJevModel
+from social_jev.model import SocialJevConfig, SocialJevModel
 
 
-@pytest.fixture(
-    params=[
-        {"type": "linear"},
-        {"type": "mlp", "dims": [32, 1], "activation": "gelu"},
-        {"type": "mlp", "dims": [32, 16, 1], "activation": "silu", "layernorm": True},
-        {"type": "mlp", "dims": [32, 1], "activation": "relu"},
-    ],
-    ids=["linear", "mlp-gelu", "mlp-silu-layernorm", "mlp-relu"],
-)
-def checkpoint(tmp_path, request):
+@pytest.fixture
+def checkpoint(tmp_path):
     words = [
         "[PAD]",
         "[UNK]",
@@ -46,7 +37,6 @@ def checkpoint(tmp_path, request):
     tokenizer.chat_template = Processor.template()
     tokenizer.save_pretrained(tmp_path)
     config = SocialJevConfig(
-        decision_head=request.param,
         backbone_config={
             "model_type": "qwen3",
             "vocab_size": len(words),
