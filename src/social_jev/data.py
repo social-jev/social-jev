@@ -22,6 +22,9 @@ if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
 
 
+# --- Data objects ------------------------------------------------------------
+
+
 @dataclass
 class Sample:
     """A complete request represented as role-tagged messages."""
@@ -212,38 +215,6 @@ class InferenceBatch:
 
 
 @dataclass
-class Encoded:
-    """Candidate inputs and their document/question output grouping."""
-
-    inputs: list[list[int]]
-    """Unpadded candidate sequences in document, question, and option order."""
-    requests: list[Request]
-    """Original requests used to reconstruct nested results."""
-
-    def results(self, scores: list[float]) -> list[list[QueryResult]]:
-        """Normalize candidate logits within each question and restore document order."""
-        expected = sum(len(query.options) for item in self.requests for query in item.queries)
-        if len(scores) != expected:
-            message = "Engine returned a different number of candidate scores"
-            raise ValueError(message)
-        rows = iter(scores)
-        documents = []
-        for request in self.requests:
-            answers = []
-            for query in request.queries:
-                logits = torch.tensor([next(rows) for _ in query.options], dtype=torch.float32)
-                probabilities = logits.softmax(0)
-                answers.append(
-                    QueryResult(
-                        choice=query.options[int(probabilities.argmax())],
-                        probabilities=dict(zip(query.options, probabilities.tolist(), strict=True)),
-                    )
-                )
-            documents.append(answers)
-        return documents
-
-
-@dataclass
 class TrainingBatch:
     """Packed sequences for training, validation and online evaluation, with optional labels."""
 
@@ -315,6 +286,41 @@ class TrainingBatch:
             option_positions=self.option_positions.to(device),
             labels=None if self.labels is None else self.labels.to(device),
         )
+
+
+@dataclass
+class Encoded:
+    """Candidate inputs and their document/question output grouping."""
+
+    inputs: list[list[int]]
+    """Unpadded candidate sequences in document, question, and option order."""
+    requests: list[Request]
+    """Original requests used to reconstruct nested results."""
+
+    def results(self, scores: list[float]) -> list[list[QueryResult]]:
+        """Normalize candidate logits within each question and restore document order."""
+        expected = sum(len(query.options) for item in self.requests for query in item.queries)
+        if len(scores) != expected:
+            message = "Engine returned a different number of candidate scores"
+            raise ValueError(message)
+        rows = iter(scores)
+        documents = []
+        for request in self.requests:
+            answers = []
+            for query in request.queries:
+                logits = torch.tensor([next(rows) for _ in query.options], dtype=torch.float32)
+                probabilities = logits.softmax(0)
+                answers.append(
+                    QueryResult(
+                        choice=query.options[int(probabilities.argmax())],
+                        probabilities=dict(zip(query.options, probabilities.tolist(), strict=True)),
+                    )
+                )
+            documents.append(answers)
+        return documents
+
+
+# --- Pipeline steps ----------------------------------------------------------
 
 
 class Step[T](ABC):
@@ -511,6 +517,9 @@ class CollateStep(Step[TrainingBatch]):
                 break
             samples.append(sample)
         return TrainingBatch.from_samples(samples) if samples else None
+
+
+# --- Entry points ------------------------------------------------------------
 
 
 def packed_batches(

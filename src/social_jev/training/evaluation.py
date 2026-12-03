@@ -35,6 +35,9 @@ def autocast(device, compute_dtype, *, distributed):
     )
 
 
+# --- Validation --------------------------------------------------------------
+
+
 class Validation(TitanValidator):
     """Validation-loss measurement during training.
 
@@ -188,6 +191,9 @@ class Validation(TitanValidator):
             model.train()
 
 
+# --- Evaluation --------------------------------------------------------------
+
+
 class Evaluation(Validation):
     """Use the validation execution loop to score a benchmark with shared evaluation metrics."""
 
@@ -265,6 +271,9 @@ class Evaluation(Validation):
         metrics[f"evaluation_metrics/{self.name}/ece"] = result.calibration.ece
         self.metrics_processor.logger.log(metrics, step)
         logger.info("evaluate step: %s  %s", step, metrics)
+
+
+# --- Orchestration -----------------------------------------------------------
 
 
 class ValAndEvalOrchestrator(TitanValidator):

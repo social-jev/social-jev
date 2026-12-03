@@ -10,7 +10,7 @@ import cloudpickle
 import pytest
 
 from social_jev.integrations import HuggingFaceJobs
-from social_jev.integrations.jobs import execute_decorated_user_function
+from social_jev.integrations.core import execute_decorated_user_function
 
 
 @pytest.fixture
@@ -92,7 +92,7 @@ def test_hub_removes_arguments_before_function_runs(monkeypatch, tmp_path, hub):
         )
         return b"result"
 
-    monkeypatch.setattr("social_jev.integrations.jobs.execute_decorated_user_function", execute)
+    monkeypatch.setattr("social_jev.integrations.core.execute_decorated_user_function", execute)
     huggingface.execute_hub_function(str(tmp_path), "org/jobs-artifacts", "job")
     assert (tmp_path / "result.pkl").read_bytes() == b"result"
 

@@ -10,7 +10,7 @@ from unittest.mock import Mock
 import pytest
 
 from social_jev.integrations import VastAI, vast
-from social_jev.integrations.jobs import execute_decorated_user_function
+from social_jev.integrations.core import execute_decorated_user_function
 
 
 @pytest.fixture

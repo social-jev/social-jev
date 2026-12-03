@@ -14,10 +14,11 @@ from pathlib import Path
 from time import monotonic, sleep
 from typing import Any, Literal
 
-from .jobs import ComputeProvider, remote_requirements
+from .core import ComputeProvider
 from .utils import (
     print_job_completion,
     print_job_connection_info,
+    remote_requirements,
     write_temporary_pickled_arguments,
 )
 
@@ -305,7 +306,7 @@ def execute_and_close_instance(job_directory: str, on_completion: str = "stop") 
                 "-u",
                 "-c",
                 (
-                    "from social_jev.integrations.jobs import execute_from_file; "
+                    "from social_jev.integrations.core import execute_from_file; "
                     "import sys; execute_from_file(sys.argv[1])"
                 ),
                 job_directory,

@@ -88,7 +88,7 @@ from types import SimpleNamespace
 
 import torch
 from social_jev import SocialJev
-from social_jev.integrations.jobs import ComputeProvider, execute_decorated_user_function
+from social_jev.integrations.core import ComputeProvider, execute_decorated_user_function
 from social_jev.integrations import training
 
 
@@ -171,7 +171,7 @@ def test_file_executor_returns_async_function_result(tmp_path):
             sys.executable,
             "-c",
             (
-                "from social_jev.integrations.jobs import execute_from_file; "
+                "from social_jev.integrations.core import execute_from_file; "
                 "import sys; execute_from_file(sys.argv[1])"
             ),
             str(tmp_path),
