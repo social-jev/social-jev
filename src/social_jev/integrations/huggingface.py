@@ -15,7 +15,6 @@ from .utils import (
     write_temporary_pickled_arguments,
 )
 
-
 # --- Job submission ----------------------------------------------------------
 
 
