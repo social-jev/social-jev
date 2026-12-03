@@ -25,6 +25,9 @@ from .utils import (
 DEFAULT_IMAGE = "vastai/base-image:cuda-13.2-mini-py312-2026-10-23"
 
 
+# --- Job submission ----------------------------------------------------------
+
+
 class VastAI(ComputeProvider):
     """A decorator for executing a Python function on a Vast.ai instance.
 
@@ -232,6 +235,9 @@ class VastAI(ComputeProvider):
         return offers[0]
 
 
+# --- Instance management -----------------------------------------------------
+
+
 def destroy_instance(vast: Any, instance_id: int) -> None:
     """Destroy the owned rental, preserving its ID if cleanup fails."""
     message = f"Could not destroy Vast.ai instance {instance_id}; check the Vast.ai console"
@@ -289,6 +295,9 @@ def wait_for_ssh(vast: Any, instance_id: int, deadline: float) -> tuple[str, int
 
     message = f"Vast.ai instance {instance_id} did not become ready for SSH"
     raise TimeoutError(message)
+
+
+# --- Remote execution and result delivery ------------------------------------
 
 
 def execute_and_close_instance(job_directory: str, on_completion: str = "stop") -> None:
@@ -388,6 +397,9 @@ def stream_job_logs(job_directory: str) -> None:
             sleep(0.5)
         print(log.read(), end="", flush=True)
     raise SystemExit(int(status.read_text()))
+
+
+# --- Job monitoring and result retrieval -------------------------------------
 
 
 class VastJob:

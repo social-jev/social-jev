@@ -16,6 +16,9 @@ from .utils import (
 )
 
 
+# --- Job submission ----------------------------------------------------------
+
+
 class HuggingFaceJobs(ComputeProvider):
     """A decorator for executing a Python function on Hugging Face Jobs.
 
@@ -116,6 +119,9 @@ class HuggingFaceJobs(ComputeProvider):
         return HuggingFaceJob(api, job, bucket, folder)
 
 
+# --- Remote execution --------------------------------------------------------
+
+
 def execute_hub_function(job_directory: str, bucket: str, folder: str) -> None:
     """Load the submitted call and remove its bucket copy before execution."""
     from huggingface_hub import HfApi  # noqa: PLC0415
@@ -126,6 +132,9 @@ def execute_hub_function(job_directory: str, bucket: str, folder: str) -> None:
         api.batch_bucket_files(bucket, delete=[f"{folder}/arguments.pkl"])
 
     execute_from_file(job_directory, delete_arguments=delete_arguments)
+
+
+# --- Job monitoring and result retrieval -------------------------------------
 
 
 class HuggingFaceJob:
