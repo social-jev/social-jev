@@ -7,12 +7,15 @@ import sys
 from secrets import token_urlsafe
 from typing import Any
 
-from .jobs import ComputeProvider, execute_from_file, remote_requirements
+from .core import ComputeProvider, execute_from_file
 from .utils import (
     print_job_completion,
     print_job_connection_info,
+    remote_requirements,
     write_temporary_pickled_arguments,
 )
+
+# --- Job submission ----------------------------------------------------------
 
 
 class HuggingFaceJobs(ComputeProvider):
@@ -115,6 +118,9 @@ class HuggingFaceJobs(ComputeProvider):
         return HuggingFaceJob(api, job, bucket, folder)
 
 
+# --- Remote execution --------------------------------------------------------
+
+
 def execute_hub_function(job_directory: str, bucket: str, folder: str) -> None:
     """Load the submitted call and remove its bucket copy before execution."""
     from huggingface_hub import HfApi  # noqa: PLC0415
@@ -125,6 +131,9 @@ def execute_hub_function(job_directory: str, bucket: str, folder: str) -> None:
         api.batch_bucket_files(bucket, delete=[f"{folder}/arguments.pkl"])
 
     execute_from_file(job_directory, delete_arguments=delete_arguments)
+
+
+# --- Job monitoring and result retrieval -------------------------------------
 
 
 class HuggingFaceJob:

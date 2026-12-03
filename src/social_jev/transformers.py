@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, cast
 
 import torch
 
-from .data import Batch
+from .data import InferenceBatch
 from .model import SocialJevModel
 
 if TYPE_CHECKING:
@@ -40,7 +40,7 @@ class TransformersEngine:
         if any(len(ids) > maximum for ids in inputs):
             message = "Candidate sequence exceeds model context capacity"
             raise ValueError(message)
-        batch = Batch.from_inputs(inputs, self.pad_id).to(self.model.device)
+        batch = InferenceBatch.from_inputs(inputs, self.pad_id).to(self.model.device)
         return self.model(batch).squeeze(-1).float().tolist()
 
     def stop(self):

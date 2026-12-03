@@ -19,7 +19,7 @@ from transformers import (
 )
 
 from .attention import AttentionMask, Positions
-from .data import Batch, PackedBatch, Processor
+from .data import InferenceBatch, Processor, TrainingBatch
 from .evaluation import evaluate
 from .metrics import accuracy
 from .types import OptimizationResult
@@ -171,10 +171,10 @@ class SocialJevModel(PreTrainedModel):
         if self.tokenizer is not None:
             self.tokenizer.save_pretrained(save_directory)
 
-    def forward(self, batch: Batch | PackedBatch):
+    def forward(self, batch: InferenceBatch | TrainingBatch):
         """Return a tensor of scores arranged by query and option."""
         input_ids = batch.input_ids
-        if isinstance(batch, PackedBatch):
+        if isinstance(batch, TrainingBatch):
             attention_mask = {"full_attention": AttentionMask(batch).value}
             position_ids = Positions(batch).value
             option_positions = batch.option_positions

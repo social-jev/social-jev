@@ -6,8 +6,8 @@ import sys
 from contextlib import ExitStack
 from typing import Any
 
-from .jobs import ComputeProvider, remote_requirements
-from .utils import print_job_completion, print_job_connection_info
+from .core import ComputeProvider
+from .utils import print_job_completion, print_job_connection_info, remote_requirements
 
 
 class Modal(ComputeProvider):
@@ -59,7 +59,7 @@ class Modal(ComputeProvider):
         app = modal.App("social-jev")
 
         def execute_and_commit_volumes(serialized_call):
-            from social_jev.integrations.jobs import (  # noqa: PLC0415
+            from social_jev.integrations.core import (  # noqa: PLC0415
                 execute_decorated_user_function,
             )
 

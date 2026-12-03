@@ -7,7 +7,7 @@ import cloudpickle
 import pytest
 
 from social_jev import Query, Request, SocialJev
-from social_jev.integrations.jobs import ComputeProvider, execute_decorated_user_function
+from social_jev.integrations.core import ComputeProvider, execute_decorated_user_function
 
 
 class InProcessProvider(ComputeProvider):
@@ -52,7 +52,7 @@ def test_executor_restores_process_marker_after_failure(monkeypatch, previous):
 
 
 def test_file_executor_deletes_arguments_even_if_user_function_fails(tmp_path):
-    from social_jev.integrations.jobs import execute_from_file  # noqa: PLC0415
+    from social_jev.integrations.core import execute_from_file  # noqa: PLC0415
 
     def fail():
         message = "user function failed"

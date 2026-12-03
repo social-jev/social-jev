@@ -12,6 +12,9 @@ from pydantic import ValidationInfo, field_validator
 
 from .types import Query, Request
 
+# --- Reflection configuration ------------------------------------------------
+
+
 DEFAULT_REFLECTION_MODEL = "openrouter/z-ai/glm-5.3-flash"
 
 REFLECTION_PROMPT_TEMPLATE = """\
@@ -67,6 +70,9 @@ class ReflectedQuery(Query):
             message = f"Preserve exactly {expected} options in their original class order."
             raise ValueError(message)
         return options
+
+
+# --- Utilities ---------------------------------------------------------------
 
 
 def accuracy(predictions, labels):
@@ -161,6 +167,9 @@ def render_reflection_prompt(template, candidate, reflective_dataset):
         "<side_info>": json.dumps(reflective_dataset["query"], ensure_ascii=False),
     }
     return re.sub(r"<curr_param>|<side_info>", lambda match: values[match[0]], template)
+
+
+# --- Optimization adapters ---------------------------------------------------
 
 
 class GEPAAdapter:

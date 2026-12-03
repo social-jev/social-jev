@@ -6,7 +6,7 @@ import torch
 from torch.nn.attention.flex_attention import create_block_mask
 
 if TYPE_CHECKING:
-    from .data import PackedBatch as Batch
+    from .data import TrainingBatch
 
 
 ROLES = ("state", "query", "example", "option")
@@ -22,7 +22,7 @@ def message_spans(boundaries, roles):
 
 
 class Positions:
-    def __init__(self, batch: "Batch"):
+    def __init__(self, batch: "TrainingBatch"):
         positions = []
         for boundaries, roles in zip(batch.message_boundaries, batch.roles, strict=True):
             sequence = []
@@ -65,7 +65,7 @@ def attention_metadata(batch):
 
 
 class AttentionMask:
-    def __init__(self, batch: "Batch"):
+    def __init__(self, batch: "TrainingBatch"):
         metadata = attention_metadata(batch)
         batch_size, length = batch.input_ids.shape
 

@@ -56,6 +56,9 @@ if TYPE_CHECKING:
     from .config import TrainConfig
 
 
+# --- TorchTitan adapters -----------------------------------------------------
+
+
 @dataclass(kw_only=True, slots=True)
 class ScheduleConfig(LRSchedulersContainer.Config):
     """Build TorchTitan schedulers from the caller's learning-rate function."""
@@ -257,6 +260,9 @@ class TrainingCheckpointManager(CheckpointManager):
             self.model.config.save_pretrained(directory)
             self.tokenizer.save_pretrained(directory)
         return saved
+
+
+# --- Training execution ------------------------------------------------------
 
 
 class TitanTrainer(TorchTitanTrainer):

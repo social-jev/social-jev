@@ -1,8 +1,18 @@
 """Shared argument staging and connection messages for compute providers."""
 
 from contextlib import contextmanager
+from importlib.metadata import version
 from pathlib import Path
 from tempfile import TemporaryDirectory
+
+
+def remote_requirements(requirements: list[str]) -> list[str]:
+    """The matching package release plus dependencies supplied by the caller."""
+    return [
+        f"social-jev[train,vllm,optim]=={version('social-jev')}",
+        f"cloudpickle=={version('cloudpickle')}",
+        *requirements,
+    ]
 
 
 @contextmanager

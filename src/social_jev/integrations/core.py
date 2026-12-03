@@ -7,7 +7,6 @@ import inspect
 import os
 from abc import ABC, abstractmethod
 from functools import wraps
-from importlib.metadata import version
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
@@ -15,6 +14,9 @@ import cloudpickle
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+
+# --- Shared interfaces -------------------------------------------------------
 
 
 class RemoteJob(Protocol):
@@ -47,13 +49,7 @@ class ComputeProvider(ABC):
         """Submit an independent remote job without waiting for it to finish."""
 
 
-def remote_requirements(requirements: list[str]) -> list[str]:
-    """The matching package release plus dependencies supplied by the caller."""
-    return [
-        f"social-jev[train,vllm,optim]=={version('social-jev')}",
-        f"cloudpickle=={version('cloudpickle')}",
-        *requirements,
-    ]
+# --- Function execution ------------------------------------------------------
 
 
 def execute_decorated_user_function(serialized_call: bytes) -> bytes:

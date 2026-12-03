@@ -14,14 +14,18 @@ from pathlib import Path
 from time import monotonic, sleep
 from typing import Any, Literal
 
-from .jobs import ComputeProvider, remote_requirements
+from .core import ComputeProvider
 from .utils import (
     print_job_completion,
     print_job_connection_info,
+    remote_requirements,
     write_temporary_pickled_arguments,
 )
 
 DEFAULT_IMAGE = "vastai/base-image:cuda-13.2-mini-py312-2026-10-23"
+
+
+# --- Job submission ----------------------------------------------------------
 
 
 class VastAI(ComputeProvider):
@@ -231,6 +235,9 @@ class VastAI(ComputeProvider):
         return offers[0]
 
 
+# --- Instance management -----------------------------------------------------
+
+
 def destroy_instance(vast: Any, instance_id: int) -> None:
     """Destroy the owned rental, preserving its ID if cleanup fails."""
     message = f"Could not destroy Vast.ai instance {instance_id}; check the Vast.ai console"
@@ -290,6 +297,9 @@ def wait_for_ssh(vast: Any, instance_id: int, deadline: float) -> tuple[str, int
     raise TimeoutError(message)
 
 
+# --- Remote execution and result delivery ------------------------------------
+
+
 def execute_and_close_instance(job_directory: str, on_completion: str = "stop") -> None:
     """Function execution supervised on the rental, independent of the SSH watcher."""
     from vastai import VastAI as VastSDK  # noqa: PLC0415 -- optional provider SDK.
@@ -305,7 +315,7 @@ def execute_and_close_instance(job_directory: str, on_completion: str = "stop") 
                 "-u",
                 "-c",
                 (
-                    "from social_jev.integrations.jobs import execute_from_file; "
+                    "from social_jev.integrations.core import execute_from_file; "
                     "import sys; execute_from_file(sys.argv[1])"
                 ),
                 job_directory,
@@ -387,6 +397,9 @@ def stream_job_logs(job_directory: str) -> None:
             sleep(0.5)
         print(log.read(), end="", flush=True)
     raise SystemExit(int(status.read_text()))
+
+
+# --- Job monitoring and result retrieval -------------------------------------
 
 
 class VastJob:
