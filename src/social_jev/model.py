@@ -231,12 +231,13 @@ class SocialJev:
         >>> model.stop()  # doctest: +SKIP
     """
 
-    def __init__(self, processor: Processor, engine, *, serve: bool = False):
+    def __init__(self, processor: Processor | None, engine, *, serve: bool = False):
         """A model assembled from its request processor and inference engine.
 
         Args:
             processor: Converts requests into model inputs and scores into answers.
-            engine: Executes the model on this machine.
+                None for a remote client, whose server does this work.
+            engine: Local inference engine or remote inference client.
             serve: Whether this instance uses a managed vLLM server.
         """
         self.processor = processor
@@ -314,14 +315,48 @@ class SocialJev:
         processor = Processor(cast("PreTrainedTokenizerBase", tokenizer))
         return cls(processor, engine, serve=serve)
 
+    @classmethod
+    def from_endpoint(cls, endpoint: str, *, token: str | None = None):
+        """Create a client for an already running inference endpoint.
+
+        Requests are encoded and evaluated on the server. Evaluation and
+        optimization use this client through the same query methods as local
+        models. Exiting this process leaves the deployment running; stop()
+        explicitly shuts it down for every client.
+
+        Args:
+            endpoint: HTTPS address returned by a provider's endpoint decorator.
+            token: Endpoint bearer token. If omitted, use this endpoint's token
+                from ~/.social-jev/credentials.json on the current machine.
+
+        Returns:
+            SocialJev: Client supporting query(), aquery(), evaluate(), and optimize().
+        """
+        from .integrations.core import RemoteClient  # noqa: PLC0415
+        from .integrations.utils import load_endpoint_token  # noqa: PLC0415
+
+        return cls(
+            None,
+            RemoteClient(endpoint, token if token is not None else load_endpoint_token(endpoint)),
+        )
+
+    @property
+    def endpoint(self) -> str | None:
+        """The remote server's HTTPS address, or None for a local model."""
+        return getattr(self.engine, "endpoint", None)
+
     def query(self, requests: Request | list[Request]) -> list[list[QueryResult]]:
-        """Submit requests synchronously; results are ordered by document, then query."""
+        """Submit requests synchronously; results follow request order, then query order."""
+        if self.processor is None:
+            return self.engine.query(requests)
         encoded = self.processor.encode(requests)
         scores = self.engine.process(encoded.inputs)
         return self.processor.decode(scores, encoded)
 
     async def aquery(self, requests: Request | list[Request]) -> list[list[QueryResult]]:
-        """Submit requests asynchronously with vLLM; results are ordered by document, then query."""
+        """Submit requests asynchronously with vLLM or a remote inference endpoint."""
+        if self.processor is None:
+            return await self.engine.aquery(requests)
         if not hasattr(self.engine, "aprocess"):
             message = "aquery requires backend='vllm'"
             raise RuntimeError(message)
@@ -382,7 +417,7 @@ class SocialJev:
         )
 
     def stop(self):
-        """Release model resources and stop any server launched by this instance."""
+        """Release a local model, or shut down the remote deployment for all clients."""
         self.engine.stop()
 
     @staticmethod

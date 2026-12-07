@@ -14,6 +14,8 @@ from pathlib import Path
 from time import monotonic, sleep
 from typing import Any, Literal
 
+import cloudpickle
+
 from .core import ComputeProvider
 from .utils import (
     print_job_completion,
@@ -39,6 +41,11 @@ class VastAI(ComputeProvider):
     is optional and happens only after confirmed result delivery. Failed
     deliveries retain the result and stop the instance. Stopped instances can
     incur storage charges.
+
+    Use @VastAI(...).endpoint() on a function returning a SocialJev model to
+    deploy an HTTPS inference server instead. It remains running until
+    model.stop(), which applies on_completion. This uses the base image's
+    Cloudflare tunnel; custom images must provide the same Instance Portal.
 
     Prerequisites:
         - Install the compute dependencies:
@@ -112,6 +119,24 @@ class VastAI(ComputeProvider):
 
     def submit_function(self, serialized_call: bytes) -> VastJob:
         """Submit a detached process that owns result delivery and rental shutdown."""
+        return self.submit_process(serialized_call)
+
+    def deploy_endpoint(self, serialized_call: bytes, token: str) -> str:
+        """Start the shared server and use the base image's HTTPS tunnel."""
+        job = self.submit_process(cloudpickle.dumps((serialized_call, token)), endpoint=True)
+        print(f"Vast instance: {job.instance_id}", flush=True)
+        directory = shlex.quote(job.job_directory)
+        command = (
+            f"while ! test -f {directory}/endpoint.txt; do "
+            f"test ! -f {directory}/exit-code || exit 1; sleep 1; done; "
+            f"cat {directory}/endpoint.txt"
+        )
+        return subprocess.run(
+            [*job.ssh, command], check=True, capture_output=True, text=True, timeout=120
+        ).stdout.strip()
+
+    def submit_process(self, serialized_call: bytes, *, endpoint: bool = False) -> VastJob:
+        """Prepare the rental once, then detach the requested worker process."""
         from vastai import (  # noqa: PLC0415
             VastAI as VastSDK,
         )
@@ -156,6 +181,9 @@ class VastAI(ComputeProvider):
                 "--",
                 f"root@{host}",
             ]
+            requirements = remote_requirements(self.requirements)
+            if endpoint:
+                requirements.extend(["fastapi", "uvicorn"])
             install_command = shlex.join(
                 [
                     "uv",
@@ -163,7 +191,7 @@ class VastAI(ComputeProvider):
                     "install",
                     "--python",
                     "/tmp/socialjev/bin/python",
-                    *remote_requirements(self.requirements),
+                    *requirements,
                     "vastai==1.0.9",
                 ]
             )
@@ -186,14 +214,15 @@ class VastAI(ComputeProvider):
                     stdin=arguments,
                     check=True,
                 )
+            entrypoint = "serve_instance_endpoint" if endpoint else "execute_and_close_instance"
             execute_command = shlex.join(
                 [
                     "/tmp/socialjev/bin/python",
                     "-u",
                     "-c",
                     (
-                        "from social_jev.integrations.vast import execute_and_close_instance; "
-                        "import sys; execute_and_close_instance(sys.argv[1], sys.argv[2])"
+                        f"from social_jev.integrations.vast import {entrypoint}; "
+                        f"import sys; {entrypoint}(sys.argv[1], sys.argv[2])"
                     ),
                     job_directory,
                     self.on_completion,
@@ -298,6 +327,43 @@ def wait_for_ssh(vast: Any, instance_id: int, deadline: float) -> tuple[str, int
 
 
 # --- Remote execution and result delivery ------------------------------------
+
+
+def serve_instance_endpoint(job_directory: str, on_completion: str) -> None:
+    """Serve independently of SSH, then stop or destroy the rental on shutdown."""
+    import httpx  # noqa: PLC0415
+    from vastai import VastAI as VastSDK  # noqa: PLC0415
+
+    from .core import serve_endpoint  # noqa: PLC0415
+
+    directory = Path(job_directory)
+    vast = VastSDK(api_key=os.environ["CONTAINER_API_KEY"])
+    instance_id = int(os.environ["CONTAINER_ID"])
+    arguments = directory / "arguments.pkl"
+    completed = False
+    try:
+        serialized_call, token = cloudpickle.loads(arguments.read_bytes())
+        arguments.unlink()
+        # The base image owns this tunnel; only the authenticated model API is exposed.
+        response = httpx.get(
+            "http://127.0.0.1:11112/get-quick-tunnel/http://127.0.0.1:8000", timeout=90
+        )
+        response.raise_for_status()
+        address = directory / "endpoint.tmp"
+        address.write_text(response.json()["tunnel_url"])
+        address.replace(directory / "endpoint.txt")
+        serve_endpoint(serialized_call, token, host="127.0.0.1")
+        completed = True
+    finally:
+        arguments.unlink(missing_ok=True)
+        (directory / "exit-code").write_text("0" if completed else "1")
+        if completed and on_completion == "destroy":
+            destroy_instance(vast, instance_id)
+        else:
+            response = vast.stop_instance(id=instance_id)
+            if not response["success"]:
+                message = f"Could not stop Vast instance {instance_id}; check the Vast console"
+                raise RuntimeError(message)
 
 
 def execute_and_close_instance(job_directory: str, on_completion: str = "stop") -> None:

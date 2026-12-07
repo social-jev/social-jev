@@ -67,3 +67,34 @@ def test_modal_disconnect_closes_observation_without_cancelling(modal_sdk):
         Modal()(lambda: 1)()
     call.cancel.assert_not_called()
     modal_sdk.App.return_value.stop.assert_not_called()
+
+
+def test_modal_endpoint_is_deployed_instead_of_spawned(modal_sdk):
+    from social_jev.integrations.core import InferenceServer  # noqa: PLC0415
+
+    modal_sdk.concurrent.side_effect = lambda **_kwargs: lambda fn: fn
+    modal_sdk.asgi_app.side_effect = lambda: lambda fn: fn
+    factory = []
+    function = Mock()
+    function.get_web_url.return_value = "https://model.modal.run"
+
+    def register(**_kwargs):
+        def decorate(fn):
+            factory.append(fn)
+            return function
+
+        return decorate
+
+    modal_sdk.App.return_value.function.side_effect = register
+    provider = Modal(gpu="L40S")
+    assert provider.deploy_endpoint(b"factory", "token") == "https://model.modal.run"
+    app = factory[0]()
+    server = app.router.lifespan_context.__self__
+    assert isinstance(server, InferenceServer)
+    assert server.serialized_call == b"factory"
+    server.stop_deployment()
+    modal_sdk.App.lookup.return_value.stop.assert_called_once()
+    modal_sdk.App.return_value.deploy.assert_called_once()
+    options = modal_sdk.App.return_value.function.call_args.kwargs
+    assert options["min_containers"] == options["max_containers"] == 1
+    function.spawn.assert_not_called()

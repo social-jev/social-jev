@@ -1,9 +1,10 @@
 """Shared argument staging and connection messages for compute providers."""
 
+import json
 from contextlib import contextmanager
 from importlib.metadata import version
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 
 def remote_requirements(requirements: list[str]) -> list[str]:
@@ -42,3 +43,25 @@ def print_job_connection_info(
 def print_job_completion(*, job_id: str, storage: str) -> None:
     """Describe where outputs remain after successful remote execution."""
     print(f"\nJob completed: {job_id}\n{storage}", flush=True)
+
+
+def save_endpoint_token(endpoint: str, token: str) -> None:
+    """Cache a token for this exact endpoint in a user-readable-only file."""
+    path = Path.home() / ".social-jev" / "credentials.json"
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    credentials = json.loads(path.read_text()) if path.exists() else {}
+    credentials[endpoint.rstrip("/")] = token
+    with NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as temporary:
+        json.dump(credentials, temporary)
+    Path(temporary.name).replace(path)
+
+
+def load_endpoint_token(endpoint: str) -> str:
+    """Read the token for an exact endpoint, without sending it anywhere else."""
+    path = Path.home() / ".social-jev" / "credentials.json"
+    credentials = json.loads(path.read_text()) if path.exists() else {}
+    try:
+        return credentials[endpoint.rstrip("/")]
+    except KeyError:
+        message = "No cached token for this endpoint; pass token= explicitly"
+        raise ValueError(message) from None

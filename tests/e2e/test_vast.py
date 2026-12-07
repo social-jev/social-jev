@@ -303,3 +303,69 @@ def test_unrecognized_acknowledgement_does_not_block_or_delete_result(tmp_path):
         sender.stdin.flush()
         assert sender.wait(timeout=5) == 0
     assert (tmp_path / "result.pkl").read_bytes() == b"saved result"
+
+
+def test_vast_endpoint_runs_server_in_detached_process(rental):
+    import cloudpickle  # noqa: PLC0415
+
+    sdk, run = rental
+    uploaded = []
+
+    def ssh(command, **kwargs):
+        output = ""
+        if "mktemp" in command[-1]:
+            output = "/tmp/endpoint\n"
+        elif "cat >" in command[-1]:
+            uploaded.append(kwargs["stdin"].read())
+        elif "endpoint.txt" in command[-1]:
+            output = "https://model.trycloudflare.com\n"
+        return subprocess.CompletedProcess(command, 0, stdout=output)
+
+    run.side_effect = ssh
+    assert VastAI().deploy_endpoint(b"factory", "token") == "https://model.trycloudflare.com"
+    assert cloudpickle.loads(uploaded[0]) == (b"factory", "token")
+    assert any(
+        "nohup" in call.args[0][-1] and "serve_instance_endpoint" in call.args[0][-1]
+        for call in run.call_args_list
+    )
+    sdk.stop_instance.assert_not_called()
+    sdk.destroy_instance.assert_not_called()
+
+
+@pytest.mark.parametrize("on_completion", ["stop", "destroy"])
+def test_vast_endpoint_shutdown_closes_rental_without_saving_result(
+    monkeypatch, tmp_path, on_completion
+):
+    import cloudpickle  # noqa: PLC0415
+    import httpx  # noqa: PLC0415
+
+    sdk = Mock()
+    sdk.stop_instance.return_value = {"success": True}
+    sdk.destroy_instance.return_value = {"success": True}
+    monkeypatch.setitem(sys.modules, "vastai", SimpleNamespace(VastAI=lambda **_kwargs: sdk))
+    monkeypatch.setenv("CONTAINER_API_KEY", "container-key")
+    monkeypatch.setenv("CONTAINER_ID", "12")
+    (tmp_path / "arguments.pkl").write_bytes(cloudpickle.dumps((b"factory", "token")))
+    monkeypatch.setattr(
+        httpx,
+        "get",
+        lambda *_args, **_kwargs: Mock(
+            json=lambda: {"tunnel_url": "https://model.trycloudflare.com"}
+        ),
+    )
+
+    def serve(call, token, **kwargs):
+        assert call == b"factory"
+        assert token == "token"
+        assert kwargs["host"] == "127.0.0.1"
+        assert not (tmp_path / "arguments.pkl").exists()
+        sdk.stop_instance.assert_not_called()
+        sdk.destroy_instance.assert_not_called()
+
+    monkeypatch.setattr("social_jev.integrations.core.serve_endpoint", serve)
+    vast.serve_instance_endpoint(str(tmp_path), on_completion)
+    if on_completion == "stop":
+        sdk.stop_instance.assert_called_once_with(id=12)
+    else:
+        sdk.destroy_instance.assert_called_once_with(id=12)
+    assert not (tmp_path / "result.pkl").exists()

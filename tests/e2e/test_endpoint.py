@@ -1,0 +1,208 @@
+"""The public client and shared HTTP server, without renting compute."""
+
+import asyncio
+from contextlib import ExitStack
+from pathlib import Path
+from typing import cast
+from unittest.mock import Mock
+
+import cloudpickle
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from social_jev import Query, Request, SocialJev
+from social_jev.integrations.core import ComputeProvider, InferenceServer, RemoteClient
+from social_jev.integrations.utils import load_endpoint_token, save_endpoint_token
+
+
+def test_endpoint_decorator_queries_and_evaluation_match_local_model(
+    checkpoint, monkeypatch, tmp_path
+):
+    local = SocialJev.from_pretrained(checkpoint)
+    query = Query(text="Q", options=["A", "B"])
+    requests = [Request(state="S", queries=[query, query]), Request(state="R", queries=[query])]
+    expected = local.query(requests)
+    local.stop()
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    shutdown = Mock()
+    with ExitStack() as servers:
+
+        class LocalEndpoint(ComputeProvider):
+            def submit_function(self, serialized_call):
+                raise NotImplementedError
+
+            def deploy_endpoint(self, serialized_call, token):
+                server = InferenceServer(serialized_call, token, shutdown)
+                self.transport = servers.enter_context(TestClient(server.app))
+                return "https://endpoint.test"
+
+        provider = LocalEndpoint()
+        async_client = httpx.AsyncClient
+
+        async def send(request):
+            response = await asyncio.to_thread(
+                provider.transport.request,
+                request.method,
+                request.url.path,
+                content=request.content,
+                headers=request.headers,
+            )
+            return httpx.Response(response.status_code, json=response.json())
+
+        monkeypatch.setattr(
+            httpx,
+            "AsyncClient",
+            lambda **kwargs: async_client(transport=httpx.MockTransport(send), **kwargs),
+        )
+
+        @provider.endpoint()
+        def load_model(path):
+            return SocialJev.from_pretrained(path)
+
+        model = load_model(checkpoint)
+        assert model.query(requests) == expected
+        assert model.evaluate(data=[{"state": "S", "label": 0}], queries=query).scores == {
+            "accuracy": float(expected[0][0].choice == "A")
+        }
+        assert model.endpoint == "https://endpoint.test"
+        another_client = SocialJev.from_endpoint(model.endpoint)
+        assert another_client.query(requests) == expected
+        another_client.engine.close()
+        shutdown.assert_not_called()
+        model.stop()
+        model.stop()
+        shutdown.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("path", "method"), [("/ready", "GET"), ("/query", "POST"), ("/stop", "POST")]
+)
+@pytest.mark.parametrize("token", [None, "wrong"])
+def test_all_routes_require_authentication(checkpoint, path, method, token):
+    server = InferenceServer(
+        cloudpickle.dumps((SocialJev.from_pretrained, (checkpoint,), {})), "secret", Mock()
+    )
+    with TestClient(server.app) as client:
+        headers = {} if token is None else {"Authorization": f"Bearer {token}"}
+        response = client.request(method, path, headers=headers, json=[])
+        assert response.status_code == 401
+        assert server.stopping is False
+
+
+def test_async_requests_overlap_and_keep_their_order(monkeypatch):
+    from social_jev.types import QueryResult  # noqa: PLC0415
+
+    class AsyncModel:
+        engine = Mock(aprocess=True)
+        active = 0
+        peak = 0
+
+        async def aquery(self, requests):
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+            await asyncio.sleep(0.01)
+            self.active -= 1
+            return [[QueryResult(choice=r.state, probabilities={r.state: 1})] for r in requests]
+
+        def stop(self):
+            pass
+
+    server = InferenceServer(cloudpickle.dumps((AsyncModel, (), {})), "token", Mock())
+    async_client = httpx.AsyncClient
+
+    def connect(**kwargs):
+        return async_client(transport=httpx.ASGITransport(app=server.app), **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", connect)
+
+    async def query_concurrently():
+        async with server.lifespan(server.app):
+            model = SocialJev.from_endpoint("https://endpoint.test", token="token")
+            requests = [
+                Request(state=str(i), queries=[Query(text="Q", options=["A", "B"])])
+                for i in range(3)
+            ]
+            results = await asyncio.gather(*(model.aquery(r) for r in requests))
+            assert [result[0][0].choice for result in results] == ["0", "1", "2"]
+            assert cast("AsyncModel", server.model).peak == 3
+            model.engine.close()
+
+    asyncio.run(query_concurrently())
+
+
+def test_client_transport_failure_does_not_stop_endpoint(monkeypatch):
+    def disconnect(_request):
+        message = "connection lost"
+        raise httpx.ConnectError(message)
+
+    async_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: async_client(transport=httpx.MockTransport(disconnect), **kwargs),
+    )
+    client = RemoteClient("https://endpoint.test", "token")
+    try:
+        with pytest.raises(httpx.ConnectError, match="connection lost"):
+            client.query([])
+        assert client.stopped is False
+    finally:
+        client.close()
+
+
+def test_credentials_are_private_and_scoped_to_endpoint(monkeypatch, tmp_path):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    save_endpoint_token("https://one.test/", "first")
+    save_endpoint_token("https://two.test", "second")
+    assert load_endpoint_token("https://one.test") == "first"
+    assert load_endpoint_token("https://two.test/") == "second"
+    with pytest.raises(ValueError, match="No cached token"):
+        load_endpoint_token("https://unrelated.test")
+    assert (tmp_path / ".social-jev/credentials.json").stat().st_mode & 0o777 == 0o600
+
+
+def test_client_rejects_unencrypted_endpoint():
+    with pytest.raises(ValueError, match="HTTPS"):
+        SocialJev.from_endpoint("http://remote.test", token="secret")
+
+
+def test_server_exits_after_stop_request(checkpoint):
+    import multiprocessing  # noqa: PLC0415
+    import socket  # noqa: PLC0415
+    from time import monotonic, sleep  # noqa: PLC0415
+
+    from social_jev.integrations.core import serve_endpoint  # noqa: PLC0415
+
+    with socket.socket() as available_port:
+        available_port.bind(("127.0.0.1", 0))
+        port = available_port.getsockname()[1]
+    factory = cloudpickle.dumps((SocialJev.from_pretrained, (checkpoint,), {}))
+    process = multiprocessing.get_context("spawn").Process(
+        target=serve_endpoint,
+        args=(factory, "token"),
+        kwargs={"host": "127.0.0.1", "port": port},
+    )
+    process.start()
+    try:
+        with httpx.Client(
+            base_url=f"http://127.0.0.1:{port}", headers={"Authorization": "Bearer token"}
+        ) as client:
+            deadline = monotonic() + 30
+            while True:
+                try:
+                    response = client.get("/ready")
+                    response.raise_for_status()
+                    break
+                except httpx.ConnectError:
+                    assert process.is_alive()
+                    assert monotonic() < deadline
+                    sleep(0.05)
+            assert client.post("/stop").json() == {"stopping": True}
+        process.join(timeout=10)
+        assert process.exitcode == 0
+    finally:
+        if process.is_alive():
+            process.terminate()
+            process.join(timeout=10)
+        process.close()

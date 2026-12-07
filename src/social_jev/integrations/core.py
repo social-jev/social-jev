@@ -5,15 +5,23 @@ from __future__ import annotations
 import asyncio
 import inspect
 import os
+import threading
 from abc import ABC, abstractmethod
+from contextlib import asynccontextmanager
 from functools import wraps
 from pathlib import Path
+from secrets import compare_digest, token_urlsafe
+from time import monotonic, sleep
 from typing import TYPE_CHECKING, Protocol
 
 import cloudpickle
 
+from social_jev.types import QueryResult, Request
+
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from social_jev.model import SocialJev
 
 
 # --- Shared interfaces -------------------------------------------------------
@@ -47,6 +55,43 @@ class ComputeProvider(ABC):
     @abstractmethod
     def submit_function(self, serialized_call: bytes) -> RemoteJob:
         """Submit an independent remote job without waiting for it to finish."""
+
+    def endpoint(self) -> Callable:
+        """Decorate a model factory to deploy a persistent inference endpoint.
+
+        Calling the factory starts the server and returns a SocialJev client.
+        The server remains available when the client exits. Call model.stop()
+        to shut down the deployment explicitly.
+        """
+
+        def decorate(function):
+            @wraps(function)
+            def deploy_model(*args, **kwargs):
+                from social_jev.model import SocialJev  # noqa: PLC0415
+
+                from .utils import save_endpoint_token  # noqa: PLC0415
+
+                token = token_urlsafe(32)
+                endpoint = self.deploy_endpoint(cloudpickle.dumps((function, args, kwargs)), token)
+                save_endpoint_token(endpoint, token)
+                print(
+                    f"Endpoint: {endpoint}\nCall model.stop() to stop this deployment.", flush=True
+                )
+                model = SocialJev.from_endpoint(endpoint, token=token)
+                try:
+                    model.engine.wait_until_ready()
+                except BaseException:
+                    model.engine.close()
+                    raise
+                return model
+
+            return deploy_model
+
+        return decorate
+
+    def deploy_endpoint(self, serialized_call: bytes, token: str) -> str:
+        """Deploy the shared inference server and return its HTTPS address."""
+        raise NotImplementedError
 
 
 # --- Function execution ------------------------------------------------------
@@ -86,3 +131,170 @@ def execute_from_file(
     temporary_result = directory / "result.tmp"
     temporary_result.write_bytes(serialized_result)
     temporary_result.replace(directory / "result.pkl")
+
+
+# --- Inference client --------------------------------------------------------
+
+
+class RemoteClient:
+    """JSON requests to an independently running SocialJev endpoint."""
+
+    def __init__(self, endpoint: str, token: str):
+        import httpx  # noqa: PLC0415
+
+        self.endpoint = endpoint.rstrip("/")
+        if httpx.URL(self.endpoint).scheme != "https":
+            message = "Remote endpoints require HTTPS"
+            raise ValueError(message)
+        self.headers = {"Authorization": f"Bearer {token}"}
+        self.stopped = False
+        # As with the vLLM client, one loop owns reusable HTTP connections even
+        # when query() and aquery() are called from different caller loops.
+        self.loop = asyncio.new_event_loop()
+        self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
+        self.thread.start()
+        asyncio.run_coroutine_threadsafe(self.connect(), self.loop).result()
+
+    async def connect(self):
+        import httpx  # noqa: PLC0415
+
+        self.client = httpx.AsyncClient(base_url=self.endpoint, headers=self.headers, timeout=None)
+
+    async def submit_requests(self, requests):
+        requests = [requests] if isinstance(requests, Request) else requests
+        response = await self.client.post(
+            "/query", json=[request.model_dump() for request in requests]
+        )
+        response.raise_for_status()
+        return [[QueryResult.model_validate(result) for result in row] for row in response.json()]
+
+    def query(self, requests):
+        return asyncio.run_coroutine_threadsafe(self.submit_requests(requests), self.loop).result()
+
+    async def aquery(self, requests):
+        future = asyncio.run_coroutine_threadsafe(self.submit_requests(requests), self.loop)
+        return await asyncio.wrap_future(future)
+
+    def wait_until_ready(self, timeout: float = 1800) -> None:
+        import httpx  # noqa: PLC0415
+
+        deadline = monotonic() + timeout
+        while monotonic() < deadline:
+            try:
+                response = asyncio.run_coroutine_threadsafe(
+                    self.client.get("/ready", timeout=10), self.loop
+                ).result()
+            except httpx.TransportError:
+                sleep(1)
+                continue
+            if response.status_code in {502, 503, 504}:
+                sleep(1)
+                continue
+            response.raise_for_status()
+            if response.json()["ready"]:
+                return
+            break
+        message = f"Endpoint did not become ready: {self.endpoint}; check the provider logs"
+        raise TimeoutError(message)
+
+    def close(self) -> None:
+        """Close local HTTP resources without stopping the remote deployment."""
+        if self.loop.is_running():
+            try:
+                asyncio.run_coroutine_threadsafe(self.client.aclose(), self.loop).result()
+            finally:
+                self.loop.call_soon_threadsafe(self.loop.stop)
+                self.thread.join()
+                self.loop.close()
+
+    def stop(self) -> None:
+        if not self.stopped:
+            response = asyncio.run_coroutine_threadsafe(
+                self.client.post("/stop", timeout=30), self.loop
+            ).result()
+            response.raise_for_status()
+            self.stopped = True
+            self.close()
+
+
+# --- Inference server --------------------------------------------------------
+
+
+class InferenceServer:
+    """One model shared by authenticated requests; shutdown belongs to its provider."""
+
+    def __init__(self, serialized_call: bytes, token: str, stop_deployment: Callable):
+        from fastapi import Depends, FastAPI, Header, HTTPException  # noqa: PLC0415
+
+        self.serialized_call = serialized_call
+        self.stop_deployment = stop_deployment
+        self.model: SocialJev
+        self.stopping = False
+        self.query_lock = asyncio.Lock()
+
+        def authenticate(authorization: str = Header(default="")):
+            if not compare_digest(authorization.encode(), f"Bearer {token}".encode()):
+                raise HTTPException(status_code=401, detail="Invalid endpoint token")
+
+        self.app = FastAPI(
+            lifespan=self.lifespan,
+            docs_url=None,
+            redoc_url=None,
+            openapi_url=None,
+            dependencies=[Depends(authenticate)],
+        )
+        self.app.get("/ready")(self.ready)
+        self.app.post("/query")(self.query)
+        self.app.post("/stop")(self.stop)
+
+    @asynccontextmanager
+    async def lifespan(self, _app):
+        function, args, kwargs = cloudpickle.loads(self.serialized_call)
+        model = await asyncio.to_thread(function, *args, **kwargs)
+        self.model = await model if inspect.isawaitable(model) else model
+        del self.serialized_call
+        try:
+            yield
+        finally:
+            await asyncio.to_thread(self.model.stop)
+
+    async def ready(self):
+        return {"ready": not self.stopping}
+
+    async def query(self, requests: list[Request]):
+        from fastapi import HTTPException  # noqa: PLC0415
+
+        if self.stopping:
+            raise HTTPException(status_code=503, detail="Endpoint is stopping")
+        if hasattr(self.model.engine, "aprocess"):
+            results = await self.model.aquery(requests)
+        else:
+            async with self.query_lock:
+                results = await asyncio.to_thread(self.model.query, requests)
+        return [[result.model_dump() for result in row] for row in results]
+
+    async def stop(self):
+        from fastapi import BackgroundTasks  # noqa: PLC0415
+        from fastapi.responses import JSONResponse  # noqa: PLC0415
+
+        if self.stopping:
+            return {"stopping": True}
+        self.stopping = True
+        # Send the acknowledgement before the provider terminates this server.
+        tasks = BackgroundTasks()
+        tasks.add_task(self.stop_deployment)
+        return JSONResponse({"stopping": True}, background=tasks)
+
+
+def serve_endpoint(
+    serialized_call: bytes, token: str, *, host: str = "0.0.0.0", port: int = 8000
+) -> None:
+    """Serve until an authenticated stop request or the provider ends the process."""
+    import uvicorn  # noqa: PLC0415
+
+    def stop():
+        server.should_exit = True
+
+    inference = InferenceServer(serialized_call, token, stop)
+    server = uvicorn.Server(uvicorn.Config(inference.app, host=host, port=port))
+    server.run()

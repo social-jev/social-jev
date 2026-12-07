@@ -4,7 +4,7 @@ import os
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, create_autospec
 
 import cloudpickle
 import pytest
@@ -17,7 +17,8 @@ from social_jev.integrations.core import execute_decorated_user_function
 def hub(monkeypatch):
     import huggingface_hub  # noqa: PLC0415
 
-    api = Mock()
+    api = create_autospec(huggingface_hub.HfApi, instance=True)
+    api.endpoint = "https://huggingface.co"
     api.token = "test-token"
     api.bucket_info.return_value.private = True
     api.run_job.return_value = SimpleNamespace(id="job", owner=SimpleNamespace(name="org"))
@@ -145,3 +146,48 @@ def test_submission_connection_failure_preserves_arguments(hub):
     with pytest.raises(ConnectionError, match="connection lost"):
         HuggingFaceJobs(namespace="org").submit_function(cloudpickle.dumps((str, (), {})))
     api.batch_bucket_files.assert_not_called()
+
+
+def test_hub_endpoint_exposes_authenticated_server_without_result_download(hub, monkeypatch):
+    import httpx  # noqa: PLC0415
+    import huggingface_hub.utils  # noqa: PLC0415
+
+    session = Mock()
+    session.put.return_value = httpx.Response(
+        200, request=httpx.Request("PUT", "https://huggingface.co/expose")
+    )
+    monkeypatch.setattr(huggingface_hub.utils, "get_session", lambda: session)
+    api, filesystem = hub
+    staged = []
+
+    def stage(directory, _mount, **_kwargs):
+        staged.append(Path(directory, "arguments.pkl").read_bytes())
+        return "mount"
+
+    api.sync_job_volume.side_effect = stage
+    endpoint = HuggingFaceJobs(namespace="org").deploy_endpoint(b"factory", "endpoint-token")
+    assert endpoint == "https://job--8000.hf.jobs"
+    options = api.run_job.call_args.kwargs
+    assert options["expose"] == [8000]
+    session.put.assert_called_once()
+    assert session.put.call_args.args[0] == "https://huggingface.co/api/jobs/org/job/expose"
+    assert session.put.call_args.kwargs["json"] == {"ports": [8000], "portsPublic": [8000]}
+    assert session.put.call_args.kwargs["headers"]["authorization"] == "Bearer test-token"
+    assert "serve_hub_endpoint" in options["command"][-1]
+    function, args, _kwargs = cloudpickle.loads(staged[0])
+    assert function.__name__ == "serve_endpoint"
+    assert args == (b"factory", "endpoint-token")
+    filesystem.open.assert_not_called()
+    api.wait_for_job.assert_not_called()
+
+
+def test_hub_endpoint_deletes_arguments_and_does_not_save_a_return(tmp_path, hub):
+    from social_jev.integrations import huggingface  # noqa: PLC0415
+
+    api, _filesystem = hub
+    (tmp_path / "arguments.pkl").write_bytes(cloudpickle.dumps((str, (), {})))
+    huggingface.serve_hub_endpoint(str(tmp_path), "org/jobs-artifacts", "job")
+    api.batch_bucket_files.assert_called_once_with(
+        "org/jobs-artifacts", delete=["job/arguments.pkl"]
+    )
+    assert not (tmp_path / "result.pkl").exists()

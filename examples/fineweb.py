@@ -325,6 +325,7 @@ class Telemetry:
 
 def candidate_lengths(model: SocialJev, requests: list[Request]) -> list[int]:
     """Measure complete candidates before timing and reject oversized passages."""
+    assert model.processor is not None
     lengths = [
         len(ids)
         for batch in batched(requests, 128)
