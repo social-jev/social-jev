@@ -159,6 +159,14 @@ def test_hub_endpoint_exposes_authenticated_server_without_result_download(hub, 
     monkeypatch.setattr(huggingface_hub.utils, "get_session", lambda: session)
     api, filesystem = hub
     staged = []
+    monkeypatch.setattr("social_jev.integrations.huggingface.sleep", lambda _: None)
+
+    def inspect(**_kwargs):
+        session.put.assert_not_called()
+        return SimpleNamespace(status=SimpleNamespace(stage=stages.pop(0), message=None))
+
+    stages = ["SCHEDULING", "RUNNING"]
+    api.inspect_job.side_effect = inspect
 
     def stage(directory, _mount, **_kwargs):
         staged.append(Path(directory, "arguments.pkl").read_bytes())

@@ -5,6 +5,7 @@ from __future__ import annotations
 import shlex
 import sys
 from secrets import token_urlsafe
+from time import sleep
 from typing import Any
 
 import cloudpickle
@@ -84,6 +85,15 @@ class HuggingFaceJobs(ComputeProvider):
         call = cloudpickle.dumps((serve_endpoint, (serialized_call, token), {}))
         job = self.submit_job(call, endpoint=True)
         print(f"HF job: {job.job.owner.name}/{job.job.id}", flush=True)
+        # HF accepts public port updates only after allocating the job.
+        while True:
+            status = job.api.inspect_job(job_id=job.job.id, namespace=job.job.owner.name).status
+            if status.stage == "RUNNING":
+                break
+            if status.stage != "SCHEDULING":
+                message = f"HF endpoint failed to start: {status.stage}: {status.message}"
+                raise RuntimeError(message)
+            sleep(2)
         # Transformers requires Hub <2; use the same REST call as Hub 2.1's
         # update_job_expose() without upgrading the model-loading dependency.
         ports = list(dict.fromkeys([*(self.options.get("expose") or []), 8000]))
