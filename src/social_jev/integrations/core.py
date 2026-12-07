@@ -233,7 +233,7 @@ class InferenceServer:
         self.stopping = False
         self.query_lock = asyncio.Lock()
 
-        def authenticate(x_api_key: str = Header(default="")):
+        def authentication(x_api_key: str = Header(default="")):
             if not compare_digest(x_api_key.encode(), token.encode()):
                 raise HTTPException(status_code=401, detail="Invalid endpoint token")
 
@@ -242,7 +242,7 @@ class InferenceServer:
             docs_url=None,
             redoc_url=None,
             openapi_url=None,
-            dependencies=[Depends(authenticate)],
+            dependencies=[Depends(authentication)],
         )
         self.app.get("/ready")(self.ready)
         self.app.post("/query")(self.query)
