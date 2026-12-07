@@ -5,7 +5,7 @@ import subprocess
 import sys
 from io import BytesIO
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -337,7 +337,6 @@ def test_vast_endpoint_shutdown_closes_rental_without_saving_result(
     monkeypatch, tmp_path, on_completion
 ):
     import cloudpickle  # noqa: PLC0415
-    import httpx  # noqa: PLC0415
 
     sdk = Mock()
     sdk.stop_instance.return_value = {"success": True}
@@ -346,13 +345,17 @@ def test_vast_endpoint_shutdown_closes_rental_without_saving_result(
     monkeypatch.setenv("CONTAINER_API_KEY", "container-key")
     monkeypatch.setenv("CONTAINER_ID", "12")
     (tmp_path / "arguments.pkl").write_bytes(cloudpickle.dumps((b"factory", "token")))
-    monkeypatch.setattr(
-        httpx,
-        "get",
-        lambda *_args, **_kwargs: Mock(
-            json=lambda: {"tunnel_url": "https://model.trycloudflare.com"}
-        ),
-    )
+    tunnel = Mock()
+
+    def start_tunnel(command, **kwargs):
+        assert command[0] == "/opt/instance-tools/bin/cloudflared"
+        kwargs["stdout"].write("https://model.trycloudflare.com\n")
+        kwargs["stdout"].flush()
+        context = MagicMock()
+        context.__enter__.return_value = tunnel
+        return context
+
+    monkeypatch.setattr(subprocess, "Popen", start_tunnel)
 
     def serve(call, token, **kwargs):
         assert call == b"factory"

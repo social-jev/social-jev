@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import shlex
 import shutil
 import struct
@@ -45,7 +46,7 @@ class VastAI(ComputeProvider):
     Use @VastAI(...).endpoint() on a function returning a SocialJev model to
     deploy an HTTPS inference server instead. It remains running until
     model.stop(), which applies on_completion. This uses the base image's
-    Cloudflare tunnel; custom images must provide the same Instance Portal.
+    Cloudflare tunnel; custom images must provide the cloudflared executable.
 
     Prerequisites:
         - Install the compute dependencies:
@@ -331,7 +332,6 @@ def wait_for_ssh(vast: Any, instance_id: int, deadline: float) -> tuple[str, int
 
 def serve_instance_endpoint(job_directory: str, on_completion: str) -> None:
     """Serve independently of SSH, then stop or destroy the rental on shutdown."""
-    import httpx  # noqa: PLC0415
     from vastai import VastAI as VastSDK  # noqa: PLC0415
 
     from .core import serve_endpoint  # noqa: PLC0415
@@ -344,15 +344,45 @@ def serve_instance_endpoint(job_directory: str, on_completion: str) -> None:
     try:
         serialized_call, token = cloudpickle.loads(arguments.read_bytes())
         arguments.unlink()
-        # The base image owns this tunnel; only the authenticated model API is exposed.
-        response = httpx.get(
-            "http://127.0.0.1:11112/get-quick-tunnel/http://127.0.0.1:8000", timeout=90
-        )
-        response.raise_for_status()
-        address = directory / "endpoint.tmp"
-        address.write_text(response.json()["tunnel_url"])
-        address.replace(directory / "endpoint.txt")
-        serve_endpoint(serialized_call, token, host="127.0.0.1")
+        # SSH rentals disable the image's portal service, so own the tunnel directly.
+        tunnel_log = directory / "tunnel.log"
+        with (
+            tunnel_log.open("w") as log,
+            subprocess.Popen(
+                [
+                    "/opt/instance-tools/bin/cloudflared",
+                    "tunnel",
+                    "--no-autoupdate",
+                    "--protocol",
+                    "http2",
+                    "--url",
+                    "http://127.0.0.1:8000",
+                ],
+                stdout=log,
+                stderr=subprocess.STDOUT,
+            ) as tunnel,
+        ):
+            try:
+                deadline = monotonic() + 90
+                while monotonic() < deadline:
+                    address = re.search(
+                        r"https://[a-z0-9-]+\.trycloudflare\.com", tunnel_log.read_text()
+                    )
+                    if address:
+                        break
+                    if tunnel.poll() is not None:
+                        message = f"Cloudflare tunnel failed: {tunnel_log.read_text()}"
+                        raise RuntimeError(message)
+                    sleep(1)
+                else:
+                    message = f"Cloudflare tunnel did not start; see {tunnel_log}"
+                    raise TimeoutError(message)
+                endpoint_file = directory / "endpoint.tmp"
+                endpoint_file.write_text(address.group())
+                endpoint_file.replace(directory / "endpoint.txt")
+                serve_endpoint(serialized_call, token, host="127.0.0.1")
+            finally:
+                tunnel.terminate()
         completed = True
     finally:
         arguments.unlink(missing_ok=True)
