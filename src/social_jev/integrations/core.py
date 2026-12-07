@@ -146,7 +146,8 @@ class RemoteClient:
         if httpx.URL(self.endpoint).scheme != "https":
             message = "Remote endpoints require HTTPS"
             raise ValueError(message)
-        self.headers = {"Authorization": f"Bearer {token}"}
+        # HF Jobs consumes Authorization before forwarding requests.
+        self.headers = {"X-Api-Key": token}
         self.stopped = False
         # As with the vLLM client, one loop owns reusable HTTP connections even
         # when query() and aquery() are called from different caller loops.
@@ -232,8 +233,8 @@ class InferenceServer:
         self.stopping = False
         self.query_lock = asyncio.Lock()
 
-        def authenticate(authorization: str = Header(default="")):
-            if not compare_digest(authorization.encode(), f"Bearer {token}".encode()):
+        def authenticate(x_api_key: str = Header(default="")):
+            if not compare_digest(x_api_key.encode(), token.encode()):
                 raise HTTPException(status_code=401, detail="Invalid endpoint token")
 
         self.app = FastAPI(

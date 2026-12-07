@@ -334,7 +334,7 @@ class SocialJev:
 
         Args:
             endpoint: HTTPS address returned by a provider's endpoint decorator.
-            token: Endpoint bearer token. If omitted, use this endpoint's token
+            token: Endpoint authentication token. If omitted, use this endpoint's token
                 from ~/.social-jev/credentials.json on the current machine.
 
         Returns:

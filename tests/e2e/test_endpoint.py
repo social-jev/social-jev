@@ -84,7 +84,7 @@ def test_all_routes_require_authentication(checkpoint, path, method, token):
         cloudpickle.dumps((SocialJev.from_pretrained, (checkpoint,), {})), "secret", Mock()
     )
     with TestClient(server.app) as client:
-        headers = {} if token is None else {"Authorization": f"Bearer {token}"}
+        headers = {} if token is None else {"X-Api-Key": token}
         response = client.request(method, path, headers=headers, json=[])
         assert response.status_code == 401
         assert server.stopping is False
@@ -186,7 +186,7 @@ def test_server_exits_after_stop_request(checkpoint):
     process.start()
     try:
         with httpx.Client(
-            base_url=f"http://127.0.0.1:{port}", headers={"Authorization": "Bearer token"}
+            base_url=f"http://127.0.0.1:{port}", headers={"X-Api-Key": "token"}
         ) as client:
             deadline = monotonic() + 30
             while True:
