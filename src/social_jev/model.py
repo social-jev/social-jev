@@ -240,9 +240,17 @@ class SocialJev:
             engine: Local inference engine or remote inference client.
             serve: Whether this instance uses a managed vLLM server.
         """
-        self.processor = processor
+        self.local_processor = processor
         self.engine = engine
         self.serve = serve
+
+    @property
+    def processor(self) -> Processor:
+        """The local processor; remote clients process requests on the server."""
+        if self.local_processor is None:
+            message = "Remote clients process requests on the server."
+            raise AttributeError(message)
+        return self.local_processor
 
     @classmethod
     def from_pretrained(cls, repo, *, backend=None, serve=False, **kwargs):
@@ -347,7 +355,7 @@ class SocialJev:
 
     def query(self, requests: Request | list[Request]) -> list[list[QueryResult]]:
         """Submit requests synchronously; results follow request order, then query order."""
-        if self.processor is None:
+        if self.local_processor is None:
             return self.engine.query(requests)
         encoded = self.processor.encode(requests)
         scores = self.engine.process(encoded.inputs)
@@ -355,7 +363,7 @@ class SocialJev:
 
     async def aquery(self, requests: Request | list[Request]) -> list[list[QueryResult]]:
         """Submit requests asynchronously with vLLM or a remote inference endpoint."""
-        if self.processor is None:
+        if self.local_processor is None:
             return await self.engine.aquery(requests)
         if not hasattr(self.engine, "aprocess"):
             message = "aquery requires backend='vllm'"
