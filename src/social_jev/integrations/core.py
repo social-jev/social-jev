@@ -18,6 +18,8 @@ import cloudpickle
 
 from social_jev.types import QueryResult, Request
 
+from .utils import delete_authentication_token
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -69,20 +71,21 @@ class ComputeProvider(ABC):
             def deploy_model(*args, **kwargs):
                 from social_jev.model import SocialJev  # noqa: PLC0415
 
-                from .utils import save_endpoint_token  # noqa: PLC0415
+                from .utils import save_authentication_token  # noqa: PLC0415
 
                 token = token_urlsafe(32)
                 endpoint = self.deploy_endpoint(cloudpickle.dumps((function, args, kwargs)), token)
-                save_endpoint_token(endpoint, token)
-                print(
-                    f"Endpoint: {endpoint}\nCall model.stop() to stop this deployment.", flush=True
-                )
+                save_authentication_token(endpoint, token)
                 model = SocialJev.from_endpoint(endpoint, token=token)
                 try:
                     model.engine.wait_until_ready()
                 except BaseException:
                     model.engine.close()
                     raise
+                print(
+                    f"Endpoint ready: {endpoint}\nCall model.stop() to stop this deployment.",
+                    flush=True,
+                )
                 return model
 
             return deploy_model
@@ -136,8 +139,8 @@ def execute_from_file(
 # --- Inference client --------------------------------------------------------
 
 
-class RemoteClient:
-    """JSON requests to an independently running SocialJev endpoint."""
+class RemoteInferenceClient:
+    """A local client for a remotely hosted SocialJev model."""
 
     def __init__(self, endpoint: str, token: str):
         import httpx  # noqa: PLC0415
@@ -215,7 +218,10 @@ class RemoteClient:
             ).result()
             response.raise_for_status()
             self.stopped = True
-            self.close()
+            try:
+                delete_authentication_token(self.endpoint)
+            finally:
+                self.close()
 
 
 # --- Inference server --------------------------------------------------------

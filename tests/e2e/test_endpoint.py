@@ -1,6 +1,7 @@
 """The public client and shared HTTP server, without renting compute."""
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 from typing import cast
@@ -12,12 +13,16 @@ import pytest
 from fastapi.testclient import TestClient
 
 from social_jev import Query, Request, SocialJev
-from social_jev.integrations.core import ComputeProvider, InferenceServer, RemoteClient
-from social_jev.integrations.utils import load_endpoint_token, save_endpoint_token
+from social_jev.integrations.core import ComputeProvider, InferenceServer, RemoteInferenceClient
+from social_jev.integrations.utils import (
+    authentication_token_path,
+    load_authentication_token,
+    save_authentication_token,
+)
 
 
 def test_endpoint_decorator_queries_and_evaluation_match_local_model(
-    checkpoint, monkeypatch, tmp_path
+    checkpoint, monkeypatch, tmp_path, capsys
 ):
     local = SocialJev.from_pretrained(checkpoint)
     query = Query(text="Q", options=["A", "B"])
@@ -41,6 +46,9 @@ def test_endpoint_decorator_queries_and_evaluation_match_local_model(
         async_client = httpx.AsyncClient
 
         async def send(request):
+            if request.url.path == "/ready":
+                assert load_authentication_token("https://endpoint.test")
+                assert "Endpoint ready:" not in capsys.readouterr().out
             response = await asyncio.to_thread(
                 provider.transport.request,
                 request.method,
@@ -61,6 +69,7 @@ def test_endpoint_decorator_queries_and_evaluation_match_local_model(
             return SocialJev.from_pretrained(path)
 
         model = load_model(checkpoint)
+        assert "Endpoint ready: https://endpoint.test" in capsys.readouterr().out
         assert model.query(requests) == expected
         assert model.evaluate(data=[{"state": "S", "label": 0}], queries=query).scores == {
             "accuracy": float(expected[0][0].choice == "A")
@@ -69,10 +78,12 @@ def test_endpoint_decorator_queries_and_evaluation_match_local_model(
         another_client = SocialJev.from_endpoint(model.endpoint)
         assert another_client.query(requests) == expected
         another_client.engine.close()
+        assert load_authentication_token(model.endpoint)
         shutdown.assert_not_called()
         model.stop()
         model.stop()
         shutdown.assert_called_once()
+        assert not authentication_token_path(model.endpoint).exists()
 
 
 @pytest.mark.parametrize(
@@ -131,7 +142,10 @@ def test_async_requests_overlap_and_keep_their_order(monkeypatch):
     asyncio.run(query_concurrently())
 
 
-def test_client_transport_failure_does_not_stop_endpoint(monkeypatch):
+def test_client_transport_failure_does_not_stop_endpoint(monkeypatch, tmp_path):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    save_authentication_token("https://endpoint.test", "token")
+
     def disconnect(_request):
         message = "connection lost"
         raise httpx.ConnectError(message)
@@ -142,24 +156,35 @@ def test_client_transport_failure_does_not_stop_endpoint(monkeypatch):
         "AsyncClient",
         lambda **kwargs: async_client(transport=httpx.MockTransport(disconnect), **kwargs),
     )
-    client = RemoteClient("https://endpoint.test", "token")
+    client = RemoteInferenceClient("https://endpoint.test", "token")
     try:
         with pytest.raises(httpx.ConnectError, match="connection lost"):
             client.query([])
+        with pytest.raises(httpx.ConnectError, match="connection lost"):
+            client.stop()
         assert client.stopped is False
+        assert load_authentication_token(client.endpoint) == "token"
     finally:
         client.close()
 
 
 def test_credentials_are_private_and_scoped_to_endpoint(monkeypatch, tmp_path):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    save_endpoint_token("https://one.test/", "first")
-    save_endpoint_token("https://two.test", "second")
-    assert load_endpoint_token("https://one.test") == "first"
-    assert load_endpoint_token("https://two.test/") == "second"
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        list(
+            executor.map(
+                save_authentication_token,
+                ["https://one.test/", "https://two.test"],
+                ["first", "second"],
+            )
+        )
+    assert load_authentication_token("https://one.test") == "first"
+    assert load_authentication_token("https://two.test/") == "second"
     with pytest.raises(ValueError, match="No cached token"):
-        load_endpoint_token("https://unrelated.test")
-    assert (tmp_path / ".social-jev/credentials.json").stat().st_mode & 0o777 == 0o600
+        load_authentication_token("https://unrelated.test")
+    files = list((tmp_path / ".social-jev/endpoints").iterdir())
+    assert len(files) == 2
+    assert all(path.stat().st_mode & 0o777 == 0o600 for path in files)
 
 
 def test_client_rejects_unencrypted_endpoint():

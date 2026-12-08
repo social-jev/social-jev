@@ -335,17 +335,19 @@ class SocialJev:
         Args:
             endpoint: HTTPS address returned by a provider's endpoint decorator.
             token: Endpoint authentication token. If omitted, use this endpoint's token
-                from ~/.social-jev/credentials.json on the current machine.
+                from ~/.social-jev/endpoints/ on the current machine.
 
         Returns:
             SocialJev: Client supporting query(), aquery(), evaluate(), and optimize().
         """
-        from .integrations.core import RemoteClient  # noqa: PLC0415
-        from .integrations.utils import load_endpoint_token  # noqa: PLC0415
+        from .integrations.core import RemoteInferenceClient  # noqa: PLC0415
+        from .integrations.utils import load_authentication_token  # noqa: PLC0415
 
         return cls(
             None,
-            RemoteClient(endpoint, token if token is not None else load_endpoint_token(endpoint)),
+            RemoteInferenceClient(
+                endpoint, token if token is not None else load_authentication_token(endpoint)
+            ),
         )
 
     @property
