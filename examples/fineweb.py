@@ -68,7 +68,13 @@ class LoadStep(Step[Document]):
     def next(self) -> Document | None:
         """Return the next source document, or None at exhaustion."""
         row = next(self.rows, None)
-        return None if row is None else Document(row["text"])
+        return (
+            None
+            if row is None
+            else Document(
+                row["text"]  # ty: ignore[invalid-argument-type, not-subscriptable]
+            )
+        )
 
 
 class PassageStep(Step[Request]):
