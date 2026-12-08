@@ -5,7 +5,6 @@ from __future__ import annotations
 import shlex
 import sys
 from secrets import token_urlsafe
-from time import sleep
 from typing import Any
 
 import cloudpickle
@@ -74,36 +73,11 @@ class HuggingFaceJobs(ComputeProvider):
 
     def deploy_endpoint(self, serialized_call: bytes, token: str) -> str:
         """Expose the shared server through the Jobs HTTPS proxy."""
-        from huggingface_hub.utils import (  # noqa: PLC0415
-            build_hf_headers,
-            get_session,
-            hf_raise_for_status,
-        )
-
         from .core import serve_endpoint  # noqa: PLC0415
 
         call = cloudpickle.dumps((serve_endpoint, (serialized_call, token), {}))
         job = self.submit_job(call, endpoint=True)
         print(f"HF job: {job.job.owner.name}/{job.job.id}", flush=True)
-        # HF accepts public port updates only after allocating the job.
-        while True:
-            status = job.api.inspect_job(job_id=job.job.id, namespace=job.job.owner.name).status
-            if status.stage == "RUNNING":
-                break
-            if status.stage != "SCHEDULING":
-                message = f"HF endpoint failed to start: {status.stage}: {status.message}"
-                raise RuntimeError(message)
-            sleep(2)
-        # Transformers requires Hub <2; use the same REST call as Hub 2.1's
-        # update_job_expose() without upgrading the model-loading dependency.
-        ports = list(dict.fromkeys([*(self.options.get("expose") or []), 8000]))
-        response = get_session().put(
-            f"{job.api.endpoint}/api/jobs/{job.job.owner.name}/{job.job.id}/expose",
-            headers=build_hf_headers(token=job.api.token),
-            json={"ports": ports, "portsPublic": [8000]},
-            timeout=30,
-        )
-        hf_raise_for_status(response)
         return f"https://{job.job.id}--8000.hf.jobs"
 
     def submit_job(self, serialized_call: bytes, *, endpoint: bool = False) -> HuggingFaceJob:
@@ -136,7 +110,9 @@ class HuggingFaceJobs(ComputeProvider):
         requirements = remote_requirements(self.requirements)
         entrypoint = "execute_hub_function"
         if endpoint:
-            options["expose"] = list(dict.fromkeys([*(options.get("expose") or []), 8000]))
+            options["expose_public"] = list(
+                dict.fromkeys([*(options.get("expose_public") or []), 8000])
+            )
             requirements.extend(["fastapi", "uvicorn"])
             entrypoint = "serve_hub_endpoint"
         install_command = shlex.join(["uv", "pip", "install", "--system", *requirements])

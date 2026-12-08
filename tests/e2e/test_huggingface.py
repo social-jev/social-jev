@@ -121,8 +121,8 @@ def test_hub_uses_standard_token_without_overriding_user_secrets(hub, remote_tok
 
 @pytest.mark.parametrize("status", [400, 401, 402, 403, 404, 422, 429, 408, 500, 503])
 def test_submission_cleans_arguments_only_after_definitive_rejection(hub, status):
-    import httpx  # noqa: PLC0415
     from huggingface_hub.errors import HfHubHTTPError  # noqa: PLC0415
+    from huggingface_hub.utils import httpx  # noqa: PLC0415
 
     api, _filesystem = hub
     response = httpx.Response(status, request=httpx.Request("POST", "https://example.invalid/jobs"))
@@ -148,25 +148,9 @@ def test_submission_connection_failure_preserves_arguments(hub):
     api.batch_bucket_files.assert_not_called()
 
 
-def test_hub_endpoint_exposes_authenticated_server_without_result_download(hub, monkeypatch):
-    import httpx  # noqa: PLC0415
-    import huggingface_hub.utils  # noqa: PLC0415
-
-    session = Mock()
-    session.put.return_value = httpx.Response(
-        200, request=httpx.Request("PUT", "https://huggingface.co/expose")
-    )
-    monkeypatch.setattr(huggingface_hub.utils, "get_session", lambda: session)
+def test_hub_endpoint_exposes_authenticated_server_without_result_download(hub):
     api, filesystem = hub
     staged = []
-    monkeypatch.setattr("social_jev.integrations.huggingface.sleep", lambda _: None)
-
-    def inspect(**_kwargs):
-        session.put.assert_not_called()
-        return SimpleNamespace(status=SimpleNamespace(stage=stages.pop(0), message=None))
-
-    stages = ["SCHEDULING", "RUNNING"]
-    api.inspect_job.side_effect = inspect
 
     def stage(directory, _mount, **_kwargs):
         staged.append(Path(directory, "arguments.pkl").read_bytes())
@@ -176,11 +160,7 @@ def test_hub_endpoint_exposes_authenticated_server_without_result_download(hub, 
     endpoint = HuggingFaceJobs(namespace="org").deploy_endpoint(b"factory", "endpoint-token")
     assert endpoint == "https://job--8000.hf.jobs"
     options = api.run_job.call_args.kwargs
-    assert options["expose"] == [8000]
-    session.put.assert_called_once()
-    assert session.put.call_args.args[0] == "https://huggingface.co/api/jobs/org/job/expose"
-    assert session.put.call_args.kwargs["json"] == {"ports": [8000], "portsPublic": [8000]}
-    assert session.put.call_args.kwargs["headers"]["authorization"] == "Bearer test-token"
+    assert options["expose_public"] == [8000]
     assert "serve_hub_endpoint" in options["command"][-1]
     function, args, _kwargs = cloudpickle.loads(staged[0])
     assert function.__name__ == "serve_endpoint"
