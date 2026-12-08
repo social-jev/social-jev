@@ -13,7 +13,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 from social_jev import Query, Request, SocialJev
-from social_jev.integrations.core import ComputeProvider, InferenceServer, RemoteInferenceClient
+from social_jev.integrations.core import (
+    ComputeProvider,
+    RemoteInferenceClient,
+    RemoteInferenceServer,
+)
 from social_jev.integrations.utils import (
     authentication_token_path,
     load_authentication_token,
@@ -38,7 +42,7 @@ def test_endpoint_decorator_queries_and_evaluation_match_local_model(
                 raise NotImplementedError
 
             def deploy_endpoint(self, serialized_call, token):
-                server = InferenceServer(serialized_call, token, shutdown)
+                server = RemoteInferenceServer(serialized_call, token, shutdown)
                 self.transport = servers.enter_context(TestClient(server.app))
                 return "https://endpoint.test"
 
@@ -91,7 +95,7 @@ def test_endpoint_decorator_queries_and_evaluation_match_local_model(
 )
 @pytest.mark.parametrize("token", [None, "wrong"])
 def test_all_routes_require_authentication(checkpoint, path, method, token):
-    server = InferenceServer(
+    server = RemoteInferenceServer(
         cloudpickle.dumps((SocialJev.from_pretrained, (checkpoint,), {})), "secret", Mock()
     )
     with TestClient(server.app) as client:
@@ -119,7 +123,7 @@ def test_async_requests_overlap_and_keep_their_order(monkeypatch):
         def stop(self):
             pass
 
-    server = InferenceServer(cloudpickle.dumps((AsyncModel, (), {})), "token", Mock())
+    server = RemoteInferenceServer(cloudpickle.dumps((AsyncModel, (), {})), "token", Mock())
     async_client = httpx.AsyncClient
 
     def connect(**kwargs):

@@ -70,7 +70,7 @@ def test_modal_disconnect_closes_observation_without_cancelling(modal_sdk):
 
 
 def test_modal_endpoint_is_deployed_instead_of_spawned(modal_sdk):
-    from social_jev.integrations.core import InferenceServer  # noqa: PLC0415
+    from social_jev.integrations.core import RemoteInferenceServer  # noqa: PLC0415
 
     modal_sdk.concurrent.side_effect = lambda **_kwargs: lambda fn: fn
     modal_sdk.asgi_app.side_effect = lambda: lambda fn: fn
@@ -90,7 +90,7 @@ def test_modal_endpoint_is_deployed_instead_of_spawned(modal_sdk):
     assert provider.deploy_endpoint(b"factory", "token") == "https://model.modal.run"
     app = factory[0]()
     server = app.router.lifespan_context.__self__
-    assert isinstance(server, InferenceServer)
+    assert isinstance(server, RemoteInferenceServer)
     assert server.serialized_call == b"factory"
     server.stop_deployment()
     modal_sdk.App.lookup.return_value.stop.assert_called_once()

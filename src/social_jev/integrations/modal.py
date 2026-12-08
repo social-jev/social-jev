@@ -102,12 +102,12 @@ class Modal(ComputeProvider):
         options.update(min_containers=1, max_containers=1)
 
         def serve():
-            from social_jev.integrations.core import InferenceServer  # noqa: PLC0415
+            from social_jev.integrations.core import RemoteInferenceServer  # noqa: PLC0415
 
             def stop():
                 modal.App.lookup(name).stop()
 
-            return InferenceServer(serialized_call, token, stop).app
+            return RemoteInferenceServer(serialized_call, token, stop).app
 
         function = app.function(serialized=True, include_source=False, **options)(
             modal.concurrent(max_inputs=100)(modal.asgi_app()(serve))

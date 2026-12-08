@@ -227,7 +227,7 @@ class RemoteInferenceClient:
 # --- Inference server --------------------------------------------------------
 
 
-class InferenceServer:
+class RemoteInferenceServer:
     """One model shared by authenticated requests; shutdown belongs to its provider."""
 
     def __init__(self, serialized_call: bytes, token: str, stop_deployment: Callable):
@@ -302,6 +302,6 @@ def serve_endpoint(
     def stop():
         server.should_exit = True
 
-    inference = InferenceServer(serialized_call, token, stop)
+    inference = RemoteInferenceServer(serialized_call, token, stop)
     server = uvicorn.Server(uvicorn.Config(inference.app, host=host, port=port))
     server.run()
