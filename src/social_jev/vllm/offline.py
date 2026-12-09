@@ -18,14 +18,14 @@ class VllmEngine:
     """Load a local vLLM model for synchronous or asynchronous inference.
 
     Args:
-        repo: Self-contained scalar checkpoint.
+        model: Self-contained scalar checkpoint.
 
     Examples:
-        >>> engine = VllmEngine(repo)  # doctest: +SKIP
+        >>> engine = VllmEngine(model)  # doctest: +SKIP
         >>> engine.stop()  # doctest: +SKIP
     """
 
-    def __init__(self, repo, **kwargs):
+    def __init__(self, model, **kwargs):
         settings = engine_settings(**kwargs)
         settings["pooler_config"] = PoolerConfig(**settings["pooler_config"])
         self.request_ids = count()
@@ -34,13 +34,13 @@ class VllmEngine:
         self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
         self.thread.start()
         try:
-            asyncio.run_coroutine_threadsafe(self.start(repo, settings), self.loop).result()
+            asyncio.run_coroutine_threadsafe(self.start(model, settings), self.loop).result()
         except BaseException:
             self.stop()
             raise
 
-    async def start(self, repo, settings):
-        self.engine = AsyncLLM.from_engine_args(AsyncEngineArgs(model=str(repo), **settings))
+    async def start(self, model, settings):
+        self.engine = AsyncLLM.from_engine_args(AsyncEngineArgs(model=str(model), **settings))
 
     async def submit_query_option_sequence(self, ids: list[int]) -> float:
         assert self.engine is not None

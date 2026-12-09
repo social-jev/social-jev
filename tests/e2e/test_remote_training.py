@@ -102,6 +102,7 @@ class CaptureTrainer:
             "rank": rank,
             "world_size": os.environ["WORLD_SIZE"],
             "samples": list(self.inputs["trainset"]()),
+            "model": self.inputs["model"],
             "final_save_to": final_save_to,
         }))
 
@@ -130,7 +131,7 @@ class LocalProvider(ComputeProvider):
 def workflow(directory):
     with (directory / "workflow.log").open("a") as output:
         output.write("before training\\n")
-    SocialJev.train(repo="model", config=None, trainset=lambda: iter(["sample"]),
+    SocialJev.train(model="model", config=None, trainset=lambda: iter(["sample"]),
                     run_dir=directory, final_save_to="org/repo")
     with (directory / "workflow.log").open("a") as output:
         output.write("after training\\n")
@@ -155,6 +156,7 @@ if __name__ == "__main__":
                 "rank": str(rank),
                 "world_size": str(count),
                 "samples": ["sample"],
+                "model": "model",
                 "final_save_to": "org/repo",
             }
 

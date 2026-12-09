@@ -17,16 +17,16 @@ class TransformersEngine:
     """Run a collection of candidate sequences as one padded batch.
 
     Args:
-        repo: Self-contained checkpoint path or Hugging Face repository.
+        model: Self-contained checkpoint path or Hugging Face repository.
 
     Examples:
-        >>> engine = TransformersEngine(repo)  # doctest: +SKIP
+        >>> engine = TransformersEngine(model)  # doctest: +SKIP
         >>> engine.process([])  # doctest: +SKIP
         []
     """
 
-    def __init__(self, repo, **kwargs):
-        self.model = SocialJevModel.from_pretrained(repo, **kwargs).eval()
+    def __init__(self, model, **kwargs):
+        self.model = SocialJevModel.from_pretrained(model, **kwargs).eval()
         self.tokenizer = cast("PreTrainedTokenizerBase", self.model.tokenizer)
         self.pad_id = self.tokenizer.pad_token_id
 
