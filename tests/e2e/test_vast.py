@@ -370,6 +370,7 @@ def test_vast_endpoint_shutdown_closes_rental_without_saving_result(
         assert not (tmp_path / "arguments.pkl").exists()
         sdk.stop_instance.assert_not_called()
         sdk.destroy_instance.assert_not_called()
+        kwargs["stop_deployment"]()
 
     monkeypatch.setattr("social_jev.integrations.core.serve_endpoint", serve)
     vast.serve_instance_endpoint(str(tmp_path), on_completion)

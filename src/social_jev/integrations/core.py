@@ -152,7 +152,7 @@ class RemoteInferenceClient:
             raise ValueError(message)
         # HF Jobs consumes Authorization before forwarding requests.
         self.headers = {"X-Api-Key": token}
-        self.stopped = False
+        self.shutdown_requested = False
         # As with the vLLM client, one loop owns reusable HTTP connections even
         # when query() and aquery() are called from different caller loops.
         self.loop = asyncio.new_event_loop()
@@ -213,16 +213,16 @@ class RemoteInferenceClient:
                 self.loop.close()
 
     def stop(self) -> None:
-        if not self.stopped:
-            response = asyncio.run_coroutine_threadsafe(
-                self.client.post("/stop", timeout=30), self.loop
-            ).result()
-            response.raise_for_status()
-            self.stopped = True
-            try:
-                delete_authentication_token(self.endpoint)
-            finally:
-                self.close()
+        """Request shutdown without claiming that the provider has finished stopping."""
+        if self.shutdown_requested:
+            return
+        response = asyncio.run_coroutine_threadsafe(
+            self.client.post("/stop", timeout=30), self.loop
+        ).result()
+        response.raise_for_status()
+        self.shutdown_requested = True
+        self.close()
+        print("Shutdown requested.", flush=True)
 
 
 # --- Inference server --------------------------------------------------------
@@ -282,25 +282,33 @@ class RemoteInferenceServer:
         return [[result.model_dump() for result in row] for row in results]
 
     async def stop(self):
-        from fastapi import BackgroundTasks  # noqa: PLC0415
-        from fastapi.responses import JSONResponse  # noqa: PLC0415
+        from fastapi import HTTPException, Response  # noqa: PLC0415
 
         if self.stopping:
-            return {"stopping": True}
+            raise HTTPException(409, "Shutdown already in progress.")
         self.stopping = True
-        # Send the acknowledgement before the provider terminates this server.
-        tasks = BackgroundTasks()
-        tasks.add_task(self.stop_deployment)
-        return JSONResponse({"stopping": True}, background=tasks)
+        try:
+            await asyncio.to_thread(self.stop_deployment)
+        except Exception as error:
+            self.stopping = False
+            raise HTTPException(503, "Shutdown failed; retry stop().") from error
+        return Response(status_code=202)
 
 
 def serve_endpoint(
-    serialized_call: bytes, token: str, *, host: str = "0.0.0.0", port: int = 8000
+    serialized_call: bytes,
+    token: str,
+    *,
+    host: str = "0.0.0.0",
+    port: int = 8000,
+    stop_deployment: Callable | None = None,
 ) -> None:
     """Serve until an authenticated stop request or the provider ends the process."""
     import uvicorn  # noqa: PLC0415
 
     def stop():
+        if stop_deployment is not None:
+            stop_deployment()
         server.should_exit = True
 
     inference = RemoteInferenceServer(serialized_call, token, stop)
