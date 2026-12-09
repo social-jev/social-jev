@@ -79,9 +79,21 @@ def test_context_limit_and_execution_modes_fail_clearly(checkpoint):
     model.stop()
 
 
-def test_processor_batches_tokenization_and_preserves_candidate_ids(checkpoint, monkeypatch):
+@pytest.mark.parametrize("overflow", [False, True], ids=["repeated-messages", "cache-eviction"])
+def test_processor_batches_tokenization_and_preserves_candidate_ids(
+    checkpoint, monkeypatch, overflow
+):
     processor = Processor(PreTrainedTokenizerFast.from_pretrained(checkpoint))
-    items = requests() * 32 + requests()[:1]
+    if overflow:
+        # Both roles exceed their 64-entry capacity within the first refill.
+        queries = [Query(text=f"Q {i}", options=[f"Q {i}", "A"]) for i in range(65)]
+        items = (
+            [Request(state="S", queries=queries)]
+            + [Request(state="S", queries=[queries[-1]])] * 63
+            + [Request(state="S", queries=[queries[0], queries[-1]])]
+        )
+    else:
+        items = requests() * 32 + requests()[:1]
     expected = [
         candidate.ids
         for request in items
@@ -90,16 +102,22 @@ def test_processor_batches_tokenization_and_preserves_candidate_ids(checkpoint, 
         ).split()
     ]
 
-    batch_sizes = []
+    tokenizer_calls = []
     apply_template = processor.tokenizer.apply_chat_template
 
     def tokenize(conversations, **kwargs):
-        batch_sizes.append(len(conversations))
+        tokenizer_calls.append([messages[0] for messages in conversations])
         return apply_template(conversations, **kwargs)
 
     monkeypatch.setattr(processor.tokenizer, "apply_chat_template", tokenize)
     assert processor.encode(items).inputs == expected
-    assert batch_sizes == [64, 1]
+    first_call, second_call = tokenizer_calls
+    assert [message["role"] for message in first_call[:64]] == ["state"] * 64
+    assert len(first_call) == 64 + (65 + 66 if overflow else 2 + 3)
+    assert second_call[0] == {"role": "state", "content": "S"}
+    assert {(m["role"], m["content"]) for m in second_call[1:]} == (
+        {("query", "Q 0"), ("option", "Q 0")} if overflow else set()
+    )
 
 
 def test_transformers_loading_kwargs_reach_model(checkpoint, monkeypatch):

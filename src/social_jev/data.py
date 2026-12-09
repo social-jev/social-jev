@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import warnings
 from abc import ABC, abstractmethod
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field, replace
 from importlib.resources import files
 from itertools import islice
@@ -412,7 +412,8 @@ class TokenizeStep(Step[TokenizedSample]):
     Args:
         parent: Formatted question source.
         tokenizer: Checkpoint tokenizer shared across calls.
-        batch_size: Number of complete conversations to tokenize per call.
+        batch_size: Number of complete samples to pull per refill.
+        cache_messages: Reuse tokenized query and option messages during inference.
 
     Examples:
         >>> isinstance(TokenizeStep, type)
@@ -420,12 +421,21 @@ class TokenizeStep(Step[TokenizedSample]):
     """
 
     def __init__(
-        self, parent: Step[Sample], tokenizer: PreTrainedTokenizerBase, *, batch_size: int = 1
+        self,
+        parent: Step[Sample],
+        tokenizer: PreTrainedTokenizerBase,
+        *,
+        batch_size: int = 1,
+        cache_messages: bool = False,
     ):
         """Attach the source and keep buffered sequences local to this pipeline."""
         self.parent = parent
         self.tokenizer = tokenizer
         self.batch_size = batch_size
+        self.cache_depth = 64
+        self.message_caches: dict[str, OrderedDict[str, list[int]]] = (
+            {"query": OrderedDict(), "option": OrderedDict()} if cache_messages else {}
+        )
         self.tokenized_sequences_buffer: deque[TokenizedSample] = deque()
 
     def next(self) -> TokenizedSample | None:
@@ -434,14 +444,54 @@ class TokenizeStep(Step[TokenizedSample]):
             samples = list(islice(iter(self.parent.next, None), self.batch_size))
             if not samples:
                 return None
-            sequences: list[list[int]] = self.tokenizer.apply_chat_template(  # ty: ignore[invalid-assignment]
-                [sample.messages for sample in samples], tokenize=True, return_dict=False
-            )
+            sequences = self.tokenize(samples)
             self.tokenized_sequences_buffer.extend(
                 TokenizedSample.from_sample(sample, self.tokenizer, ids=ids)
                 for sample, ids in zip(samples, sequences, strict=True)
             )
         return self.tokenized_sequences_buffer.popleft()
+
+    def tokenize(self, samples: list[Sample]) -> list[list[int]]:
+        """Tokenize fresh states and distinct missing messages together on inference refills."""
+        if not self.message_caches:
+            return self.tokenizer.apply_chat_template(  # ty: ignore[invalid-return-type]
+                [sample.messages for sample in samples], tokenize=True, return_dict=False
+            )
+
+        conversations = [[sample.messages[0]] for sample in samples]
+        # Reverse traversal orders distinct keys by their most recent use.
+        distinct_messages = {
+            (message["role"], message["content"]): message
+            for sample in reversed(samples)
+            for message in reversed(sample.messages[1:])
+        }
+        missing = [
+            (role, text)
+            for role, text in distinct_messages
+            if text not in self.message_caches[role]
+        ]
+        conversations.extend([distinct_messages[key]] for key in missing)
+        sequences: list[list[int]] = self.tokenizer.apply_chat_template(  # ty: ignore[invalid-assignment]
+            conversations, tokenize=True, return_dict=False
+        )
+        batch_tokens = dict(zip(missing, sequences[len(samples) :], strict=True))
+        batch_tokens.update(
+            ((role, text), self.message_caches[role][text])
+            for role, text in distinct_messages
+            if (role, text) not in batch_tokens
+        )
+        for role, text in reversed(distinct_messages):
+            cache = self.message_caches[role]
+            cache[text] = batch_tokens[role, text]
+            cache.move_to_end(text)
+            if len(cache) > self.cache_depth:
+                cache.popitem(last=False)
+
+        state_sequences = sequences[: len(samples)]
+        for sample, ids in zip(samples, state_sequences, strict=True):
+            for message in sample.messages[1:]:
+                ids.extend(batch_tokens[message["role"], message["content"]])
+        return state_sequences
 
 
 class SplitStep(Step[TokenizedSample]):
@@ -544,7 +594,7 @@ def packed_batches(
     pad: bool = True,
 ) -> CollateStep:
     """Build packed batches for training and validation."""
-    tokens = TokenizeStep(parent, tokenizer)
+    tokens = TokenizeStep(parent, tokenizer, batch_size=1, cache_messages=False)
     split = SplitStep(tokens, split_on="query", seq_len=seq_len)
     packed = PackAndPadStep(split, seq_len, tokenizer.pad_token_id, pad=pad)
     return CollateStep(packed, local_batch_size)
@@ -575,7 +625,7 @@ class Processor:
         """Run a fresh Step.next chain and collect unpadded candidate sequences."""
         items = [requests] if isinstance(requests, Request) else requests
         formatted = FormatStep(items)
-        tokenized = TokenizeStep(formatted, self.tokenizer, batch_size=64)
+        tokenized = TokenizeStep(formatted, self.tokenizer, batch_size=64, cache_messages=True)
         split = SplitStep(tokenized)
         inputs = []
         while (sample := split.next()) is not None:
