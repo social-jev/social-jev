@@ -61,7 +61,7 @@ def test_endpoint_decorator_queries_and_evaluation_match_local_model(
                 content=request.content,
                 headers=request.headers,
             )
-            return httpx.Response(response.status_code, json=response.json())
+            return httpx.Response(response.status_code, content=response.content)
 
         monkeypatch.setattr(
             httpx,
@@ -238,7 +238,6 @@ def test_server_exits_after_stop_request(checkpoint):
                     sleep(0.05)
             response = client.post("/stop")
             assert response.status_code == 202
-            assert response.json() == {"shutdown_requested": True}
         process.join(timeout=10)
         assert process.exitcode == 0
     finally:
@@ -287,7 +286,7 @@ def test_failed_provider_shutdown_preserves_token_and_can_be_retried(monkeypatch
         response = await asyncio.to_thread(
             transport.request, request.method, request.url.path, headers=request.headers
         )
-        return httpx.Response(response.status_code, json=response.json())
+        return httpx.Response(response.status_code, content=response.content)
 
     monkeypatch.setattr(
         httpx,
@@ -310,39 +309,6 @@ def test_failed_provider_shutdown_preserves_token_and_can_be_retried(monkeypatch
         assert capsys.readouterr().out == "Shutdown requested.\n"
     finally:
         client.close()
-
-
-def test_concurrent_stop_requests_wait_for_provider_acceptance():
-    import threading  # noqa: PLC0415
-
-    started = threading.Event()
-    release = threading.Event()
-
-    def shutdown():
-        started.set()
-        assert release.wait(timeout=5)
-
-    server = RemoteInferenceServer(b"", "secret", shutdown)
-
-    async def stop_twice():
-        first = asyncio.create_task(server.stop())
-        second = None
-        try:
-            assert await asyncio.to_thread(started.wait, 5)
-            second = asyncio.create_task(server.stop())
-            await asyncio.sleep(0)
-            assert not first.done()
-            assert not second.done()
-            release.set()
-            responses = await asyncio.gather(first, second)
-            assert all(response.status_code == 202 for response in responses)
-        finally:
-            release.set()
-            await first
-            if second is not None:
-                await second
-
-    asyncio.run(stop_twice())
 
 
 def test_provider_failure_does_not_exit_the_http_server(monkeypatch):

@@ -9,7 +9,6 @@ import threading
 from abc import ABC, abstractmethod
 from contextlib import ExitStack, asynccontextmanager
 from functools import wraps
-from http import HTTPStatus
 from pathlib import Path
 from secrets import compare_digest, token_urlsafe
 from time import monotonic, sleep
@@ -215,19 +214,15 @@ class RemoteInferenceClient:
 
     def stop(self) -> None:
         """Request shutdown without claiming that the provider has finished stopping."""
-        if not self.shutdown_requested:
-            response = asyncio.run_coroutine_threadsafe(
-                self.client.post("/stop", timeout=30), self.loop
-            ).result()
-            response.raise_for_status()
-            if response.status_code != HTTPStatus.ACCEPTED or response.json() != {
-                "shutdown_requested": True
-            }:
-                message = "The endpoint did not acknowledge shutdown."
-                raise RuntimeError(message)
-            self.shutdown_requested = True
-            self.close()
-            print("Shutdown requested.", flush=True)
+        if self.shutdown_requested:
+            return
+        response = asyncio.run_coroutine_threadsafe(
+            self.client.post("/stop", timeout=30), self.loop
+        ).result()
+        response.raise_for_status()
+        self.shutdown_requested = True
+        self.close()
+        print("Shutdown requested.", flush=True)
 
 
 # --- Inference server --------------------------------------------------------
@@ -244,7 +239,6 @@ class RemoteInferenceServer:
         self.model: SocialJev
         self.stopping = False
         self.query_lock = asyncio.Lock()
-        self.shutdown_lock = asyncio.Lock()
 
         def authentication(x_api_key: str = Header(default="")):
             if not compare_digest(x_api_key.encode(), token.encode()):
@@ -288,22 +282,17 @@ class RemoteInferenceServer:
         return [[result.model_dump() for result in row] for row in results]
 
     async def stop(self):
-        from fastapi import HTTPException  # noqa: PLC0415
-        from fastapi.responses import JSONResponse  # noqa: PLC0415
+        from fastapi import HTTPException, Response  # noqa: PLC0415
 
-        # Concurrent callers must wait for the provider's response too.
-        async with self.shutdown_lock:
-            if not self.stopping:
-                self.stopping = True
-                try:
-                    await asyncio.to_thread(self.stop_deployment)
-                except Exception as error:
-                    self.stopping = False
-                    raise HTTPException(
-                        status_code=503,
-                        detail="Shutdown failed; retry stop().",
-                    ) from error
-            return JSONResponse({"shutdown_requested": True}, status_code=202)
+        if self.stopping:
+            raise HTTPException(409, "Shutdown already in progress.")
+        self.stopping = True
+        try:
+            await asyncio.to_thread(self.stop_deployment)
+        except Exception as error:
+            self.stopping = False
+            raise HTTPException(503, "Shutdown failed; retry stop().") from error
+        return Response(status_code=202)
 
 
 def serve_endpoint(
