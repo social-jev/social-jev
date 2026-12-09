@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import warnings
 from abc import ABC, abstractmethod
+from collections import deque
 from dataclasses import dataclass, field, replace
 from importlib.resources import files
 from itertools import islice
 from math import isclose
 from random import Random
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Literal
 
 import torch
 from torch.nn.utils.rnn import pad_sequence
@@ -96,16 +97,15 @@ class TokenizedSample:
     """Original query positions aligned with query messages."""
 
     @classmethod
-    def from_sample(cls, sample: Sample, tokenizer: PreTrainedTokenizerBase) -> TokenizedSample:
-        """Apply the checkpoint template once to the complete message list."""
-        ids = cast(
-            "list[int]",
-            tokenizer.apply_chat_template(
-                sample.messages,
-                tokenize=True,
-                return_dict=False,
-            ),
-        )
+    def from_sample(
+        cls, sample: Sample, tokenizer: PreTrainedTokenizerBase, *, ids: list[int] | None = None
+    ) -> TokenizedSample:
+        """Use this conversation's token IDs, applying the template if needed."""
+        if ids is None:
+            token_ids: list[int] = tokenizer.apply_chat_template(  # ty: ignore[invalid-assignment]
+                sample.messages, tokenize=True, return_dict=False
+            )
+            ids = token_ids
         end_id = tokenizer.convert_tokens_to_ids("<|im_end|>")
         boundaries = [index for index, token in enumerate(ids) if token == end_id]
         roles = [message["role"] for message in sample.messages]
@@ -412,23 +412,36 @@ class TokenizeStep(Step[TokenizedSample]):
     Args:
         parent: Formatted question source.
         tokenizer: Checkpoint tokenizer shared across calls.
+        batch_size: Number of complete conversations to tokenize per call.
 
     Examples:
         >>> isinstance(TokenizeStep, type)
         True
     """
 
-    def __init__(self, parent: Step[Sample], tokenizer: PreTrainedTokenizerBase):
-        """Attach the formatted source and tokenizer settings."""
+    def __init__(
+        self, parent: Step[Sample], tokenizer: PreTrainedTokenizerBase, *, batch_size: int = 1
+    ):
+        """Attach the source and keep buffered sequences local to this pipeline."""
         self.parent = parent
         self.tokenizer = tokenizer
+        self.batch_size = batch_size
+        self.tokenized_sequences_buffer: deque[TokenizedSample] = deque()
 
     def next(self) -> TokenizedSample | None:
-        """Pull and tokenize the next question's candidates."""
-        sample = self.parent.next()
-        if sample is None:
-            return None
-        return TokenizedSample.from_sample(sample, self.tokenizer)
+        """Refill from complete conversations and emit one sample in input order."""
+        if not self.tokenized_sequences_buffer:
+            samples = list(islice(iter(self.parent.next, None), self.batch_size))
+            if not samples:
+                return None
+            sequences: list[list[int]] = self.tokenizer.apply_chat_template(  # ty: ignore[invalid-assignment]
+                [sample.messages for sample in samples], tokenize=True, return_dict=False
+            )
+            self.tokenized_sequences_buffer.extend(
+                TokenizedSample.from_sample(sample, self.tokenizer, ids=ids)
+                for sample, ids in zip(samples, sequences, strict=True)
+            )
+        return self.tokenized_sequences_buffer.popleft()
 
 
 class SplitStep(Step[TokenizedSample]):
@@ -562,7 +575,7 @@ class Processor:
         """Run a fresh Step.next chain and collect unpadded candidate sequences."""
         items = [requests] if isinstance(requests, Request) else requests
         formatted = FormatStep(items)
-        tokenized = TokenizeStep(formatted, self.tokenizer)
+        tokenized = TokenizeStep(formatted, self.tokenizer, batch_size=64)
         split = SplitStep(tokenized)
         inputs = []
         while (sample := split.next()) is not None:
