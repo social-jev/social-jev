@@ -28,7 +28,7 @@ def test_async_requests_keep_loop_responsive_and_stop_owned_server(  # noqa: C90
 
     # Substitute only the optional vLLM parser; exercise the real client and child process.
     def make_arg_parser(parser):
-        parser.add_argument("repo")
+        parser.add_argument("model")
         parser.add_argument("--host", default=None)
         parser.add_argument("--port", type=int, default=port)
         return SimpleNamespace(parse_args=lambda args: parser.parse_known_args(args)[0])
