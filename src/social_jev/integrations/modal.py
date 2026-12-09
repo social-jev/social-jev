@@ -91,7 +91,7 @@ class Modal(ComputeProvider):
         options["image"] = image.uv_pip_install(*remote_requirements(self.requirements))
         return options
 
-    def deploy_endpoint(self, serialized_call: bytes, token: str) -> str:
+    def deploy_endpoint(self, serialized_call: bytes, token: str, *, startup: ExitStack) -> str:
         """Deploy one warm model behind Modal's HTTPS proxy."""
         import modal  # noqa: PLC0415
 
@@ -112,8 +112,12 @@ class Modal(ComputeProvider):
         function = app.function(serialized=True, include_source=False, **options)(
             modal.concurrent(max_inputs=100)(modal.asgi_app()(serve))
         )
-        with modal.enable_output():
-            app.deploy()
+        try:
+            with modal.enable_output():
+                app.deploy()
+        finally:
+            if app.app_id is not None:
+                startup.callback(app.stop)
         endpoint = function.get_web_url()
         assert endpoint is not None
         return endpoint

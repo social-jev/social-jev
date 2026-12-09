@@ -41,7 +41,8 @@ def test_endpoint_decorator_queries_and_evaluation_match_local_model(
             def submit_function(self, serialized_call):
                 raise NotImplementedError
 
-            def deploy_endpoint(self, serialized_call, token):
+            def deploy_endpoint(self, serialized_call, token, *, startup):
+                del startup
                 server = RemoteInferenceServer(serialized_call, token, shutdown)
                 self.transport = servers.enter_context(TestClient(server.app))
                 return "https://endpoint.test"
@@ -235,3 +236,30 @@ def test_server_exits_after_stop_request(checkpoint):
             process.terminate()
             process.join(timeout=10)
         process.close()
+
+
+@pytest.mark.parametrize("failure", [None, RuntimeError("not ready"), KeyboardInterrupt()])
+def test_endpoint_startup_rolls_back_until_ready(monkeypatch, tmp_path, failure):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    cleanup = Mock()
+
+    class Provider(ComputeProvider):
+        def submit_function(self, serialized_call):
+            raise NotImplementedError
+
+        def deploy_endpoint(self, serialized_call, token, *, startup):
+            del serialized_call, token
+            startup.callback(cleanup)
+            return "https://startup.test"
+
+    monkeypatch.setattr(RemoteInferenceClient, "wait_until_ready", Mock(side_effect=failure))
+    if failure is None:
+        model = Provider().endpoint()(lambda: None)()
+        cleanup.assert_not_called()
+        assert load_authentication_token(model.endpoint)
+        model.engine.close()
+    else:
+        with pytest.raises(type(failure)):
+            Provider().endpoint()(lambda: None)()
+        cleanup.assert_called_once()
+        assert not authentication_token_path("https://startup.test").exists()

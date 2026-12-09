@@ -1,8 +1,10 @@
 """Exercise rental ownership and result transport without renting compute."""
 
+import os
 import struct
 import subprocess
 import sys
+from contextlib import ExitStack
 from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
@@ -20,6 +22,7 @@ def rental(monkeypatch):
     sdk.create_instance.return_value = {"new_contract": 12}
     sdk.destroy_instance.return_value = {"success": True}
     sdk.start_instance.return_value = {"success": True}
+    sdk.stop_instance.return_value = {"success": True}
     sdk.show_instance.return_value = {"cur_state": "stopped"}
     monkeypatch.setitem(sys.modules, "vastai", SimpleNamespace(VastAI=lambda **_kwargs: sdk))
     monkeypatch.setattr(vast, "wait_for_ssh", lambda *_args: ("host", 22))
@@ -322,7 +325,10 @@ def test_vast_endpoint_runs_server_in_detached_process(rental):
         return subprocess.CompletedProcess(command, 0, stdout=output)
 
     run.side_effect = ssh
-    assert VastAI().deploy_endpoint(b"factory", "token") == "https://model.trycloudflare.com"
+    assert (
+        VastAI().deploy_endpoint(b"factory", "token", startup=ExitStack())
+        == "https://model.trycloudflare.com"
+    )
     assert cloudpickle.loads(uploaded[0]) == (b"factory", "token")
     assert any(
         "nohup" in call.args[0][-1] and "serve_instance_endpoint" in call.args[0][-1]
@@ -372,3 +378,85 @@ def test_vast_endpoint_shutdown_closes_rental_without_saving_result(
     else:
         sdk.destroy_instance.assert_called_once_with(id=12)
     assert not (tmp_path / "result.pkl").exists()
+
+
+@pytest.mark.parametrize("ownership", ["new", "stopped", "running"])
+@pytest.mark.parametrize("stage", ["setup", "upload", "submit", "url", "ready", "success"])
+def test_endpoint_startup_respects_instance_ownership(
+    rental, monkeypatch, tmp_path, ownership, stage
+):
+    from pathlib import Path  # noqa: PLC0415
+
+    from social_jev.integrations.core import RemoteInferenceClient  # noqa: PLC0415
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    sdk, run = rental
+    sdk.show_instance.return_value = {"cur_state": ownership}
+    markers = {"setup": "mktemp", "upload": "cat >", "submit": "nohup", "url": "endpoint.txt"}
+
+    def ssh(command, **_kwargs):
+        if stage in markers and markers[stage] in command[-1]:
+            message = "setup failed"
+            raise ConnectionError(message)
+        output = ""
+        if "mktemp" in command[-1]:
+            output = "/tmp/new-endpoint\n"
+        elif "endpoint.txt" in command[-1]:
+            output = "https://endpoint.test\n"
+        return subprocess.CompletedProcess(command, 0, stdout=output)
+
+    run.side_effect = ssh
+    monkeypatch.setattr(
+        RemoteInferenceClient,
+        "wait_until_ready",
+        Mock(side_effect=ConnectionError("setup failed") if stage == "ready" else None),
+    )
+    provider = VastAI(instance_id=None if ownership == "new" else 42)
+    if stage == "success":
+        model = provider.endpoint()(lambda: None)()
+        model.engine.close()
+    else:
+        with pytest.raises(ConnectionError, match="setup failed"):
+            provider.endpoint()(lambda: None)()
+    assert sdk.destroy_instance.call_count == int(stage != "success" and ownership == "new")
+    assert sdk.stop_instance.call_count == int(stage != "success" and ownership == "stopped")
+    cleanup_calls = [
+        call for call in run.call_args_list if "remove_instance_endpoint" in call.args[0][-1]
+    ]
+    assert len(cleanup_calls) == int(stage not in {"setup", "success"})
+    assert sdk.start_instance.call_count == int(ownership == "stopped")
+
+
+def test_endpoint_rollback_kills_only_its_process_group(tmp_path):
+    import signal  # noqa: PLC0415
+
+    directory = tmp_path / "endpoint"
+    directory.mkdir()
+    script = (
+        "import os, subprocess, sys, time; from pathlib import Path; "
+        "directory = Path(sys.argv[1]); "
+        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+        "(directory / 'process-group').write_text(str(os.getpgrp())); "
+        "print('ready', flush=True); time.sleep(60)"
+    )
+    with (
+        subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"]) as existing,
+        subprocess.Popen(
+            [sys.executable, "-c", script, str(directory)],
+            start_new_session=True,
+            stdout=subprocess.PIPE,
+            text=True,
+        ) as server,
+    ):
+        try:
+            assert server.stdout is not None
+            assert server.stdout.readline().strip() == "ready"
+            vast.remove_instance_endpoint(str(directory))
+            server.communicate(timeout=5)
+            assert server.returncode == -signal.SIGKILL
+            assert existing.poll() is None
+            assert not directory.exists()
+        finally:
+            existing.terminate()
+            if server.poll() is None:
+                os.killpg(server.pid, signal.SIGKILL)

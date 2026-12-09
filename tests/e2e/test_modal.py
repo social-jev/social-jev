@@ -1,7 +1,7 @@
 """Exercise Modal's decorator using its native call lifecycle without renting GPUs."""
 
 import sys
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -87,7 +87,10 @@ def test_modal_endpoint_is_deployed_instead_of_spawned(modal_sdk):
 
     modal_sdk.App.return_value.function.side_effect = register
     provider = Modal(gpu="L40S")
-    assert provider.deploy_endpoint(b"factory", "token") == "https://model.modal.run"
+    assert (
+        provider.deploy_endpoint(b"factory", "token", startup=ExitStack())
+        == "https://model.modal.run"
+    )
     app = factory[0]()
     server = app.router.lifespan_context.__self__
     assert isinstance(server, RemoteInferenceServer)
@@ -98,3 +101,33 @@ def test_modal_endpoint_is_deployed_instead_of_spawned(modal_sdk):
     options = modal_sdk.App.return_value.function.call_args.kwargs
     assert options["min_containers"] == options["max_containers"] == 1
     function.spawn.assert_not_called()
+
+
+@pytest.mark.parametrize("stage", ["deploy", "url", "ready", "success"])
+def test_endpoint_startup_stops_only_failed_deployments(modal_sdk, monkeypatch, tmp_path, stage):
+    from pathlib import Path  # noqa: PLC0415
+
+    from social_jev.integrations.core import RemoteInferenceClient  # noqa: PLC0415
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    function = Mock()
+    function.get_web_url.return_value = "https://endpoint.modal.run"
+    modal_sdk.App.return_value.function.side_effect = lambda **_kwargs: lambda _fn: function
+    failure = RuntimeError("setup failed")
+    if stage == "deploy":
+        modal_sdk.App.return_value.deploy.side_effect = failure
+    if stage == "url":
+        function.get_web_url.side_effect = failure
+    monkeypatch.setattr(
+        RemoteInferenceClient,
+        "wait_until_ready",
+        Mock(side_effect=failure if stage == "ready" else None),
+    )
+    if stage == "success":
+        model = Modal().endpoint()(lambda: None)()
+        modal_sdk.App.return_value.stop.assert_not_called()
+        model.engine.close()
+    else:
+        with pytest.raises(RuntimeError, match="setup failed"):
+            Modal().endpoint()(lambda: None)()
+        modal_sdk.App.return_value.stop.assert_called_once()

@@ -7,7 +7,7 @@ import inspect
 import os
 import threading
 from abc import ABC, abstractmethod
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from functools import wraps
 from pathlib import Path
 from secrets import compare_digest, token_urlsafe
@@ -73,26 +73,27 @@ class ComputeProvider(ABC):
 
                 from .utils import save_authentication_token  # noqa: PLC0415
 
+                serialized_call = cloudpickle.dumps((function, args, kwargs))
                 token = token_urlsafe(32)
-                endpoint = self.deploy_endpoint(cloudpickle.dumps((function, args, kwargs)), token)
-                save_authentication_token(endpoint, token)
-                model = SocialJev.from_endpoint(endpoint, token=token)
-                try:
+                with ExitStack() as startup:
+                    endpoint = self.deploy_endpoint(serialized_call, token, startup=startup)
+                    startup.callback(delete_authentication_token, endpoint)
+                    save_authentication_token(endpoint, token)
+                    model = SocialJev.from_endpoint(endpoint, token=token)
+                    startup.callback(model.engine.close)
                     model.engine.wait_until_ready()
-                except BaseException:
-                    model.engine.close()
-                    raise
-                print(
-                    f"Endpoint ready: {endpoint}\nCall model.stop() to stop this deployment.",
-                    flush=True,
-                )
-                return model
+                    print(
+                        f"Endpoint ready: {endpoint}\nCall model.stop() to stop this deployment.",
+                        flush=True,
+                    )
+                    startup.pop_all()
+                    return model
 
             return deploy_model
 
         return decorate
 
-    def deploy_endpoint(self, serialized_call: bytes, token: str) -> str:
+    def deploy_endpoint(self, serialized_call: bytes, token: str, *, startup: ExitStack) -> str:
         """Deploy the shared inference server and return its HTTPS address."""
         raise NotImplementedError
 
