@@ -125,9 +125,7 @@ class VastAI(ComputeProvider):
 
     def deploy_endpoint(self, serialized_call: bytes, token: str, *, startup: ExitStack) -> str:
         """Start the shared server and use the base image's HTTPS tunnel."""
-        job = self.submit_process(
-            cloudpickle.dumps((serialized_call, token)), endpoint=True, startup=startup
-        )
+        job = self.submit_process(cloudpickle.dumps((serialized_call, token)), startup=startup)
         print(f"Vast instance: {job.instance_id}", flush=True)
         directory = shlex.quote(job.job_directory)
         command = (
@@ -140,13 +138,14 @@ class VastAI(ComputeProvider):
         ).stdout.strip()
 
     def submit_process(
-        self, serialized_call: bytes, *, endpoint: bool = False, startup: ExitStack | None = None
+        self, serialized_call: bytes, *, startup: ExitStack | None = None
     ) -> VastJob:
         """Prepare the rental once, then detach the requested worker process."""
         from vastai import (  # noqa: PLC0415
             VastAI as VastSDK,
         )
 
+        endpoint = startup is not None
         vast = VastSDK()
         with (
             write_temporary_pickled_arguments(serialized_call) as arguments_path,

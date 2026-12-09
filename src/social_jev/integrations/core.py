@@ -151,19 +151,15 @@ class RemoteInferenceClient:
             message = "Remote endpoints require HTTPS"
             raise ValueError(message)
         # HF Jobs consumes Authorization before forwarding requests.
-        self.headers = {"X-Api-Key": token}
+        self.client = httpx.AsyncClient(
+            base_url=self.endpoint, headers={"X-Api-Key": token}, timeout=None
+        )
         self.shutdown_requested = False
         # As with the vLLM client, one loop owns reusable HTTP connections even
         # when query() and aquery() are called from different caller loops.
         self.loop = asyncio.new_event_loop()
         self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
         self.thread.start()
-        asyncio.run_coroutine_threadsafe(self.connect(), self.loop).result()
-
-    async def connect(self):
-        import httpx  # noqa: PLC0415
-
-        self.client = httpx.AsyncClient(base_url=self.endpoint, headers=self.headers, timeout=None)
 
     async def submit_requests(self, requests):
         requests = [requests] if isinstance(requests, Request) else requests
@@ -279,7 +275,7 @@ class RemoteInferenceServer:
         else:
             async with self.query_lock:
                 results = await asyncio.to_thread(self.model.query, requests)
-        return [[result.model_dump() for result in row] for row in results]
+        return results
 
     async def stop(self):
         from fastapi import HTTPException, Response  # noqa: PLC0415
