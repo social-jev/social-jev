@@ -31,7 +31,7 @@ def trainset():
 
 if __name__ == "__main__":
     SocialJev.train(
-        repo="social-jev/social-jev-0.6B-preview",
+        model="social-jev/social-jev-0.6B-preview",
         trainset=trainset,
         config=TrainConfig(
             steps=20,

@@ -475,7 +475,7 @@ class Trainer:
         self,
         config: TrainConfig,
         *,
-        repo: str | Path,
+        model: str | Path,
         trainset,
         valset=None,
         evals: dict[str, OnlineEval] | None = None,
@@ -483,7 +483,7 @@ class Trainer:
         run_dir: str | Path | None = None,
     ):
         self.config = config
-        self.repo = repo
+        self.model = model
         self.revision = revision
         self.trainset = trainset
         self.valset = valset
@@ -498,9 +498,9 @@ class Trainer:
             raise RuntimeError(message)
 
         checkpoint = (
-            Path(self.repo).expanduser().resolve()
-            if isinstance(self.repo, Path)
-            else Path(snapshot_download(str(self.repo), revision=self.revision))
+            Path(self.model).expanduser().resolve()
+            if isinstance(self.model, Path)
+            else Path(snapshot_download(str(self.model), revision=self.revision))
         )
         environment = {}
         if "LOCAL_RANK" not in os.environ:

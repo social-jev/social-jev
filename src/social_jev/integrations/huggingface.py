@@ -57,10 +57,10 @@ class HuggingFaceJobs(ComputeProvider):
 
     Examples:
         >>> @HuggingFaceJobs(flavor="h200", timeout="1h")  # doctest: +SKIP
-        ... def main(repo, requests):
-        ...     model = SocialJev.from_pretrained(repo, backend="vllm")
+        ... def main(model, requests):
+        ...     model = SocialJev.from_pretrained(model, backend="vllm")
         ...     return model.query(requests)
-        >>> results = main(repo, requests)  # doctest: +SKIP
+        >>> results = main(model, requests)  # doctest: +SKIP
     """
 
     def __init__(self, *, requirements: list[str] | None = None, **kwargs: Any):

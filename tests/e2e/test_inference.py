@@ -124,12 +124,12 @@ def test_transformers_loading_kwargs_reach_model(checkpoint, monkeypatch):
     tokenizer_loads = []
     load_tokenizer = AutoTokenizer.from_pretrained
 
-    def load(repo, **kwargs):
-        tokenizer_loads.append(repo)
-        return load_tokenizer(repo, **kwargs)
+    def load(model, **kwargs):
+        tokenizer_loads.append(model)
+        return load_tokenizer(model, **kwargs)
 
     monkeypatch.setattr(AutoTokenizer, "from_pretrained", load)
-    model = SocialJev.from_pretrained(checkpoint, dtype=torch.float64, local_files_only=True)
+    model = SocialJev.from_pretrained(model=checkpoint, dtype=torch.float64, local_files_only=True)
     try:
         assert model.engine.model.dtype == torch.float64
         assert len(tokenizer_loads) == 1

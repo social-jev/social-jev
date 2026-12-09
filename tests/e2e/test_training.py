@@ -224,7 +224,7 @@ def test_run_validates_before_training_and_once_at_end(checkpoint, monkeypatch):
     monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 1)
     trained = SocialJev.train(
-        repo=checkpoint,
+        model=checkpoint,
         revision=None,
         trainset=source,
         valset=source,
@@ -272,7 +272,7 @@ def test_training_configures_replication_and_checkpoints(tmp_path, monkeypatch, 
 
 def test_default_run_directory_keeps_checkpointing_enabled(monkeypatch):
     monkeypatch.setattr(TitanTrainer.Config, "build", lambda self: self)
-    trainer = Trainer(TrainConfig(steps=3, checkpoint_steps=1), repo="org/model", trainset=source)
+    trainer = Trainer(TrainConfig(steps=3, checkpoint_steps=1), model="org/model", trainset=source)
     config = TitanTrainer.from_checkpoint(
         Path("checkpoint").resolve(),
         trainer.config,
@@ -345,7 +345,7 @@ def test_training_saves_requested_destination_and_cleans_up(tmp_path, monkeypatc
     )
     with context:
         result = SocialJev.train(
-            repo=tmp_path,
+            model=tmp_path,
             revision=None,
             trainset=source,
             valset=None,

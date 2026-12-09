@@ -36,14 +36,14 @@ class Server:
     """Launch a managed vLLM HTTP server for synchronous or asynchronous inference.
 
     Args:
-        repo: Self-contained scalar checkpoint to serve.
+        model: Self-contained scalar checkpoint to serve.
 
     Examples:
-        >>> server = Server(repo)  # doctest: +SKIP
+        >>> server = Server(model)  # doctest: +SKIP
         >>> server.stop()  # doctest: +SKIP
     """
 
-    def __init__(self, repo, **kwargs):
+    def __init__(self, model, **kwargs):
         if importlib.util.find_spec("vllm") is None:
             message = 'Install the optional backend with uv pip install "social-jev[vllm]" on Linux'
             raise ImportError(message)
@@ -56,7 +56,7 @@ class Server:
 
         settings = engine_settings(**kwargs)
         settings["served_model_name"] = "social-jev"
-        arguments = [str(repo), *cli_arguments(settings)]
+        arguments = [str(model), *cli_arguments(settings)]
         parsed = make_arg_parser(FlexibleArgumentParser()).parse_args(arguments)
         host = parsed.host
         if host in {None, "", "0.0.0.0"}:

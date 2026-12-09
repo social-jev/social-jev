@@ -124,7 +124,7 @@ class SocialJevModel(PreTrainedModel):
         config: Qwen3 configuration for the scalar classifier.
 
     Examples:
-        >>> model = SocialJevModel.from_pretrained(repo)  # doctest: +SKIP
+        >>> model = SocialJevModel.from_pretrained(model)  # doctest: +SKIP
     """
 
     config_class = SocialJevConfig
@@ -142,9 +142,9 @@ class SocialJevModel(PreTrainedModel):
         self.post_init()
 
     @classmethod
-    def from_pretrained(cls, repo: str | Path, **kwargs):
+    def from_pretrained(cls, model: str | Path, **kwargs):
         """Load an HF repository or a local HF/DCP checkpoint."""
-        source = repo.expanduser().resolve() if isinstance(repo, Path) else repo
+        source = model.expanduser().resolve() if isinstance(model, Path) else model
         if is_dcp_checkpoint(source):
             assert isinstance(source, Path)
             config = SocialJevConfig.from_pretrained(source)
@@ -253,11 +253,11 @@ class SocialJev:
         return self.local_processor
 
     @classmethod
-    def from_pretrained(cls, repo, *, backend=None, serve=False, **kwargs):
+    def from_pretrained(cls, model, *, backend=None, serve=False, **kwargs):
         """Load a checkpoint and configure its inference backend.
 
         Args:
-            repo: Hugging Face model repository or local checkpoint directory.
+            model: Hugging Face model repository or local checkpoint directory.
             backend: Inference backend: "transformers" or "vllm". Defaults to
                 Transformers.
             serve: Launch a managed vLLM HTTP server. Requires backend="vllm".
@@ -274,29 +274,29 @@ class SocialJev:
         Examples:
             Load with Transformers:
 
-            >>> model = SocialJev.from_pretrained(repo)  # doctest: +SKIP
+            >>> model = SocialJev.from_pretrained(model)  # doctest: +SKIP
 
             Load with local vLLM:
 
             >>> model = SocialJev.from_pretrained(  # doctest: +SKIP
-            ...     repo, backend="vllm", gpu_memory_utilization=0.6
+            ...     model, backend="vllm", gpu_memory_utilization=0.6
             ... )
 
             Launch a vLLM server using two GPUs:
 
             >>> model = SocialJev.from_pretrained(  # doctest: +SKIP
-            ...     repo, backend="vllm", serve=True, tensor_parallel_size=2
+            ...     model, backend="vllm", serve=True, tensor_parallel_size=2
             ... )
         """
         backend = "transformers" if backend is None else backend
         if backend not in {"transformers", "vllm"} or (serve and backend != "vllm"):
             message = "Choose transformers offline, vllm offline, or vllm with serve=True"
             raise ValueError(message)
-        if isinstance(repo, Path):
-            repo = repo.expanduser().resolve()
+        if isinstance(model, Path):
+            model = model.expanduser().resolve()
         else:
             checkpoint_config = SocialJevConfig.from_pretrained(
-                repo,
+                model,
                 revision=kwargs.get("revision") or "main",
                 token=kwargs.get("hf_token") if backend == "vllm" else kwargs.get("token"),
                 local_files_only=kwargs.get("local_files_only", False),
@@ -307,19 +307,19 @@ class SocialJev:
         if backend == "transformers":
             from .transformers import TransformersEngine  # noqa: PLC0415
 
-            engine = TransformersEngine(repo, **kwargs)
+            engine = TransformersEngine(model, **kwargs)
             tokenizer = engine.tokenizer
         else:
-            repo = str(repo)
-            tokenizer = AutoTokenizer.from_pretrained(repo, revision=kwargs.get("revision"))
+            model = str(model)
+            tokenizer = AutoTokenizer.from_pretrained(model, revision=kwargs.get("revision"))
             if serve:
                 from .vllm.server import Server  # noqa: PLC0415
 
-                engine = Server(repo, **kwargs)
+                engine = Server(model, **kwargs)
             else:
                 from .vllm.offline import VllmEngine  # noqa: PLC0415
 
-                engine = VllmEngine(repo, **kwargs)
+                engine = VllmEngine(model, **kwargs)
         processor = Processor(cast("PreTrainedTokenizerBase", tokenizer))
         return cls(processor, engine, serve=serve)
 
@@ -434,7 +434,7 @@ class SocialJev:
     @staticmethod
     def train(  # noqa: PLR0913 -- public training inputs and output destinations.
         *,
-        repo: str | Path,
+        model: str | Path,
         revision: str | None = None,
         trainset: Callable[[], Iterable[Sample]],
         valset: Callable[[], Iterable[Sample]] | None = None,
@@ -459,7 +459,7 @@ class SocialJev:
         the final Hugging Face export.
 
         Args:
-            repo: Hugging Face repository name, or a Path to a local Hugging
+            model: Hugging Face repository name, or a Path to a local Hugging
                 Face model or DCP training checkpoint.
             revision: Repository revision to load. Applies to Hugging Face
                 repositories.
@@ -486,7 +486,7 @@ class SocialJev:
         """
         inputs = {
             "config": config,
-            "repo": repo,
+            "model": model,
             "revision": revision,
             "trainset": trainset,
             "valset": valset,
