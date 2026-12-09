@@ -5,7 +5,9 @@ from __future__ import annotations
 import shlex
 import sys
 from secrets import token_urlsafe
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+import cloudpickle
 
 from .core import ComputeProvider, execute_from_file
 from .utils import (
@@ -14,6 +16,10 @@ from .utils import (
     remote_requirements,
     write_temporary_pickled_arguments,
 )
+
+if TYPE_CHECKING:
+    from contextlib import ExitStack
+
 
 # --- Job submission ----------------------------------------------------------
 
@@ -29,6 +35,11 @@ class HuggingFaceJobs(ComputeProvider):
     Arguments are deleted after loading, and return values after successful
     retrieval. Failed deliveries retain their result for recovery. Files
     explicitly saved by the function are not deleted.
+
+    Use @HuggingFaceJobs(...).endpoint() on a function returning a SocialJev
+    model to deploy an HTTPS inference server instead. It remains available
+    until model.stop() or the configured job timeout. Inference requests use
+    the server directly; their results are not saved to the argument bucket.
 
     Prerequisites:
         - Install `social-jev[compute]` with `uv pip install`.
@@ -62,6 +73,21 @@ class HuggingFaceJobs(ComputeProvider):
 
     def submit_function(self, serialized_call: bytes) -> HuggingFaceJob:
         """Stage the function and submit a job with a writable result directory."""
+        return self.submit_job(serialized_call)
+
+    def deploy_endpoint(self, serialized_call: bytes, token: str, *, startup: ExitStack) -> str:
+        """Expose the shared server through the Jobs HTTPS proxy."""
+        from .core import serve_endpoint  # noqa: PLC0415
+
+        call = cloudpickle.dumps((serve_endpoint, (serialized_call, token), {}))
+        job = self.submit_job(call, startup=startup)
+        print(f"HF job: {job.job.owner.name}/{job.job.id}", flush=True)
+        return f"https://{job.job.id}--8000.hf.jobs"
+
+    def submit_job(
+        self, serialized_call: bytes, *, startup: ExitStack | None = None
+    ) -> HuggingFaceJob:
+        """Upload a function once and start its worker with the configured resources."""
         from huggingface_hub import HfApi, get_token  # noqa: PLC0415
         from huggingface_hub.errors import HfHubHTTPError  # noqa: PLC0415
 
@@ -74,6 +100,15 @@ class HuggingFaceJobs(ComputeProvider):
             message = "The jobs-artifacts bucket must be private for serialized function calls"
             raise ValueError(message)
         folder = token_urlsafe(24)
+        requirements = remote_requirements(self.requirements)
+        entrypoint = "execute_hub_function"
+        if startup is not None:
+            startup.callback(api.batch_bucket_files, bucket, delete=[f"{folder}/arguments.pkl"])
+            options["expose_public"] = list(
+                dict.fromkeys([*(options.get("expose_public") or []), 8000])
+            )
+            requirements.extend(["fastapi", "uvicorn"])
+            entrypoint = "serve_hub_endpoint"
         with write_temporary_pickled_arguments(serialized_call) as arguments_path:
             arguments_mount = api.sync_job_volume(
                 str(arguments_path.parent),
@@ -87,17 +122,15 @@ class HuggingFaceJobs(ComputeProvider):
             **(options.get("secrets") or {}),
         }
         options["volumes"] = [*(options.get("volumes") or []), arguments_mount]
-        install_command = shlex.join(
-            ["uv", "pip", "install", "--system", *remote_requirements(self.requirements)]
-        )
+        install_command = shlex.join(["uv", "pip", "install", "--system", *requirements])
         execute_command = shlex.join(
             [
                 "python",
                 "-u",
                 "-c",
                 (
-                    "from social_jev.integrations.huggingface import execute_hub_function; "
-                    "import sys; execute_hub_function('/socialjev-job', sys.argv[1], sys.argv[2])"
+                    f"from social_jev.integrations.huggingface import {entrypoint}; "
+                    f"import sys; {entrypoint}('/socialjev-job', sys.argv[1], sys.argv[2])"
                 ),
                 bucket,
                 folder,
@@ -112,9 +145,19 @@ class HuggingFaceJobs(ComputeProvider):
             job = api.run_job(command=command, **options)
         except HfHubHTTPError as error:
             # explicit rejection means no job can still need these arguments
-            if error.response.status_code in {400, 401, 402, 403, 404, 422, 429}:
+            if startup is None and error.response.status_code in {
+                400,
+                401,
+                402,
+                403,
+                404,
+                422,
+                429,
+            }:
                 api.batch_bucket_files(bucket, delete=[f"{folder}/arguments.pkl"])
             raise
+        if startup is not None:
+            startup.callback(api.cancel_job, job_id=job.id, namespace=job.owner.name)
         return HuggingFaceJob(api, job, bucket, folder)
 
 
@@ -131,6 +174,19 @@ def execute_hub_function(job_directory: str, bucket: str, folder: str) -> None:
         api.batch_bucket_files(bucket, delete=[f"{folder}/arguments.pkl"])
 
     execute_from_file(job_directory, delete_arguments=delete_arguments)
+
+
+def serve_hub_endpoint(job_directory: str, bucket: str, folder: str) -> None:
+    """Delete the uploaded factory, then serve until an explicit shutdown request."""
+    from pathlib import Path  # noqa: PLC0415
+
+    from huggingface_hub import HfApi  # noqa: PLC0415
+
+    from .core import execute_decorated_user_function  # noqa: PLC0415
+
+    serialized_call = Path(job_directory, "arguments.pkl").read_bytes()
+    HfApi().batch_bucket_files(bucket, delete=[f"{folder}/arguments.pkl"])
+    execute_decorated_user_function(serialized_call)
 
 
 # --- Job monitoring and result retrieval -------------------------------------

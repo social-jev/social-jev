@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 from contextlib import ExitStack
+from secrets import token_urlsafe
 from typing import Any
 
 from .core import ComputeProvider
@@ -19,6 +20,10 @@ class Modal(ComputeProvider):
 
     Files saved to explicitly mounted volumes remain available after the
     job finishes. No persistent volume is created automatically.
+
+    Use @Modal(...).endpoint() on a function returning a SocialJev model to
+    deploy an HTTPS inference server instead. One GPU container stays running,
+    including between requests, until model.stop() stops the deployment.
 
     Prerequisites:
         - Install `social-jev[compute]` with `uv pip install`.
@@ -48,12 +53,7 @@ class Modal(ComputeProvider):
         """Submit a detached function with the configured image and storage."""
         import modal  # noqa: PLC0415 -- optional provider SDK.
 
-        options = self.options.copy()
-        python_version = f"{sys.version_info.major}.{sys.version_info.minor}"
-        image = options.pop("image", None)
-        if image is None:
-            image = modal.Image.debian_slim(python_version=python_version)
-        options["image"] = image.uv_pip_install(*remote_requirements(self.requirements))
+        options = self.function_options()
         options["retries"] = 0
         volumes = options.get("volumes", {})
         app = modal.App("social-jev")
@@ -78,6 +78,49 @@ class Modal(ComputeProvider):
             call = function.spawn(serialized_call)
             session = startup.pop_all()
         return ModalJob(app, call, session)
+
+    def function_options(self) -> dict:
+        """Build the shared environment for functions and inference endpoints."""
+        import modal  # noqa: PLC0415
+
+        options = self.options.copy()
+        python_version = f"{sys.version_info.major}.{sys.version_info.minor}"
+        image = options.pop("image", None)
+        if image is None:
+            image = modal.Image.debian_slim(python_version=python_version)
+        options["image"] = image.uv_pip_install(*remote_requirements(self.requirements))
+        return options
+
+    def deploy_endpoint(self, serialized_call: bytes, token: str, *, startup: ExitStack) -> str:
+        """Deploy one warm model behind Modal's HTTPS proxy."""
+        import modal  # noqa: PLC0415
+
+        name = f"social-jev-endpoint-{token_urlsafe(8).lower()}"
+        app = modal.App(name)
+        options = self.function_options()
+        options["image"] = options["image"].uv_pip_install("fastapi", "uvicorn")
+        options.update(min_containers=1, max_containers=1)
+
+        def serve():
+            from social_jev.integrations.core import RemoteInferenceServer  # noqa: PLC0415
+
+            def stop():
+                modal.App.lookup(name).stop()
+
+            return RemoteInferenceServer(serialized_call, token, stop).app
+
+        function = app.function(serialized=True, include_source=False, **options)(
+            modal.concurrent(max_inputs=100)(modal.asgi_app()(serve))
+        )
+        try:
+            with modal.enable_output():
+                app.deploy()
+        finally:
+            if app.app_id is not None:
+                startup.callback(app.stop)
+        endpoint = function.get_web_url()
+        assert endpoint is not None
+        return endpoint
 
 
 class ModalJob:

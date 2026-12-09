@@ -85,7 +85,9 @@ class LoadStep(Step[Document]):
             split="train",
             streaming=True,
         )
-        self.rows = iter(dataset.shuffle(seed=42, buffer_size=10_000))
+        self.rows = iter(
+            dataset.shuffle(seed=42, buffer_size=10_000)  # ty: ignore[unknown-argument]
+        )
         self.documents = 0
         self.limit = limit
 
@@ -97,7 +99,7 @@ class LoadStep(Step[Document]):
         if row is None:
             return None
         self.documents += 1
-        return Document(row["text"])
+        return Document(row["text"])  # ty: ignore[invalid-argument-type, not-subscriptable]
 
 
 class TokenizeStep(Step[TokenizedDocument]):

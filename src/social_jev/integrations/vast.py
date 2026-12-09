@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import shlex
 import shutil
 import struct
 import subprocess
 import sys
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
+from functools import partial
 from pathlib import Path
 from time import monotonic, sleep
 from typing import Any, Literal
+
+import cloudpickle
 
 from .core import ComputeProvider
 from .utils import (
@@ -39,6 +43,11 @@ class VastAI(ComputeProvider):
     is optional and happens only after confirmed result delivery. Failed
     deliveries retain the result and stop the instance. Stopped instances can
     incur storage charges.
+
+    Use @VastAI(...).endpoint() on a function returning a SocialJev model to
+    deploy an HTTPS inference server instead. It remains running until
+    model.stop(), which applies on_completion. This uses the base image's
+    Cloudflare tunnel; custom images must provide the cloudflared executable.
 
     Prerequisites:
         - Install the compute dependencies:
@@ -112,34 +121,37 @@ class VastAI(ComputeProvider):
 
     def submit_function(self, serialized_call: bytes) -> VastJob:
         """Submit a detached process that owns result delivery and rental shutdown."""
+        return self.submit_process(serialized_call)
+
+    def deploy_endpoint(self, serialized_call: bytes, token: str, *, startup: ExitStack) -> str:
+        """Start the shared server and use the base image's HTTPS tunnel."""
+        job = self.submit_process(cloudpickle.dumps((serialized_call, token)), startup=startup)
+        print(f"Vast instance: {job.instance_id}", flush=True)
+        directory = shlex.quote(job.job_directory)
+        command = (
+            f"while ! test -f {directory}/endpoint.txt; do "
+            f"test ! -f {directory}/exit-code || exit 1; sleep 1; done; "
+            f"cat {directory}/endpoint.txt"
+        )
+        return subprocess.run(
+            [*job.ssh, command], check=True, capture_output=True, text=True, timeout=120
+        ).stdout.strip()
+
+    def submit_process(
+        self, serialized_call: bytes, *, startup: ExitStack | None = None
+    ) -> VastJob:
+        """Prepare the rental once, then detach the requested worker process."""
         from vastai import (  # noqa: PLC0415
             VastAI as VastSDK,
         )
 
+        endpoint = startup is not None
         vast = VastSDK()
         with (
             write_temporary_pickled_arguments(serialized_call) as arguments_path,
             ExitStack() as setup,
         ):
-            if self.instance_id is None:
-                offer = self.select_offer(vast)
-                rental = vast.create_instance(
-                    id=offer["id"],
-                    runtype="ssh_direc ssh_proxy",
-                    **self.rental_options,
-                )
-                instance_id = rental["new_contract"]
-                setup.callback(destroy_instance, vast, instance_id)
-            else:
-                instance_id = self.instance_id
-                setup.callback(vast.stop_instance, id=instance_id)
-                instance = vast.show_instance(id=instance_id)
-                assert instance is not None
-                if instance["cur_state"] == "stopped":
-                    response = vast.start_instance(id=instance_id)
-                    if not response["success"]:
-                        message = f"Could not start Vast.ai instance {instance_id}"
-                        raise RuntimeError(message)
+            instance_id = self.rent_or_reuse_instance(vast, setup, endpoint=endpoint)
             host, port = wait_for_ssh(vast, instance_id, monotonic() + 600)
             ssh = [
                 "ssh",
@@ -156,6 +168,9 @@ class VastAI(ComputeProvider):
                 "--",
                 f"root@{host}",
             ]
+            requirements = remote_requirements(self.requirements)
+            if endpoint:
+                requirements.extend(["fastapi", "uvicorn"])
             install_command = shlex.join(
                 [
                     "uv",
@@ -163,7 +178,7 @@ class VastAI(ComputeProvider):
                     "install",
                     "--python",
                     "/tmp/socialjev/bin/python",
-                    *remote_requirements(self.requirements),
+                    *requirements,
                     "vastai==1.0.9",
                 ]
             )
@@ -180,39 +195,81 @@ class VastAI(ComputeProvider):
                 text=True,
             ).stdout.strip()
             quoted_directory = shlex.quote(job_directory)
+            if endpoint:
+                cleanup_command = shlex.join(
+                    [
+                        "/tmp/socialjev/bin/python",
+                        "-c",
+                        (
+                            "from social_jev.integrations.vast import remove_instance_endpoint; "
+                            "import sys; remove_instance_endpoint(sys.argv[1])"
+                        ),
+                        job_directory,
+                    ]
+                )
+                setup.callback(subprocess.run, [*ssh, cleanup_command], check=True, timeout=30)
             with arguments_path.open("rb") as arguments:
                 subprocess.run(
                     [*ssh, f"cat > {quoted_directory}/arguments.pkl"],
                     stdin=arguments,
                     check=True,
                 )
+            entrypoint = "serve_instance_endpoint" if endpoint else "execute_and_close_instance"
             execute_command = shlex.join(
                 [
                     "/tmp/socialjev/bin/python",
                     "-u",
                     "-c",
                     (
-                        "from social_jev.integrations.vast import execute_and_close_instance; "
-                        "import sys; execute_and_close_instance(sys.argv[1], sys.argv[2])"
+                        f"from social_jev.integrations.vast import {entrypoint}; "
+                        f"import sys; {entrypoint}(sys.argv[1], sys.argv[2])"
                     ),
                     job_directory,
                     self.on_completion,
                 ]
             )
-            # the process owns cleanup once submission starts, even if the SSH reply is lost
-            setup.pop_all()
+            # Jobs own cleanup after submission; endpoints only after readiness succeeds.
+            if startup is None:
+                setup.pop_all()
+            else:
+                startup.callback(setup.pop_all().close)
+            launcher = "nohup setsid" if endpoint else "nohup"
             subprocess.run(
                 [
                     *ssh,
                     (
                         f": > {quoted_directory}/console.log; "
-                        f"nohup {execute_command} >> {quoted_directory}/console.log "
+                        f"{launcher} {execute_command} >> {quoted_directory}/console.log "
                         "2>&1 < /dev/null &"
                     ),
                 ],
                 check=True,
             )
         return VastJob(instance_id, ssh, job_directory, self.on_completion)
+
+    def rent_or_reuse_instance(self, vast, setup: ExitStack, *, endpoint: bool) -> int:
+        """Register rollback only for a rental we create or need to start."""
+        if self.instance_id is None:
+            offer = self.select_offer(vast)
+            rental = vast.create_instance(
+                id=offer["id"],
+                runtype="ssh_direc ssh_proxy",
+                **self.rental_options,
+            )
+            instance_id = rental["new_contract"]
+            setup.callback(destroy_instance, vast, instance_id)
+        else:
+            instance_id = self.instance_id
+            instance = vast.show_instance(id=instance_id)
+            assert instance is not None
+            if not endpoint or instance["cur_state"] == "stopped":
+                setup.callback(stop_instance, vast, instance_id)
+            if instance["cur_state"] == "stopped":
+                response = vast.start_instance(id=instance_id)
+                if not response["success"]:
+                    message = f"Could not start Vast.ai instance {instance_id}"
+                    raise RuntimeError(message)
+        return instance_id
 
     def select_offer(self, vast: Any) -> dict:
         """Select the cheapest available offer inside the configured ceiling."""
@@ -246,6 +303,14 @@ def destroy_instance(vast: Any, instance_id: int) -> None:
     except Exception as error:
         raise RuntimeError(message) from error
     if not response["success"]:
+        raise RuntimeError(message)
+
+
+def stop_instance(vast: Any, instance_id: int) -> None:
+    """Stop compute while retaining the instance's disk."""
+    response = vast.stop_instance(id=instance_id)
+    if not response["success"]:
+        message = f"Could not stop Vast instance {instance_id}; check the Vast console"
         raise RuntimeError(message)
 
 
@@ -298,6 +363,95 @@ def wait_for_ssh(vast: Any, instance_id: int, deadline: float) -> tuple[str, int
 
 
 # --- Remote execution and result delivery ------------------------------------
+
+
+def serve_instance_endpoint(job_directory: str, on_completion: str) -> None:
+    """Serve independently of SSH, then stop or destroy the rental on shutdown."""
+    import fcntl  # noqa: PLC0415
+
+    from vastai import VastAI as VastSDK  # noqa: PLC0415
+
+    from .core import serve_endpoint  # noqa: PLC0415
+
+    directory = Path(job_directory)
+    # Coordinate startup and cancellation so a late SSH command cannot leave an orphan.
+    with (directory / "startup.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not directory.exists():
+            return
+        (directory / "process-group").write_text(str(os.getpgrp()))
+    vast = VastSDK(api_key=os.environ["CONTAINER_API_KEY"])
+    instance_id = int(os.environ["CONTAINER_ID"])
+    arguments = directory / "arguments.pkl"
+    completed = False
+
+    stop_deployment = partial(
+        destroy_instance if on_completion == "destroy" else stop_instance, vast, instance_id
+    )
+
+    try:
+        serialized_call, token = cloudpickle.loads(arguments.read_bytes())
+        arguments.unlink()
+        # SSH rentals disable the image's portal service, so own the tunnel directly.
+        tunnel_log = directory / "tunnel.log"
+        with (
+            tunnel_log.open("w") as log,
+            subprocess.Popen(
+                [
+                    "/opt/instance-tools/bin/cloudflared",
+                    "tunnel",
+                    "--no-autoupdate",
+                    "--protocol",
+                    "http2",
+                    "--url",
+                    "http://127.0.0.1:8000",
+                ],
+                stdout=log,
+                stderr=subprocess.STDOUT,
+            ) as tunnel,
+        ):
+            try:
+                deadline = monotonic() + 90
+                while monotonic() < deadline:
+                    address = re.search(
+                        r"https://[a-z0-9-]+\.trycloudflare\.com", tunnel_log.read_text()
+                    )
+                    if address:
+                        break
+                    if tunnel.poll() is not None:
+                        message = f"Cloudflare tunnel failed: {tunnel_log.read_text()}"
+                        raise RuntimeError(message)
+                    sleep(1)
+                else:
+                    message = f"Cloudflare tunnel did not start; see {tunnel_log}"
+                    raise TimeoutError(message)
+                endpoint_file = directory / "endpoint.tmp"
+                endpoint_file.write_text(address.group())
+                endpoint_file.replace(directory / "endpoint.txt")
+                serve_endpoint(
+                    serialized_call, token, host="127.0.0.1", stop_deployment=stop_deployment
+                )
+            finally:
+                tunnel.terminate()
+        completed = True
+    finally:
+        arguments.unlink(missing_ok=True)
+        (directory / "exit-code").write_text("0" if completed else "1")
+
+
+def remove_instance_endpoint(job_directory: str) -> None:
+    """Remove only this startup attempt's server, tunnel and temporary files."""
+    import fcntl  # noqa: PLC0415
+    import signal  # noqa: PLC0415
+
+    directory = Path(job_directory)
+    with (directory / "startup.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        process_group = directory / "process-group"
+        if process_group.exists():
+            with suppress(ProcessLookupError):
+                os.killpg(int(process_group.read_text()), signal.SIGKILL)
+        shutil.rmtree(directory)
 
 
 def execute_and_close_instance(job_directory: str, on_completion: str = "stop") -> None:

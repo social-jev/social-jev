@@ -3,7 +3,8 @@
 from contextlib import contextmanager
 from importlib.metadata import version
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
+from urllib.parse import quote
 
 
 def remote_requirements(requirements: list[str]) -> list[str]:
@@ -42,3 +43,30 @@ def print_job_connection_info(
 def print_job_completion(*, job_id: str, storage: str) -> None:
     """Describe where outputs remain after successful remote execution."""
     print(f"\nJob completed: {job_id}\n{storage}", flush=True)
+
+
+def authentication_token_path(endpoint: str) -> Path:
+    filename = quote(endpoint.rstrip("/"), safe="")
+    return Path.home() / ".social-jev" / "endpoints" / filename
+
+
+def save_authentication_token(endpoint: str, token: str) -> None:
+    """Save this endpoint's token in a private file."""
+    path = authentication_token_path(endpoint)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as temporary:
+        temporary.write(token)
+    Path(temporary.name).replace(path)
+
+
+def load_authentication_token(endpoint: str) -> str:
+    """Read the authentication token for this exact endpoint."""
+    try:
+        return authentication_token_path(endpoint).read_text()
+    except FileNotFoundError:
+        message = "No cached token for this endpoint; pass token= explicitly"
+        raise ValueError(message) from None
+
+
+def delete_authentication_token(endpoint: str) -> None:
+    authentication_token_path(endpoint).unlink(missing_ok=True)

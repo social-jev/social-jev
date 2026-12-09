@@ -1,10 +1,11 @@
 """Exercise job submission and persisted results without calling Hugging Face."""
 
 import os
+from contextlib import ExitStack
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, create_autospec
 
 import cloudpickle
 import pytest
@@ -17,7 +18,8 @@ from social_jev.integrations.core import execute_decorated_user_function
 def hub(monkeypatch):
     import huggingface_hub  # noqa: PLC0415
 
-    api = Mock()
+    api = create_autospec(huggingface_hub.HfApi, instance=True)
+    api.endpoint = "https://huggingface.co"
     api.token = "test-token"
     api.bucket_info.return_value.private = True
     api.run_job.return_value = SimpleNamespace(id="job", owner=SimpleNamespace(name="org"))
@@ -120,8 +122,8 @@ def test_hub_uses_standard_token_without_overriding_user_secrets(hub, remote_tok
 
 @pytest.mark.parametrize("status", [400, 401, 402, 403, 404, 422, 429, 408, 500, 503])
 def test_submission_cleans_arguments_only_after_definitive_rejection(hub, status):
-    import httpx  # noqa: PLC0415
     from huggingface_hub.errors import HfHubHTTPError  # noqa: PLC0415
+    from huggingface_hub.utils import httpx  # noqa: PLC0415
 
     api, _filesystem = hub
     response = httpx.Response(status, request=httpx.Request("POST", "https://example.invalid/jobs"))
@@ -145,3 +147,70 @@ def test_submission_connection_failure_preserves_arguments(hub):
     with pytest.raises(ConnectionError, match="connection lost"):
         HuggingFaceJobs(namespace="org").submit_function(cloudpickle.dumps((str, (), {})))
     api.batch_bucket_files.assert_not_called()
+
+
+def test_hub_endpoint_exposes_authenticated_server_without_result_download(hub):
+    api, filesystem = hub
+    staged = []
+
+    def stage(directory, _mount, **_kwargs):
+        staged.append(Path(directory, "arguments.pkl").read_bytes())
+        return "mount"
+
+    api.sync_job_volume.side_effect = stage
+    endpoint = HuggingFaceJobs(namespace="org").deploy_endpoint(
+        b"factory", "endpoint-token", startup=ExitStack()
+    )
+    assert endpoint == "https://job--8000.hf.jobs"
+    options = api.run_job.call_args.kwargs
+    assert options["expose_public"] == [8000]
+    assert "serve_hub_endpoint" in options["command"][-1]
+    function, args, _kwargs = cloudpickle.loads(staged[0])
+    assert function.__name__ == "serve_endpoint"
+    assert args == (b"factory", "endpoint-token")
+    filesystem.open.assert_not_called()
+    api.wait_for_job.assert_not_called()
+
+
+def test_hub_endpoint_deletes_arguments_and_does_not_save_a_return(tmp_path, hub):
+    from social_jev.integrations import huggingface  # noqa: PLC0415
+
+    api, _filesystem = hub
+    (tmp_path / "arguments.pkl").write_bytes(cloudpickle.dumps((str, (), {})))
+    huggingface.serve_hub_endpoint(str(tmp_path), "org/jobs-artifacts", "job")
+    api.batch_bucket_files.assert_called_once_with(
+        "org/jobs-artifacts", delete=["job/arguments.pkl"]
+    )
+    assert not (tmp_path / "result.pkl").exists()
+
+
+@pytest.mark.parametrize("stage", ["upload", "submit", "ready", "success"])
+def test_endpoint_startup_cleans_job_and_arguments(hub, monkeypatch, tmp_path, stage):
+    from social_jev.integrations.core import RemoteInferenceClient  # noqa: PLC0415
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    api, _filesystem = hub
+    failure = RuntimeError("setup failed")
+    api.sync_job_volume.side_effect = failure if stage == "upload" else None
+    api.sync_job_volume.return_value = "mount"
+    if stage == "submit":
+        api.run_job.side_effect = failure
+    monkeypatch.setattr(
+        RemoteInferenceClient,
+        "wait_until_ready",
+        Mock(side_effect=failure if stage == "ready" else None),
+    )
+    if stage == "success":
+        model = HuggingFaceJobs().endpoint()(lambda: None)()
+        api.cancel_job.assert_not_called()
+        api.batch_bucket_files.assert_not_called()
+        model.engine.close()
+    else:
+        with pytest.raises(RuntimeError, match="setup failed"):
+            HuggingFaceJobs().endpoint()(lambda: None)()
+        api.batch_bucket_files.assert_called_once()
+        assert api.batch_bucket_files.call_args.kwargs["delete"][0].endswith("/arguments.pkl")
+        if stage == "ready":
+            api.cancel_job.assert_called_once_with(job_id="job", namespace="org")
+        else:
+            api.cancel_job.assert_not_called()
