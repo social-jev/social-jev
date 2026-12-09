@@ -10,7 +10,7 @@ from importlib.resources import files
 from itertools import islice
 from math import isclose
 from random import Random
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Literal
 
 import torch
 from torch.nn.utils.rnn import pad_sequence
@@ -102,14 +102,10 @@ class TokenizedSample:
     ) -> TokenizedSample:
         """Use this conversation's token IDs, applying the template if needed."""
         if ids is None:
-            ids = cast(
-                "list[int]",
-                tokenizer.apply_chat_template(
-                    sample.messages,
-                    tokenize=True,
-                    return_dict=False,
-                ),
+            token_ids: list[int] = tokenizer.apply_chat_template(  # ty: ignore[invalid-assignment]
+                sample.messages, tokenize=True, return_dict=False
             )
+            ids = token_ids
         end_id = tokenizer.convert_tokens_to_ids("<|im_end|>")
         boundaries = [index for index, token in enumerate(ids) if token == end_id]
         roles = [message["role"] for message in sample.messages]
@@ -438,11 +434,8 @@ class TokenizeStep(Step[TokenizedSample]):
             samples = list(islice(iter(self.parent.next, None), self.batch_size))
             if not samples:
                 return None
-            sequences = cast(
-                "list[list[int]]",
-                self.tokenizer.apply_chat_template(
-                    [sample.messages for sample in samples], tokenize=True, return_dict=False
-                ),
+            sequences: list[list[int]] = self.tokenizer.apply_chat_template(  # ty: ignore[invalid-assignment]
+                [sample.messages for sample in samples], tokenize=True, return_dict=False
             )
             self.tokenized_sequences_buffer.extend(
                 TokenizedSample.from_sample(sample, self.tokenizer, ids=ids)
