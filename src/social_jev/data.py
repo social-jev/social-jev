@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import warnings
 from abc import ABC, abstractmethod
+from collections import deque
 from dataclasses import dataclass, field, replace
 from importlib.resources import files
 from itertools import islice
@@ -106,7 +107,12 @@ class TokenizedSample:
                 return_dict=False,
             ),
         )
-        end_id = tokenizer.convert_tokens_to_ids("<|im_end|>")
+        end_id = cast("int", tokenizer.convert_tokens_to_ids("<|im_end|>"))
+        return cls.from_ids(sample, ids, end_id)
+
+    @classmethod
+    def from_ids(cls, sample: Sample, ids: list[int], end_id: int) -> TokenizedSample:
+        """Recover message boundaries and preserve the source sample's annotations."""
         boundaries = [index for index, token in enumerate(ids) if token == end_id]
         roles = [message["role"] for message in sample.messages]
         if len(boundaries) != len(roles) or not boundaries or boundaries[-1] != len(ids) - 1:
@@ -412,23 +418,40 @@ class TokenizeStep(Step[TokenizedSample]):
     Args:
         parent: Formatted question source.
         tokenizer: Checkpoint tokenizer shared across calls.
+        batch_size: Number of complete conversations to tokenize per call.
 
     Examples:
         >>> isinstance(TokenizeStep, type)
         True
     """
 
-    def __init__(self, parent: Step[Sample], tokenizer: PreTrainedTokenizerBase):
-        """Attach the formatted source and tokenizer settings."""
+    def __init__(
+        self, parent: Step[Sample], tokenizer: PreTrainedTokenizerBase, *, batch_size: int = 1
+    ):
+        """Attach the source and keep buffered sequences local to this pipeline."""
         self.parent = parent
         self.tokenizer = tokenizer
+        self.batch_size = batch_size
+        self.end_id = cast("int", tokenizer.convert_tokens_to_ids("<|im_end|>"))
+        self.tokenized_sequences_buffer: deque[TokenizedSample] = deque()
 
     def next(self) -> TokenizedSample | None:
-        """Pull and tokenize the next question's candidates."""
-        sample = self.parent.next()
-        if sample is None:
-            return None
-        return TokenizedSample.from_sample(sample, self.tokenizer)
+        """Refill from complete conversations and emit one sample in input order."""
+        if not self.tokenized_sequences_buffer:
+            samples = list(islice(iter(self.parent.next, None), self.batch_size))
+            if not samples:
+                return None
+            sequences = cast(
+                "list[list[int]]",
+                self.tokenizer.apply_chat_template(
+                    [sample.messages for sample in samples], tokenize=True, return_dict=False
+                ),
+            )
+            self.tokenized_sequences_buffer.extend(
+                TokenizedSample.from_ids(sample, ids, self.end_id)
+                for sample, ids in zip(samples, sequences, strict=True)
+            )
+        return self.tokenized_sequences_buffer.popleft()
 
 
 class SplitStep(Step[TokenizedSample]):
@@ -562,7 +585,7 @@ class Processor:
         """Run a fresh Step.next chain and collect unpadded candidate sequences."""
         items = [requests] if isinstance(requests, Request) else requests
         formatted = FormatStep(items)
-        tokenized = TokenizeStep(formatted, self.tokenizer)
+        tokenized = TokenizeStep(formatted, self.tokenizer, batch_size=64)
         split = SplitStep(tokenized)
         inputs = []
         while (sample := split.next()) is not None:

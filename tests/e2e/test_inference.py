@@ -4,10 +4,10 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import torch
-from transformers import AutoTokenizer
+from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
-from social_jev import Query, Request, SocialJev
-from social_jev.data import FormatStep, Sample, SampleStep, packed_batches
+from social_jev import Processor, Query, Request, SocialJev
+from social_jev.data import FormatStep, Sample, SampleStep, TokenizedSample, packed_batches
 
 
 def requests():
@@ -79,43 +79,27 @@ def test_context_limit_and_execution_modes_fail_clearly(checkpoint):
     model.stop()
 
 
-def test_format_tokenize_split_runs_once_per_document(checkpoint, monkeypatch):
-    model = SocialJev.from_pretrained(checkpoint)
-    formatted = []
-    apply_template = model.processor.tokenizer.apply_chat_template
+def test_processor_batches_tokenization_and_preserves_candidate_ids(checkpoint, monkeypatch):
+    processor = Processor(PreTrainedTokenizerFast.from_pretrained(checkpoint))
+    items = requests() * 32 + requests()[:1]
+    expected = [
+        candidate.ids
+        for request in items
+        for candidate in TokenizedSample.from_sample(
+            Sample.from_request(request), processor.tokenizer
+        ).split()
+    ]
 
-    def tokenize(messages, **kwargs):
-        formatted.append(messages)
-        return apply_template(messages, **kwargs)
+    batch_sizes = []
+    apply_template = processor.tokenizer.apply_chat_template
 
-    monkeypatch.setattr(model.processor.tokenizer, "apply_chat_template", tokenize)
-    items = requests()
-    try:
-        results = model.query(items)
-        assert [len(group) for group in results] == [2, 1]
-        assert len(formatted) == 2
-        assert [message["role"] for message in formatted[0]] == [
-            "state",
-            "query",
-            "option",
-            "option",
-            "query",
-            "option",
-            "option",
-            "option",
-        ]
-        assert [message["content"] for message in formatted[0]] == [
-            "S",
-            "Q",
-            "A",
-            "B",
-            "R",
-            "C",
-            "A",
-            "B",
-        ]
-    finally:
-        model.stop()
+    def tokenize(conversations, **kwargs):
+        batch_sizes.append(len(conversations))
+        return apply_template(conversations, **kwargs)
+
+    monkeypatch.setattr(processor.tokenizer, "apply_chat_template", tokenize)
+    assert processor.encode(items).inputs == expected
+    assert batch_sizes == [64, 1]
 
 
 def test_transformers_loading_kwargs_reach_model(checkpoint, monkeypatch):
