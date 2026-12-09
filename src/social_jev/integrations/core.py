@@ -9,6 +9,7 @@ import threading
 from abc import ABC, abstractmethod
 from contextlib import ExitStack, asynccontextmanager
 from functools import wraps
+from http import HTTPStatus
 from pathlib import Path
 from secrets import compare_digest, token_urlsafe
 from time import monotonic, sleep
@@ -152,7 +153,7 @@ class RemoteInferenceClient:
             raise ValueError(message)
         # HF Jobs consumes Authorization before forwarding requests.
         self.headers = {"X-Api-Key": token}
-        self.stopped = False
+        self.shutdown_requested = False
         # As with the vLLM client, one loop owns reusable HTTP connections even
         # when query() and aquery() are called from different caller loops.
         self.loop = asyncio.new_event_loop()
@@ -213,16 +214,20 @@ class RemoteInferenceClient:
                 self.loop.close()
 
     def stop(self) -> None:
-        if not self.stopped:
+        """Request shutdown without claiming that the provider has finished stopping."""
+        if not self.shutdown_requested:
             response = asyncio.run_coroutine_threadsafe(
                 self.client.post("/stop", timeout=30), self.loop
             ).result()
             response.raise_for_status()
-            self.stopped = True
-            try:
-                delete_authentication_token(self.endpoint)
-            finally:
-                self.close()
+            if response.status_code != HTTPStatus.ACCEPTED or response.json() != {
+                "shutdown_requested": True
+            }:
+                message = "The endpoint did not acknowledge shutdown."
+                raise RuntimeError(message)
+            self.shutdown_requested = True
+            self.close()
+            print("Shutdown requested.", flush=True)
 
 
 # --- Inference server --------------------------------------------------------
@@ -239,6 +244,7 @@ class RemoteInferenceServer:
         self.model: SocialJev
         self.stopping = False
         self.query_lock = asyncio.Lock()
+        self.shutdown_lock = asyncio.Lock()
 
         def authentication(x_api_key: str = Header(default="")):
             if not compare_digest(x_api_key.encode(), token.encode()):
@@ -282,25 +288,38 @@ class RemoteInferenceServer:
         return [[result.model_dump() for result in row] for row in results]
 
     async def stop(self):
-        from fastapi import BackgroundTasks  # noqa: PLC0415
+        from fastapi import HTTPException  # noqa: PLC0415
         from fastapi.responses import JSONResponse  # noqa: PLC0415
 
-        if self.stopping:
-            return {"stopping": True}
-        self.stopping = True
-        # Send the acknowledgement before the provider terminates this server.
-        tasks = BackgroundTasks()
-        tasks.add_task(self.stop_deployment)
-        return JSONResponse({"stopping": True}, background=tasks)
+        # Concurrent callers must wait for the provider's response too.
+        async with self.shutdown_lock:
+            if not self.stopping:
+                self.stopping = True
+                try:
+                    await asyncio.to_thread(self.stop_deployment)
+                except Exception as error:
+                    self.stopping = False
+                    raise HTTPException(
+                        status_code=503,
+                        detail="Shutdown failed; retry stop().",
+                    ) from error
+            return JSONResponse({"shutdown_requested": True}, status_code=202)
 
 
 def serve_endpoint(
-    serialized_call: bytes, token: str, *, host: str = "0.0.0.0", port: int = 8000
+    serialized_call: bytes,
+    token: str,
+    *,
+    host: str = "0.0.0.0",
+    port: int = 8000,
+    stop_deployment: Callable | None = None,
 ) -> None:
     """Serve until an authenticated stop request or the provider ends the process."""
     import uvicorn  # noqa: PLC0415
 
     def stop():
+        if stop_deployment is not None:
+            stop_deployment()
         server.should_exit = True
 
     inference = RemoteInferenceServer(serialized_call, token, stop)

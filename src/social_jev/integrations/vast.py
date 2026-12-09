@@ -11,6 +11,7 @@ import struct
 import subprocess
 import sys
 from contextlib import ExitStack, suppress
+from functools import partial
 from pathlib import Path
 from time import monotonic, sleep
 from typing import Any, Literal
@@ -384,6 +385,11 @@ def serve_instance_endpoint(job_directory: str, on_completion: str) -> None:
     instance_id = int(os.environ["CONTAINER_ID"])
     arguments = directory / "arguments.pkl"
     completed = False
+
+    stop_deployment = partial(
+        destroy_instance if on_completion == "destroy" else stop_instance, vast, instance_id
+    )
+
     try:
         serialized_call, token = cloudpickle.loads(arguments.read_bytes())
         arguments.unlink()
@@ -423,18 +429,15 @@ def serve_instance_endpoint(job_directory: str, on_completion: str) -> None:
                 endpoint_file = directory / "endpoint.tmp"
                 endpoint_file.write_text(address.group())
                 endpoint_file.replace(directory / "endpoint.txt")
-                serve_endpoint(serialized_call, token, host="127.0.0.1")
+                serve_endpoint(
+                    serialized_call, token, host="127.0.0.1", stop_deployment=stop_deployment
+                )
             finally:
                 tunnel.terminate()
         completed = True
     finally:
         arguments.unlink(missing_ok=True)
         (directory / "exit-code").write_text("0" if completed else "1")
-    # Startup failures belong to the caller's rollback, not to the shared machine.
-    if on_completion == "destroy":
-        destroy_instance(vast, instance_id)
-    else:
-        stop_instance(vast, instance_id)
 
 
 def remove_instance_endpoint(job_directory: str) -> None:

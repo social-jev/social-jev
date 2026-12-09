@@ -330,7 +330,8 @@ class SocialJev:
         Requests are encoded and evaluated on the server. Evaluation and
         optimization use this client through the same query methods as local
         models. Exiting this process leaves the deployment running; stop()
-        explicitly shuts it down for every client.
+        explicitly requests shutdown for every client. Cached authentication tokens
+        are retained because acknowledgement does not confirm compute termination.
 
         Args:
             endpoint: HTTPS address returned by a provider's endpoint decorator.
@@ -427,7 +428,7 @@ class SocialJev:
         )
 
     def stop(self):
-        """Release a local model, or shut down the remote deployment for all clients."""
+        """Release a local model, or request remote deployment shutdown for all clients."""
         self.engine.stop()
 
     @staticmethod

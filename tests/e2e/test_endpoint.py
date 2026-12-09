@@ -88,7 +88,7 @@ def test_endpoint_decorator_queries_and_evaluation_match_local_model(
         model.stop()
         model.stop()
         shutdown.assert_called_once()
-        assert not authentication_token_path(model.endpoint).exists()
+        assert load_authentication_token(model.endpoint)
 
 
 @pytest.mark.parametrize(
@@ -147,11 +147,18 @@ def test_async_requests_overlap_and_keep_their_order(monkeypatch):
     asyncio.run(query_concurrently())
 
 
-def test_client_transport_failure_does_not_stop_endpoint(monkeypatch, tmp_path):
+@pytest.mark.parametrize("request_accepted", [False, True])
+def test_client_transport_failure_keeps_shutdown_unconfirmed(
+    monkeypatch, tmp_path, request_accepted
+):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     save_authentication_token("https://endpoint.test", "token")
 
-    def disconnect(_request):
+    server = RemoteInferenceServer(b"", "token", Mock())
+
+    async def disconnect(request):
+        if request.url.path == "/stop" and request_accepted:
+            await server.stop()
         message = "connection lost"
         raise httpx.ConnectError(message)
 
@@ -167,7 +174,8 @@ def test_client_transport_failure_does_not_stop_endpoint(monkeypatch, tmp_path):
             client.query([])
         with pytest.raises(httpx.ConnectError, match="connection lost"):
             client.stop()
-        assert client.stopped is False
+        assert client.shutdown_requested is False
+        assert server.stopping is request_accepted
         assert load_authentication_token(client.endpoint) == "token"
     finally:
         client.close()
@@ -228,7 +236,9 @@ def test_server_exits_after_stop_request(checkpoint):
                     assert process.is_alive()
                     assert monotonic() < deadline
                     sleep(0.05)
-            assert client.post("/stop").json() == {"stopping": True}
+            response = client.post("/stop")
+            assert response.status_code == 202
+            assert response.json() == {"shutdown_requested": True}
         process.join(timeout=10)
         assert process.exitcode == 0
     finally:
@@ -263,3 +273,98 @@ def test_endpoint_startup_rolls_back_until_ready(monkeypatch, tmp_path, failure)
             Provider().endpoint()(lambda: None)()
         cleanup.assert_called_once()
         assert not authentication_token_path("https://startup.test").exists()
+
+
+def test_failed_provider_shutdown_preserves_token_and_can_be_retried(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    save_authentication_token("https://endpoint.test", "secret")
+    shutdown = Mock(side_effect=[RuntimeError("provider unavailable"), None])
+    server = RemoteInferenceServer(b"", "secret", shutdown)
+    transport = TestClient(server.app)
+    async_client = httpx.AsyncClient
+
+    async def send(request):
+        response = await asyncio.to_thread(
+            transport.request, request.method, request.url.path, headers=request.headers
+        )
+        return httpx.Response(response.status_code, json=response.json())
+
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: async_client(transport=httpx.MockTransport(send), **kwargs),
+    )
+    client = RemoteInferenceClient("https://endpoint.test", "secret")
+    try:
+        with pytest.raises(httpx.HTTPStatusError, match="503"):
+            client.stop()
+        assert not client.shutdown_requested
+        assert not server.stopping
+        assert load_authentication_token(client.endpoint) == "secret"
+        assert capsys.readouterr().out == ""
+        client.stop()
+        client.stop()
+        assert shutdown.call_count == 2
+        assert client.shutdown_requested
+        assert load_authentication_token(client.endpoint) == "secret"
+        assert capsys.readouterr().out == "Shutdown requested.\n"
+    finally:
+        client.close()
+
+
+def test_concurrent_stop_requests_wait_for_provider_acceptance():
+    import threading  # noqa: PLC0415
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def shutdown():
+        started.set()
+        assert release.wait(timeout=5)
+
+    server = RemoteInferenceServer(b"", "secret", shutdown)
+
+    async def stop_twice():
+        first = asyncio.create_task(server.stop())
+        second = None
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            second = asyncio.create_task(server.stop())
+            await asyncio.sleep(0)
+            assert not first.done()
+            assert not second.done()
+            release.set()
+            responses = await asyncio.gather(first, second)
+            assert all(response.status_code == 202 for response in responses)
+        finally:
+            release.set()
+            await first
+            if second is not None:
+                await second
+
+    asyncio.run(stop_twice())
+
+
+def test_provider_failure_does_not_exit_the_http_server(monkeypatch):
+    import uvicorn  # noqa: PLC0415
+
+    from social_jev.integrations.core import serve_endpoint  # noqa: PLC0415
+
+    shutdown = Mock(side_effect=[RuntimeError("provider unavailable"), None])
+
+    class Server:
+        def __init__(self, config):
+            self.app = config.app
+            self.should_exit = False
+
+        def run(self):
+            client = TestClient(self.app, headers={"X-Api-Key": "secret"})
+            assert client.post("/stop").status_code == 503
+            assert not self.should_exit
+            assert client.get("/ready").json() == {"ready": True}
+            assert client.post("/stop").status_code == 202
+            assert self.should_exit
+
+    monkeypatch.setattr(uvicorn, "Server", Server)
+    serve_endpoint(b"", "secret", stop_deployment=shutdown)
+    assert shutdown.call_count == 2
