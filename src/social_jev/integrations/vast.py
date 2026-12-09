@@ -77,10 +77,10 @@ class VastAI(ComputeProvider):
 
     Examples:
         >>> @VastAI()  # doctest: +SKIP
-        ... def main(model_id, requests):
-        ...     model = SocialJev.from_pretrained(model_id, backend="vllm")
+        ... def main(model, requests):
+        ...     model = SocialJev.from_pretrained(model, backend="vllm")
         ...     return model.query(requests)
-        >>> results = main(model_id, requests)  # doctest: +SKIP
+        >>> results = main(model, requests)  # doctest: +SKIP
     """
 
     def __init__(

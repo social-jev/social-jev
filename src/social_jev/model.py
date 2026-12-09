@@ -124,7 +124,7 @@ class SocialJevModel(PreTrainedModel):
         config: Qwen3 configuration for the scalar classifier.
 
     Examples:
-        >>> model = SocialJevModel.from_pretrained(model_id)  # doctest: +SKIP
+        >>> model = SocialJevModel.from_pretrained(model)  # doctest: +SKIP
     """
 
     config_class = SocialJevConfig
@@ -274,18 +274,18 @@ class SocialJev:
         Examples:
             Load with Transformers:
 
-            >>> model = SocialJev.from_pretrained(model_id)  # doctest: +SKIP
+            >>> model = SocialJev.from_pretrained(model)  # doctest: +SKIP
 
             Load with local vLLM:
 
             >>> model = SocialJev.from_pretrained(  # doctest: +SKIP
-            ...     model_id, backend="vllm", gpu_memory_utilization=0.6
+            ...     model, backend="vllm", gpu_memory_utilization=0.6
             ... )
 
             Launch a vLLM server using two GPUs:
 
             >>> model = SocialJev.from_pretrained(  # doctest: +SKIP
-            ...     model_id, backend="vllm", serve=True, tensor_parallel_size=2
+            ...     model, backend="vllm", serve=True, tensor_parallel_size=2
             ... )
         """
         backend = "transformers" if backend is None else backend

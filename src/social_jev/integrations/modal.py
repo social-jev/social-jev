@@ -39,10 +39,10 @@ class Modal(ComputeProvider):
 
     Examples:
         >>> @Modal()  # doctest: +SKIP
-        ... def main(model_id, requests):
-        ...     model = SocialJev.from_pretrained(model_id)
+        ... def main(model, requests):
+        ...     model = SocialJev.from_pretrained(model)
         ...     return model.query(requests)
-        >>> results = main(model_id, requests)  # doctest: +SKIP
+        >>> results = main(model, requests)  # doctest: +SKIP
     """
 
     def __init__(self, *, requirements: list[str] | None = None, **kwargs: Any):
