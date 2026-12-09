@@ -594,7 +594,7 @@ def packed_batches(
     pad: bool = True,
 ) -> CollateStep:
     """Build packed batches for training and validation."""
-    tokens = TokenizeStep(parent, tokenizer)
+    tokens = TokenizeStep(parent, tokenizer, batch_size=1, cache_messages=False)
     split = SplitStep(tokens, split_on="query", seq_len=seq_len)
     packed = PackAndPadStep(split, seq_len, tokenizer.pad_token_id, pad=pad)
     return CollateStep(packed, local_batch_size)
