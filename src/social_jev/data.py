@@ -97,22 +97,20 @@ class TokenizedSample:
     """Original query positions aligned with query messages."""
 
     @classmethod
-    def from_sample(cls, sample: Sample, tokenizer: PreTrainedTokenizerBase) -> TokenizedSample:
-        """Apply the checkpoint template once to the complete message list."""
-        ids = cast(
-            "list[int]",
-            tokenizer.apply_chat_template(
-                sample.messages,
-                tokenize=True,
-                return_dict=False,
-            ),
-        )
-        end_id = cast("int", tokenizer.convert_tokens_to_ids("<|im_end|>"))
-        return cls.from_ids(sample, ids, end_id)
-
-    @classmethod
-    def from_ids(cls, sample: Sample, ids: list[int], end_id: int) -> TokenizedSample:
-        """Recover message boundaries and preserve the source sample's annotations."""
+    def from_sample(
+        cls, sample: Sample, tokenizer: PreTrainedTokenizerBase, *, ids: list[int] | None = None
+    ) -> TokenizedSample:
+        """Use this conversation's token IDs, applying the template if needed."""
+        if ids is None:
+            ids = cast(
+                "list[int]",
+                tokenizer.apply_chat_template(
+                    sample.messages,
+                    tokenize=True,
+                    return_dict=False,
+                ),
+            )
+        end_id = tokenizer.convert_tokens_to_ids("<|im_end|>")
         boundaries = [index for index, token in enumerate(ids) if token == end_id]
         roles = [message["role"] for message in sample.messages]
         if len(boundaries) != len(roles) or not boundaries or boundaries[-1] != len(ids) - 1:
@@ -432,7 +430,6 @@ class TokenizeStep(Step[TokenizedSample]):
         self.parent = parent
         self.tokenizer = tokenizer
         self.batch_size = batch_size
-        self.end_id = cast("int", tokenizer.convert_tokens_to_ids("<|im_end|>"))
         self.tokenized_sequences_buffer: deque[TokenizedSample] = deque()
 
     def next(self) -> TokenizedSample | None:
@@ -448,7 +445,7 @@ class TokenizeStep(Step[TokenizedSample]):
                 ),
             )
             self.tokenized_sequences_buffer.extend(
-                TokenizedSample.from_ids(sample, ids, self.end_id)
+                TokenizedSample.from_sample(sample, self.tokenizer, ids=ids)
                 for sample, ids in zip(samples, sequences, strict=True)
             )
         return self.tokenized_sequences_buffer.popleft()
