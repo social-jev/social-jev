@@ -11,14 +11,8 @@ def main():
     samples = [
         {
             "messages": [
-                {
-                    "role": "state",
-                    "content": "We should expand bus services to underserved villages.",
-                },
-                {
-                    "role": "query",
-                    "content": "Does this statement support expanding public transport?",
-                },
+                {"role": "state", "content": "We should expand bus services."},
+                {"role": "query", "content": "Does this support expanding public transport?"},
                 {"role": "option", "content": "Supports"},
                 {"role": "option", "content": "Opposes"},
             ],
@@ -26,14 +20,8 @@ def main():
         },
         {
             "messages": [
-                {
-                    "role": "state",
-                    "content": "We should not spend more money expanding bus services.",
-                },
-                {
-                    "role": "query",
-                    "content": "Does this statement support expanding public transport?",
-                },
+                {"role": "state", "content": "We should not expand bus services."},
+                {"role": "query", "content": "Does this support expanding public transport?"},
                 {"role": "option", "content": "Supports"},
                 {"role": "option", "content": "Opposes"},
             ],
