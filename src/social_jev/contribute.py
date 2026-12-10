@@ -60,7 +60,10 @@ type NonEmptyString = Annotated[str, StringConstraints(strip_whitespace=True, mi
 
 def validate_language(code: str) -> str:
     if code not in LANGUAGE_CODES:
-        message = f"Unknown ISO 639-1 language code: {code!r}"
+        message = (
+            f"We couldn't recognise the language code {code!r}. "
+            "Please use a two-letter ISO 639-1 code, such as 'en' or 'de'."
+        )
         raise ValueError(message)
     return code
 
@@ -95,15 +98,16 @@ def validate_sample(sample: Sample | Mapping[str, object]) -> dict:
     roles = " ".join(message["role"] for message in messages)
     if not re.fullmatch(r"state(?: query(?: option)+)+", roles):
         message = (
-            "Messages must start with a state, followed by queries with at least one option each."
+            "Please start each sample with a state, then add its queries "
+            "with at least one option per query."
         )
         raise ValueError(message)
     sample = SAMPLE_VALIDATOR.validate_python(values)
     if sample.labels is None:
-        message = "Supply one label per query."
+        message = "Please include one label per query: an option index or a probability vector."
         raise ValueError(message)
     if any(not message["content"].strip() for message in sample.messages):
-        message = "Message content must not be empty."
+        message = "Please add text to each state, query and option; one of these is empty."
         raise ValueError(message)
     starts = [index for index, message in enumerate(sample.messages) if message["role"] == "query"]
     for start, end in zip(starts, [*starts[1:], len(sample.messages)], strict=True):
@@ -193,7 +197,9 @@ class Donation:
         try:
             first = validate_sample(next(rows))
         except StopIteration:
-            message = "Cannot donate an empty dataset."
+            message = (
+                "There are no samples to submit yet. Please include at least one labelled sample."
+            )
             raise ValueError(message) from None
 
         def examples():
@@ -215,7 +221,10 @@ class Donation:
             filename=f"{config_name}/metadata.json",
             revision="main",
         ):
-            message = f"Contribution already exists: {config_name}"
+            message = (
+                f"A contribution named {config_name!r} already exists. "
+                "Please check the existing submission before submitting this data again."
+            )
             raise ValueError(message)
 
         submission = dataset.push_to_hub(

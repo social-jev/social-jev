@@ -92,7 +92,7 @@ def test_name_abbreviates_authors_and_title_with_minute_timestamp():
 def test_invalid_message_order_fails_before_upload(monkeypatch):
     api = Mock()
     monkeypatch.setattr("social_jev.contribute.HfApi", api)
-    with pytest.raises(ValueError, match="Messages must start"):
+    with pytest.raises(ValueError, match="Please start each sample"):
         Donation([ROW | {"messages": ROW["messages"][1:]}], METADATA).submit()
     api.assert_not_called()
 
