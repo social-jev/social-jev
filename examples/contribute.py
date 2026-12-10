@@ -4,7 +4,7 @@ Sign in with `uv run hf auth login` before running this example.
 Replace the samples and metadata with your own data before submitting.
 """
 
-from social_jev.contribute import Metadata, donate
+from social_jev.contribute import Donation
 
 
 def main():
@@ -29,7 +29,7 @@ def main():
         },
     ]
 
-    metadata = Metadata(
+    metadata = Donation.Metadata(
         citation="Smith, Jane 2026 Transport Policy Examples",
         dataset_description=(
             "Two synthetic English statements written for this example illustrate "
@@ -43,9 +43,11 @@ def main():
         ),
         languages=["en"],
         licenses=["cc0-1.0"],
+        email=None,
     )
 
-    donate(samples, metadata)
+    donation = Donation(data=samples, metadata=metadata)
+    donation.submit()
 
 
 if __name__ == "__main__":

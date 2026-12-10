@@ -3,6 +3,7 @@
 import re
 import unicodedata
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Annotated, cast
 
@@ -64,44 +65,6 @@ def validate_language(code: str) -> str:
     return code
 
 
-class Metadata(BaseModel):
-    """Description and provenance of a donated dataset.
-
-    Args:
-        citation: Authors, year and title. Separate authors with semicolons;
-            use ``Surname, Given names`` or surnames alone. Details after the
-            title are optional and start with a comma.
-        dataset_description: What the data contains, its origin and scope.
-            At least 100 characters and 20 words.
-        tasks_description: What the queries ask and how to interpret the labels.
-            At least 100 characters and 20 words.
-        languages: ISO 639-1 language codes, such as ``de`` or ``en``.
-        licenses: License identifiers applying to the donated data.
-        metadata: Additional JSON-compatible information about the dataset.
-    """
-
-    model_config = ConfigDict(extra="forbid")
-
-    citation: Annotated[str, StringConstraints(pattern=CITATION_PATTERN)]
-    dataset_description: str
-    tasks_description: str
-    languages: list[Annotated[str, AfterValidator(validate_language)]] = Field(min_length=1)
-    licenses: list[NonEmptyString] = Field(min_length=1)
-    metadata: dict[str, JsonValue] = Field(default_factory=dict)
-
-    @field_validator("dataset_description", "tasks_description")
-    @classmethod
-    def validate_description(cls, value: str) -> str:
-        value = value.strip()
-        if len(value) < MIN_DESCRIPTION_CHARACTERS or len(value.split()) < MIN_DESCRIPTION_WORDS:
-            message = (
-                f"Provide at least {MIN_DESCRIPTION_CHARACTERS} characters "
-                f"and {MIN_DESCRIPTION_WORDS} words."
-            )
-            raise ValueError(message)
-        return value
-
-
 # --- Donation ---------------------------------------------------------------
 
 
@@ -151,93 +114,129 @@ def validate_sample(sample: Sample | Mapping[str, object]) -> dict:
     return {"messages": sample.messages, "labels": sample.labels}
 
 
-def donate(data: Iterable[Sample | Mapping[str, object]], metadata: Metadata) -> str:
-    """A labelled dataset submitted to SocialJev for review.
-
-    Sign in with ``hf auth login`` before calling this function. Submissions
-    are public and appear in the SocialJev submissions dataset as a pull
-    request for the maintainers to review.
+@dataclass
+class Donation:
+    """Labelled data contributed to SocialJev for review.
 
     Args:
-        data: Samples or dictionaries containing ``messages`` and ``labels``,
-            in the same format used for training. Accepts lists, generators,
-            Hugging Face Datasets and streaming datasets. Each query needs
-            one label: an option index or a probability list. Use the same
-            label representation throughout the dataset. Uploaded rows
-            contain messages and labels.
-        metadata: Citation, dataset and task descriptions, languages
-            and licenses for the dataset, plus any optional metadata.
+        data: Samples or dictionaries containing training messages and labels.
+            Accepts lists, generators, Hugging Face Datasets and streaming datasets.
+            Each query needs one label: an option index or a probability list.
+            Use the same label representation throughout the dataset.
+        metadata: Description, citation and licensing information.
 
-    Returns:
-        The contribution's pull request URL.
-
-    Raises:
-        ValueError: A sample is invalid, the dataset is empty, or a contribution
-            with the same citation-based name already exists.
-        huggingface_hub.errors.HfHubHTTPError: Authentication or upload fails.
-
-    Examples:
-        >>> metadata = Metadata(
-        ...     citation="Smith, Jane 2025 Transport Policy Statements",
-        ...     dataset_description=(
-        ...         "English statements from public parliamentary debates about transport "
-        ...         "policy, covering bus services, railway funding, fares, and access "
-        ...         "to transport across urban and rural areas."
-        ...     ),
-        ...     tasks_description=(
-        ...         "Each query asks whether a statement supports expanding public "
-        ...         "transport. Labels identify the correct option in the supplied order, "
-        ...         "distinguishing support, opposition, and no expressed position."
-        ...     ),
-        ...     languages=["en"],
-        ...     licenses=["cc-by-4.0"],
-        ... )
-        >>> pr_url = donate(samples, metadata)  # doctest: +SKIP
+    Call submit() to upload the contribution as a public dataset pull request.
     """
-    rows = iter(data)
-    try:
-        first = validate_sample(next(rows))
-    except StopIteration:
-        message = "Cannot donate an empty dataset."
-        raise ValueError(message) from None
 
-    def examples():
-        yield 0, first
-        for index, row in enumerate(rows, start=1):
-            yield index, validate_sample(row)
+    class Metadata(BaseModel):
+        """Description and provenance of a donated dataset.
 
-    # from_generator hashes its closure and cannot capture a one-use iterator.
-    # Explicit features also prevent schema inference from consuming its first rows.
-    dataset = IterableDataset(
-        ExamplesIterable(examples, {}),
-        info=DatasetInfo(features=Dataset.from_list([first]).features),
-    )
-    config_name = contribution_name(metadata.citation)
-    api = HfApi()
-    if api.file_exists(
-        repo_id=SUBMISSIONS_REPO,
-        repo_type="dataset",
-        filename=f"{config_name}/metadata.json",
-        revision="main",
-    ):
-        message = f"Contribution already exists: {config_name}"
-        raise ValueError(message)
+        Args:
+            citation: Authors, year and title. Separate authors with semicolons;
+                use ``Surname, Given names`` or surnames alone. Details after the
+                title are optional and start with a comma.
+            dataset_description: What the data contains, its origin and scope.
+                At least 100 characters and 20 words.
+            tasks_description: What the queries ask and how to interpret the labels.
+                At least 100 characters and 20 words.
+            languages: ISO 639-1 language codes, such as ``de`` or ``en``.
+            licenses: License identifiers applying to the donated data.
+            email: Optional contact email, published with your submission.
+            metadata: Additional JSON-compatible information about the dataset.
+        """
 
-    submission = dataset.push_to_hub(
-        SUBMISSIONS_REPO,
-        config_name=config_name,
-        split="train",
-        create_pr=True,
-        commit_message=f"Contribute {config_name}",
-        commit_description=f"{metadata.dataset_description}\n\n{metadata.tasks_description}",
-    )
-    api.upload_file(
-        repo_id=SUBMISSIONS_REPO,
-        repo_type="dataset",
-        revision=submission.pr_revision,
-        path_in_repo=f"{config_name}/metadata.json",
-        path_or_fileobj=metadata.model_dump_json(indent=2).encode(),
-        commit_message="Add contribution metadata",
-    )
-    assert submission.pr_url is not None
-    return submission.pr_url
+        model_config = ConfigDict(extra="forbid")
+
+        citation: Annotated[str, StringConstraints(pattern=CITATION_PATTERN)]
+        dataset_description: str
+        tasks_description: str
+        languages: list[Annotated[str, AfterValidator(validate_language)]] = Field(min_length=1)
+        licenses: list[NonEmptyString] = Field(min_length=1)
+        email: NonEmptyString | None = None
+        metadata: dict[str, JsonValue] = Field(default_factory=dict)
+
+        @field_validator("dataset_description", "tasks_description")
+        @classmethod
+        def validate_description(cls, value: str) -> str:
+            value = value.strip()
+            if (
+                len(value) < MIN_DESCRIPTION_CHARACTERS
+                or len(value.split()) < MIN_DESCRIPTION_WORDS
+            ):
+                message = (
+                    "Please tell us a little more so we can understand "
+                    "and review your contribution. "
+                    f"Use at least {MIN_DESCRIPTION_WORDS} words "
+                    f"and {MIN_DESCRIPTION_CHARACTERS} characters."
+                )
+                raise ValueError(message)
+            return value
+
+    data: Iterable[Sample | Mapping[str, object]]
+    metadata: Metadata
+
+    def submit(self) -> str:
+        """Submit your data as a public pull request for review.
+
+        Sign in with `hf auth login` before submitting. Your data and metadata,
+        including any contact email, will be publicly visible.
+
+        Returns:
+            The submission's pull request URL.
+
+        Raises:
+            ValueError: A sample is invalid, the dataset is empty, or a contribution
+                with the same citation-based name already exists.
+            huggingface_hub.errors.HfHubHTTPError: Authentication or upload fails.
+        """
+        rows = iter(self.data)
+        try:
+            first = validate_sample(next(rows))
+        except StopIteration:
+            message = "Cannot donate an empty dataset."
+            raise ValueError(message) from None
+
+        def examples():
+            yield 0, first
+            for index, row in enumerate(rows, start=1):
+                yield index, validate_sample(row)
+
+        # from_generator hashes its closure and cannot capture a one-use iterator.
+        # Explicit features also prevent schema inference from consuming its first rows.
+        dataset = IterableDataset(
+            ExamplesIterable(examples, {}),
+            info=DatasetInfo(features=Dataset.from_list([first]).features),
+        )
+        config_name = contribution_name(self.metadata.citation)
+        api = HfApi()
+        if api.file_exists(
+            repo_id=SUBMISSIONS_REPO,
+            repo_type="dataset",
+            filename=f"{config_name}/metadata.json",
+            revision="main",
+        ):
+            message = f"Contribution already exists: {config_name}"
+            raise ValueError(message)
+
+        submission = dataset.push_to_hub(
+            SUBMISSIONS_REPO,
+            config_name=config_name,
+            split="train",
+            create_pr=True,
+            commit_message=f"Contribute {config_name}",
+            commit_description=f"{self.metadata.dataset_description}\n\n{self.metadata.tasks_description}",
+        )
+        api.upload_file(
+            repo_id=SUBMISSIONS_REPO,
+            repo_type="dataset",
+            revision=submission.pr_revision,
+            path_in_repo=f"{config_name}/metadata.json",
+            path_or_fileobj=self.metadata.model_dump_json(indent=2, exclude_none=True).encode(),
+            commit_message="Add contribution metadata",
+        )
+        assert submission.pr_url is not None
+        print(
+            "Thank you for contributing to SocialJev!\n"
+            f"Your submission is ready for review: {submission.pr_url}"
+        )
+        return submission.pr_url

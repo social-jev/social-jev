@@ -8,10 +8,10 @@ import pytest
 from datasets import Dataset, IterableDataset
 from pydantic import ValidationError
 
-from social_jev.contribute import Metadata, contribution_name, donate
+from social_jev.contribute import Donation, contribution_name
 from social_jev.data import Sample
 
-METADATA = Metadata(
+METADATA = Donation.Metadata(
     citation="Müller, Anna; Smith, John; Rossi, Maria 2025 Political Stance in Debates",
     dataset_description=(
         "English statements from public parliamentary debates about transport policy, "
@@ -41,7 +41,7 @@ ROW: dict = {
 
 @pytest.mark.parametrize("shape", ["list", "dataset", "stream", "generator", "samples"])
 @pytest.mark.parametrize("labels", [[0, 0], [[0.75, 0.25], [1.0]]])
-def test_donate_uploads_training_rows_and_metadata(monkeypatch, shape, labels):
+def test_submit_uploads_training_rows_and_metadata(monkeypatch, capsys, shape, labels):
     row = ROW | {"labels": labels}
     rows = [row, row]
     dataset = Dataset.from_list(rows)
@@ -67,18 +67,19 @@ def test_donate_uploads_training_rows_and_metadata(monkeypatch, shape, labels):
         return SimpleNamespace(pr_url="https://example.org/pr/1", pr_revision="refs/pr/1")
 
     monkeypatch.setattr(IterableDataset, "push_to_hub", push)
-    assert donate(data, METADATA) == "https://example.org/pr/1"
+    assert Donation(data, METADATA).submit() == "https://example.org/pr/1"
+    assert "Thank you for contributing to SocialJev!" in capsys.readouterr().out
     api.upload_file.assert_called_once()
     arguments = api.upload_file.call_args.kwargs
     assert arguments["revision"] == "refs/pr/1"
     assert arguments["path_in_repo"].endswith("/metadata.json")
-    assert json.loads(arguments["path_or_fileobj"]) == METADATA.model_dump()
+    assert json.loads(arguments["path_or_fileobj"]) == METADATA.model_dump(exclude_none=True)
 
 
 @pytest.mark.parametrize(("field", "value"), [("citation", "No year"), ("languages", ["zz"])])
 def test_metadata_rejects_invalid_citation_and_language(field, value):
     with pytest.raises(ValidationError):
-        Metadata.model_validate(METADATA.model_dump() | {field: value})
+        Donation.Metadata.model_validate(METADATA.model_dump() | {field: value})
 
 
 def test_name_abbreviates_authors_and_title_with_minute_timestamp():
@@ -92,7 +93,7 @@ def test_invalid_message_order_fails_before_upload(monkeypatch):
     api = Mock()
     monkeypatch.setattr("social_jev.contribute.HfApi", api)
     with pytest.raises(ValueError, match="Messages must start"):
-        donate([ROW | {"messages": ROW["messages"][1:]}], METADATA)
+        Donation([ROW | {"messages": ROW["messages"][1:]}], METADATA).submit()
     api.assert_not_called()
 
 
@@ -100,12 +101,12 @@ def test_invalid_message_order_fails_before_upload(monkeypatch):
 @pytest.mark.parametrize("text", ["x" * 100, "a " * 20])
 def test_descriptions_require_both_length_and_word_count(field, text):
     with pytest.raises(ValidationError, match=field) as error:
-        Metadata.model_validate(METADATA.model_dump() | {field: text})
-    assert "100 characters and 20 words" in str(error.value)
+        Donation.Metadata.model_validate(METADATA.model_dump() | {field: text})
+    assert "20 words and 100 characters" in str(error.value)
 
 
 @pytest.mark.parametrize("field", ["dataset_description", "tasks_description"])
 def test_description_accepts_minimum_length_paragraph(field):
     text = "word " * 19 + "words"
-    metadata = Metadata.model_validate(METADATA.model_dump() | {field: f"  {text}  "})
+    metadata = Donation.Metadata.model_validate(METADATA.model_dump() | {field: f"  {text}  "})
     assert getattr(metadata, field) == text
