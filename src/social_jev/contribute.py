@@ -123,9 +123,13 @@ def contribution_name(citation: str) -> str:
     return f"{name}-{datetime.now(UTC):%Y-%m-%d--%H-%M}"
 
 
-def donation_row(row: Sample | Mapping[str, object]) -> dict:
-    """Validate training messages and labels using the existing package types."""
-    values = {"messages": row.messages, "labels": row.labels} if isinstance(row, Sample) else row
+def validate_sample(sample: Sample | Mapping[str, object]) -> dict:
+    """Validate a labelled sample and return its messages and labels."""
+    values = (
+        {"messages": sample.messages, "labels": sample.labels}
+        if isinstance(sample, Sample)
+        else sample
+    )
     messages = cast("list[dict[str, str]]", values["messages"])
     roles = " ".join(message["role"] for message in messages)
     if not re.fullmatch(r"state(?: query(?: option)+)+", roles):
@@ -195,7 +199,7 @@ def donate(data: Iterable[Sample | Mapping[str, object]], metadata: Metadata) ->
     """
     rows = iter(data)
     try:
-        first = donation_row(next(rows))
+        first = validate_sample(next(rows))
     except StopIteration:
         message = "Cannot donate an empty dataset."
         raise ValueError(message) from None
@@ -203,7 +207,7 @@ def donate(data: Iterable[Sample | Mapping[str, object]], metadata: Metadata) ->
     def examples():
         yield 0, first
         for index, row in enumerate(rows, start=1):
-            yield index, donation_row(row)
+            yield index, validate_sample(row)
 
     # from_generator hashes its closure and cannot capture a one-use iterator.
     # Explicit features also prevent schema inference from consuming its first rows.
