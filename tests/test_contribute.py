@@ -24,7 +24,6 @@ METADATA = Metadata(
         "support, opposition, and no expressed position."
     ),
     languages=["de"],
-    source="https://example.org/debates",
     licenses=["cc-by-4.0"],
 )
 ROW: dict = {

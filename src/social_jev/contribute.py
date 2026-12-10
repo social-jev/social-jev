@@ -76,7 +76,6 @@ class Metadata(BaseModel):
         tasks_description: What the queries ask and how to interpret the labels.
             At least 100 characters and 20 words.
         languages: ISO 639-1 language codes, such as ``de`` or ``en``.
-        source: Where the data originated, such as a URL or citation.
         licenses: License identifiers applying to the donated data.
         metadata: Additional JSON-compatible information about the dataset.
     """
@@ -87,7 +86,6 @@ class Metadata(BaseModel):
     dataset_description: str
     tasks_description: str
     languages: list[Annotated[str, AfterValidator(validate_language)]] = Field(min_length=1)
-    source: NonEmptyString
     licenses: list[NonEmptyString] = Field(min_length=1)
     metadata: dict[str, JsonValue] = Field(default_factory=dict)
 
@@ -167,7 +165,7 @@ def donate(data: Iterable[Sample | Mapping[str, object]], metadata: Metadata) ->
             one label: an option index or a probability list. Use the same
             label representation throughout the dataset. Uploaded rows
             contain messages and labels.
-        metadata: Citation, dataset and task descriptions, languages, source
+        metadata: Citation, dataset and task descriptions, languages
             and licenses for the dataset, plus any optional metadata.
 
     Returns:
@@ -192,7 +190,6 @@ def donate(data: Iterable[Sample | Mapping[str, object]], metadata: Metadata) ->
         ...         "distinguishing support, opposition, and no expressed position."
         ...     ),
         ...     languages=["en"],
-        ...     source="https://example.org/dataset",
         ...     licenses=["cc-by-4.0"],
         ... )
         >>> pr_url = donate(samples, metadata)  # doctest: +SKIP
