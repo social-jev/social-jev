@@ -13,8 +13,16 @@ from social_jev.data import Sample
 
 METADATA = Metadata(
     citation="Müller, Anna; Smith, John; Rossi, Maria 2025 Political Stance in Debates",
-    description="Statements about public transport.",
-    tasks=["stance-detection"],
+    dataset_description=(
+        "English statements from public parliamentary debates about transport policy, "
+        "covering bus services, railway funding, fares, and access to transport across "
+        "urban and rural areas."
+    ),
+    tasks_description=(
+        "Each query asks whether a statement supports expanding public transport. "
+        "Labels identify the correct option in the supplied order, distinguishing "
+        "support, opposition, and no expressed position."
+    ),
     languages=["de"],
     source="https://example.org/debates",
     licenses=["cc-by-4.0"],
@@ -87,3 +95,18 @@ def test_invalid_message_order_fails_before_upload(monkeypatch):
     with pytest.raises(ValueError, match="Messages must start"):
         donate([ROW | {"messages": ROW["messages"][1:]}], METADATA)
     api.assert_not_called()
+
+
+@pytest.mark.parametrize("field", ["dataset_description", "tasks_description"])
+@pytest.mark.parametrize("text", ["x" * 100, "a " * 20])
+def test_descriptions_require_both_length_and_word_count(field, text):
+    with pytest.raises(ValidationError, match=field) as error:
+        Metadata.model_validate(METADATA.model_dump() | {field: text})
+    assert "100 characters and 20 words" in str(error.value)
+
+
+@pytest.mark.parametrize("field", ["dataset_description", "tasks_description"])
+def test_description_accepts_minimum_length_paragraph(field):
+    text = "word " * 19 + "words"
+    metadata = Metadata.model_validate(METADATA.model_dump() | {field: f"  {text}  "})
+    assert getattr(metadata, field) == text

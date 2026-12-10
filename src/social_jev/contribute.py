@@ -4,7 +4,7 @@ import re
 import unicodedata
 from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
-from typing import Annotated, Literal, cast
+from typing import Annotated, cast
 
 from datasets import Dataset, DatasetInfo, IterableDataset
 from datasets.iterable_dataset import ExamplesIterable
@@ -17,6 +17,7 @@ from pydantic import (
     JsonValue,
     StringConstraints,
     TypeAdapter,
+    field_validator,
 )
 
 from .data import Sample
@@ -26,6 +27,8 @@ SUBMISSIONS_REPO = "social-jev/data-contributions"
 SAMPLE_VALIDATOR = TypeAdapter(Sample)
 MAX_NAMED_AUTHORS = 2
 MAX_TITLE_LENGTH = 30
+MIN_DESCRIPTION_CHARACTERS = 100
+MIN_DESCRIPTION_WORDS = 20
 CITATION_PATTERN = (
     r"^(?P<authors>[^,;\n]+(?:,\s*[^,;\n]+)?"
     r"(?:;\s*[^,;\n]+(?:,\s*[^,;\n]+)?)*)"
@@ -50,20 +53,6 @@ LANGUAGE_CODES = frozenset(
 # --- Contribution metadata ---------------------------------------------------
 
 
-type Task = Literal[
-    "text-classification",
-    "sentiment-analysis",
-    "stance-detection",
-    "topic-classification",
-    "intent-classification",
-    "natural-language-inference",
-    "semantic-similarity",
-    "question-answering",
-    "named-entity-recognition",
-    "relation-extraction",
-]
-"""NLP task categories describing the donated examples."""
-
 type NonEmptyString = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 """Nonempty metadata text with surrounding whitespace removed."""
 
@@ -76,14 +65,16 @@ def validate_language(code: str) -> str:
 
 
 class Metadata(BaseModel):
-    """Description, provenance and task categories of a donated dataset.
+    """Description and provenance of a donated dataset.
 
     Args:
         citation: Authors, year and title. Separate authors with semicolons;
             use ``Surname, Given names`` or surnames alone. Details after the
             title are optional and start with a comma.
-        description: What the dataset contains and what its labels mean.
-        tasks: NLP task categories represented by the examples.
+        dataset_description: What the data contains, its origin and scope.
+            At least 100 characters and 20 words.
+        tasks_description: What the queries ask and how to interpret the labels.
+            At least 100 characters and 20 words.
         languages: ISO 639-1 language codes, such as ``de`` or ``en``.
         source: Where the data originated, such as a URL or citation.
         licenses: License identifiers applying to the donated data.
@@ -93,12 +84,24 @@ class Metadata(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     citation: Annotated[str, StringConstraints(pattern=CITATION_PATTERN)]
-    description: NonEmptyString
-    tasks: list[Task] = Field(min_length=1)
+    dataset_description: str
+    tasks_description: str
     languages: list[Annotated[str, AfterValidator(validate_language)]] = Field(min_length=1)
     source: NonEmptyString
     licenses: list[NonEmptyString] = Field(min_length=1)
     metadata: dict[str, JsonValue] = Field(default_factory=dict)
+
+    @field_validator("dataset_description", "tasks_description")
+    @classmethod
+    def validate_description(cls, value: str) -> str:
+        value = value.strip()
+        if len(value) < MIN_DESCRIPTION_CHARACTERS or len(value.split()) < MIN_DESCRIPTION_WORDS:
+            message = (
+                f"Provide at least {MIN_DESCRIPTION_CHARACTERS} characters "
+                f"and {MIN_DESCRIPTION_WORDS} words."
+            )
+            raise ValueError(message)
+        return value
 
 
 # --- Donation ---------------------------------------------------------------
@@ -160,8 +163,8 @@ def donate(data: Iterable[Sample | Mapping[str, object]], metadata: Metadata) ->
             one label: an option index or a probability list. Use the same
             label representation throughout the dataset. Uploaded rows
             contain messages and labels.
-        metadata: Citation, description, NLP tasks, languages, source and
-            licenses for the dataset, plus any optional metadata.
+        metadata: Citation, dataset and task descriptions, languages, source
+            and licenses for the dataset, plus any optional metadata.
 
     Returns:
         The contribution's pull request URL.
@@ -174,8 +177,16 @@ def donate(data: Iterable[Sample | Mapping[str, object]], metadata: Metadata) ->
     Examples:
         >>> metadata = Metadata(
         ...     citation="Smith, Jane 2025 Transport Policy Statements",
-        ...     description="Statements labelled by stance on public transport.",
-        ...     tasks=["stance-detection"],
+        ...     dataset_description=(
+        ...         "English statements from public parliamentary debates about transport "
+        ...         "policy, covering bus services, railway funding, fares, and access "
+        ...         "to transport across urban and rural areas."
+        ...     ),
+        ...     tasks_description=(
+        ...         "Each query asks whether a statement supports expanding public "
+        ...         "transport. Labels identify the correct option in the supplied order, "
+        ...         "distinguishing support, opposition, and no expressed position."
+        ...     ),
         ...     languages=["en"],
         ...     source="https://example.org/dataset",
         ...     licenses=["cc-by-4.0"],
@@ -217,7 +228,7 @@ def donate(data: Iterable[Sample | Mapping[str, object]], metadata: Metadata) ->
         split="train",
         create_pr=True,
         commit_message=f"Contribute {config_name}",
-        commit_description=metadata.description,
+        commit_description=f"{metadata.dataset_description}\n\n{metadata.tasks_description}",
     )
     api.upload_file(
         repo_id=SUBMISSIONS_REPO,
