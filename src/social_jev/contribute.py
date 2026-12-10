@@ -4,8 +4,7 @@ import re
 import unicodedata
 from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
-from math import isclose
-from typing import Annotated, Literal
+from typing import Annotated, Literal, cast
 
 from datasets import Dataset, DatasetInfo, IterableDataset
 from datasets.iterable_dataset import ExamplesIterable
@@ -16,13 +15,15 @@ from pydantic import (
     ConfigDict,
     Field,
     JsonValue,
-    StrictInt,
     StringConstraints,
-    ValidationInfo,
-    field_validator,
+    TypeAdapter,
 )
 
+from .data import Sample
+from .types import Query
+
 SUBMISSIONS_REPO = "social-jev/data-contributions"
+SAMPLE_VALIDATOR = TypeAdapter(Sample)
 MAX_NAMED_AUTHORS = 2
 MAX_TITLE_LENGTH = 30
 CITATION_PATTERN = (
@@ -46,7 +47,7 @@ LANGUAGE_CODES = frozenset(
 )
 
 
-# --- Metadata and examples ---------------------------------------------------
+# --- Contribution metadata ---------------------------------------------------
 
 
 type Task = Literal[
@@ -100,48 +101,6 @@ class Metadata(BaseModel):
     metadata: dict[str, JsonValue] = Field(default_factory=dict)
 
 
-class Example(BaseModel):
-    """One labelled dataset row, including its own question and options.
-
-    Args:
-        state: Text being classified, preserved as supplied.
-        query: Question to answer about the state.
-        options: Distinct, nonempty answers in label order.
-        label: Zero-based option index or a probability distribution over options.
-    """
-
-    model_config = ConfigDict(extra="forbid")
-
-    state: str = Field(min_length=1)
-    query: NonEmptyString
-    options: list[NonEmptyString] = Field(min_length=1)
-    label: StrictInt | list[Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]]
-
-    @field_validator("options")
-    @classmethod
-    def validate_options(cls, options: list[str]) -> list[str]:
-        if len(options) != len(set(options)):
-            message = "Options must be distinct."
-            raise ValueError(message)
-        return options
-
-    @field_validator("label")
-    @classmethod
-    def validate_label(cls, label: int | list[float], info: ValidationInfo) -> int | list[float]:
-        # Invalid options already have their own field error.
-        if "options" not in info.data:
-            return label
-        count = len(info.data["options"])
-        if isinstance(label, int):
-            if not 0 <= label < count:
-                message = f"Label must be an option index between 0 and {count - 1}."
-                raise ValueError(message)
-        elif len(label) != count or not isclose(sum(label), 1.0, abs_tol=1e-6):
-            message = "Label probabilities must have one value per option and sum to 1."
-            raise ValueError(message)
-        return label
-
-
 # --- Donation ---------------------------------------------------------------
 
 
@@ -161,34 +120,71 @@ def contribution_name(citation: str) -> str:
     return f"{name}-{datetime.now(UTC):%Y-%m-%d--%H-%M}"
 
 
-def donate(data: Iterable[Mapping[str, object]], metadata: Metadata) -> str:
-    """A dataset contribution submitted as a Hugging Face pull request.
+def donation_row(row: Sample | Mapping[str, object]) -> dict:
+    """Validate training messages and labels using the existing package types."""
+    values = {"messages": row.messages, "labels": row.labels} if isinstance(row, Sample) else row
+    messages = cast("list[dict[str, str]]", values["messages"])
+    roles = " ".join(message["role"] for message in messages)
+    if not re.fullmatch(r"state(?: query(?: option)+)+", roles):
+        message = (
+            "Messages must start with a state, followed by queries with at least one option each."
+        )
+        raise ValueError(message)
+    sample = SAMPLE_VALIDATOR.validate_python(values)
+    if sample.labels is None:
+        message = "Supply one label per query."
+        raise ValueError(message)
+    if any(not message["content"].strip() for message in sample.messages):
+        message = "Message content must not be empty."
+        raise ValueError(message)
+    starts = [index for index, message in enumerate(sample.messages) if message["role"] == "query"]
+    for start, end in zip(starts, [*starts[1:], len(sample.messages)], strict=True):
+        Query(
+            text=sample.messages[start]["content"],
+            options=[message["content"] for message in sample.messages[start + 1 : end]],
+        )
+    return {"messages": sample.messages, "labels": sample.labels}
 
-    Validate rows as they are consumed and upload Parquet through Datasets.
-    Uses the local Hugging Face login and the fixed submissions repository.
-    Each contribution has a citation-based config with a train split. Public
-    repository submissions are visible before merging. If a later row or
-    upload fails, earlier uploads may remain; the call raises instead of
-    returning a successful submission URL. Datasets controls upload buffering;
-    version 4.1.1 buffers a whole Parquet shard in memory.
+
+def donate(data: Iterable[Sample | Mapping[str, object]], metadata: Metadata) -> str:
+    """A labelled dataset submitted to SocialJev for review.
+
+    Sign in with ``hf auth login`` before calling this function. Submissions
+    are public and appear in the SocialJev submissions dataset as a pull
+    request for the maintainers to review.
 
     Args:
-        data: An iterable of dictionaries with state, query, options and label.
-            A Dataset, streaming dataset, list or one-use iterator is accepted.
-            Labels must consistently be option indices or probability lists.
-        metadata: Validated dataset citation, description, tasks and provenance.
+        data: Samples or dictionaries containing ``messages`` and ``labels``,
+            in the same format used for training. Accepts lists, generators,
+            Hugging Face Datasets and streaming datasets. Each query needs
+            one label: an option index or a probability list. Use the same
+            label representation throughout the dataset. Uploaded rows
+            contain messages and labels.
+        metadata: Citation, description, NLP tasks, languages, source and
+            licenses for the dataset, plus any optional metadata.
 
     Returns:
-        URL of the PR containing Parquet data and contribution metadata.
+        The contribution's pull request URL.
 
     Raises:
-        pydantic.ValidationError: A row has missing or invalid fields.
-        ValueError: The input is empty or the contribution name already exists.
-        huggingface_hub.errors.HfHubHTTPError: The Hub rejects an upload.
+        ValueError: A sample is invalid, the dataset is empty, or a contribution
+            with the same citation-based name already exists.
+        huggingface_hub.errors.HfHubHTTPError: Authentication or upload fails.
+
+    Examples:
+        >>> metadata = Metadata(
+        ...     citation="Smith, Jane 2025 Transport Policy Statements",
+        ...     description="Statements labelled by stance on public transport.",
+        ...     tasks=["stance-detection"],
+        ...     languages=["en"],
+        ...     source="https://example.org/dataset",
+        ...     licenses=["cc-by-4.0"],
+        ... )
+        >>> pr_url = donate(samples, metadata)  # doctest: +SKIP
     """
     rows = iter(data)
     try:
-        first = Example.model_validate(next(rows)).model_dump()
+        first = donation_row(next(rows))
     except StopIteration:
         message = "Cannot donate an empty dataset."
         raise ValueError(message) from None
@@ -196,7 +192,7 @@ def donate(data: Iterable[Mapping[str, object]], metadata: Metadata) -> str:
     def examples():
         yield 0, first
         for index, row in enumerate(rows, start=1):
-            yield index, Example.model_validate(row).model_dump()
+            yield index, donation_row(row)
 
     # from_generator hashes its closure and cannot capture a one-use iterator.
     # Explicit features also prevent schema inference from consuming its first rows.
