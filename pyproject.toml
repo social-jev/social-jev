@@ -6,7 +6,7 @@ license = "MIT"
 license-files = ["LICENSE"]
 readme = "README.md"
 requires-python = ">=3.12"
-dependencies = ["torch>=2.14,<2.15", "transformers>=5.18,<6", "pydantic>=2"]
+dependencies = ["torch>=2.14,<2.15", "transformers>=5.18,<6", "pydantic>=2", "datasets>=4.1.1"]
 
 [project.optional-dependencies]
 # later Vast SDK releases pin Pillow incompatibly with vLLM
@@ -29,7 +29,6 @@ social_jev = "social_jev.vllm.plugin:register"
 [dependency-groups]
 docs = ["mkdocs-material"]
 benchmark = [
-    "datasets",
     "httpx",
     "prometheus-client",
 ]
@@ -150,5 +149,5 @@ social_jev = ["py.typed", "templates/*.jinja"]
 known_first_party = ["social_jev", "fineweb"]
 
 [tool.deptry.per_rule_ignores]
-# Dataset loading belongs to the benchmark dependency group, not package runtime.
-DEP004 = ["datasets", "prometheus_client"]
+# Benchmark reporting is not part of the package runtime.
+DEP004 = ["prometheus_client"]

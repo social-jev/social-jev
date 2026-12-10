@@ -6077,6 +6077,8 @@ name = "social-jev"
 version = "0.1.0a4"
 source = { editable = "." }
 dependencies = [
+    { name = "datasets", version = "4.1.1", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'win32'" },
+    { name = "datasets", version = "5.1.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform == 'darwin' or sys_platform == 'emscripten' or sys_platform == 'win32'" },
     { name = "pydantic" },
     { name = "torch" },
     { name = "transformers" },
@@ -6107,15 +6109,11 @@ vllm = [
 
 [package.dev-dependencies]
 benchmark = [
-    { name = "datasets", version = "4.1.1", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'win32'" },
-    { name = "datasets", version = "5.1.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform == 'darwin' or sys_platform == 'emscripten' or sys_platform == 'win32'" },
     { name = "httpx" },
     { name = "prometheus-client" },
 ]
 dev = [
     { name = "actionlint-py" },
-    { name = "datasets", version = "4.1.1", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'win32'" },
-    { name = "datasets", version = "5.1.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform == 'darwin' or sys_platform == 'emscripten' or sys_platform == 'win32'" },
     { name = "deptry" },
     { name = "httpx" },
     { name = "mutmut" },
@@ -6138,6 +6136,7 @@ docs = [
 requires-dist = [
     { name = "async-gepa", marker = "extra == 'optim'" },
     { name = "cloudpickle", marker = "extra == 'compute'" },
+    { name = "datasets", specifier = ">=4.1.1" },
     { name = "fastapi", marker = "extra == 'compute'" },
     { name = "httpx", marker = "extra == 'compute'" },
     { name = "httpx", marker = "extra == 'vllm'" },
@@ -6157,13 +6156,11 @@ provides-extras = ["compute", "vllm", "optim", "train"]
 
 [package.metadata.requires-dev]
 benchmark = [
-    { name = "datasets" },
     { name = "httpx" },
     { name = "prometheus-client" },
 ]
 dev = [
     { name = "actionlint-py", specifier = ">=1.7.12.24" },
-    { name = "datasets" },
     { name = "deptry", specifier = ">=0.25.1" },
     { name = "httpx" },
     { name = "mutmut", specifier = ">=3.7.0" },
