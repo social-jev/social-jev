@@ -157,10 +157,14 @@ class TokenizedSample:
             query_ids=self.query_ids + other.query_ids,
         )
 
-    def split(  # noqa: C901 -- two explicit split modes, sharing message slicing.
-        self, *, on: Literal["option", "query"] = "option", maximum: int | None = None
+    def split(  # noqa: C901 -- keep the split modes together.
+        self, *, on: Literal["option", "query", "state"] = "option", maximum: int | None = None
     ) -> Iterator[TokenizedSample]:
-        """Yield candidates, or groups of complete queries that fit the limit."""
+        """Yield a whole passage, individual options, or length-limited query groups."""
+        if on == "state":
+            yield self
+            return
+
         state = self[:1]
         if on == "option":
             query = None
@@ -495,13 +499,13 @@ class TokenizeStep(Step[TokenizedSample]):
 
 
 class SplitStep(Step[TokenizedSample]):
-    """Pull individual option sequences or length-limited groups of queries."""
+    """Pull whole passages, individual option sequences, or length-limited query groups."""
 
     def __init__(
         self,
         parent: Step[TokenizedSample],
         *,
-        split_on: Literal["option", "query"] = "option",
+        split_on: Literal["option", "query", "state"] = "option",
         seq_len: int | None = None,
     ):
         self.parent = parent
@@ -522,9 +526,13 @@ class SplitStep(Step[TokenizedSample]):
             if self.seq_len is None or len(sample) <= self.seq_len:
                 return sample
             if not self.warned:
+                reason = (
+                    "Skipped a passage because it exceeds seq_len."
+                    if self.split_on == "state"
+                    else "Skipped a query because its state, query, and options exceed seq_len."
+                )
                 warnings.warn(
-                    "Skipped a query because its state, query, and options exceed seq_len. "
-                    "Increase seq_len to include longer examples.",
+                    f"{reason} Increase seq_len to include longer examples.",
                     stacklevel=2,
                 )
                 self.warned = True
