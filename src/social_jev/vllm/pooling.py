@@ -1,5 +1,9 @@
 """Native vLLM Qwen3 execution with a replicated trained scalar pooler."""
 
+from dataclasses import dataclass
+
+import numpy as np
+import torch
 from vllm.model_executor.layers.pooler import (  # ty: ignore[unresolved-import]
     Pooler,
 )
@@ -11,6 +15,9 @@ from vllm.model_executor.models.adapters import (  # ty: ignore[unresolved-impor
 )
 from vllm.model_executor.models.qwen3 import (  # ty: ignore[unresolved-import]
     Qwen3ForCausalLM,
+)
+from vllm.v1.worker.gpu.model_states.default import (  # ty: ignore[unresolved-import]
+    DefaultModelState,
 )
 
 from ..model import DecisionHead
@@ -29,6 +36,7 @@ class ScalarPooler(Pooler):
     def __init__(self, config):
         """Create the replicated scalar head on the worker's allocation device."""
         super().__init__()
+        self.state_batch = None
         self.decision_head = DecisionHead(config.backbone_config.hidden_size)
 
     def get_supported_tasks(self):
@@ -37,11 +45,16 @@ class ScalarPooler(Pooler):
 
     def forward(self, hidden_states, pooling_metadata):
         """Select the final token and return raw logits without normalization."""
-        cursor = pooling_metadata.get_pooling_cursor()
-        hidden = hidden_states[cursor.last_token_indices_gpu]
+        batch = self.state_batch
+        self.state_batch = None
+        if batch is None:
+            indices = pooling_metadata.get_pooling_cursor().last_token_indices_gpu
+        else:
+            indices = batch.option_end_indices
+        hidden = hidden_states.index_select(0, indices)
         dtype = next(self.decision_head.parameters()).dtype
-        logits = self.decision_head(hidden.to(dtype)).float().unsqueeze(-1)
-        return list(logits.unbind())
+        scores = self.decision_head(hidden.to(dtype)).float()
+        return list(scores.split(1 if batch is None else batch.option_counts))
 
 
 class PoolingModel(as_embedding_model(Qwen3ForCausalLM)):
@@ -82,3 +95,64 @@ class PoolingModel(as_embedding_model(Qwen3ForCausalLM)):
 
         loaded = super().load_weights(backbone_weights())
         return loaded | loaded_head
+
+
+@dataclass
+class StateBatch:
+    """Rows to score in the order vLLM scheduled the prompts."""
+
+    option_end_indices: torch.Tensor
+    option_counts: list[int]
+
+    @classmethod
+    def from_requests(cls, request_layouts, batch, device):
+        prompts = [request_layouts[request_id] for request_id in batch.req_ids]
+        offsets = np.asarray(batch.query_start_loc_np[: len(prompts) + 1])
+        lengths = np.diff(offsets)
+        positions = [prompt["position_ids"] for prompt in prompts]
+        if any(batch.num_computed_tokens_np[: len(prompts)]) or not np.array_equal(
+            lengths, list(map(len, positions))
+        ):
+            message = "State splitting requires a complete, uncached prefill."
+            raise ValueError(message)
+        batch.positions[: offsets[-1]].copy_(torch.from_numpy(np.concatenate(positions)))
+        ends = [prompt["option_positions"] for prompt in prompts]
+        counts = list(map(len, ends))
+        rows = np.repeat(offsets[:-1], counts) + np.concatenate(ends)
+        return cls(torch.from_numpy(rows).to(device), counts)
+
+
+class StateModelState(DefaultModelState):
+    """Associate each vLLM request ID with its layout until vLLM removes it."""
+
+    def __init__(self, vllm_config, model, encoder_cache, device):
+        super().__init__(vllm_config, model, encoder_cache, device)
+        self.request_layouts = {}
+
+    def add_request(self, req_index, new_req_data):
+        super().add_request(req_index, new_req_data)
+        params = new_req_data.pooling_params
+        self.request_layouts[new_req_data.req_id] = params.extra_kwargs
+
+    def remove_request(self, req_id):
+        super().remove_request(req_id)
+        self.request_layouts.pop(req_id, None)
+
+    def preprocess_state(self, input_batch, *args, **kwargs):
+        # vLLM calls this hook only for real forwards, before prepare_attn.
+        super().preprocess_state(input_batch, *args, **kwargs)
+        self.model.pooler.state_batch = StateBatch.from_requests(
+            self.request_layouts, input_batch, self.device
+        )
+
+
+class StateModel(PoolingModel):
+    def __init__(self, *, vllm_config, prefix=""):
+        if not vllm_config.use_v2_model_runner:
+            message = "State splitting requires the vLLM V2 model runner."
+            raise ValueError(message)
+        super().__init__(vllm_config=vllm_config, prefix=prefix)
+
+    @staticmethod
+    def get_model_state_cls():
+        return StateModelState

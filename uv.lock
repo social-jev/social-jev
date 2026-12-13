@@ -6079,6 +6079,8 @@ source = { editable = "." }
 dependencies = [
     { name = "datasets", version = "4.1.1", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'win32'" },
     { name = "datasets", version = "5.1.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform == 'darwin' or sys_platform == 'emscripten' or sys_platform == 'win32'" },
+    { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.13'" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.13'" },
     { name = "pydantic" },
     { name = "torch" },
     { name = "transformers" },
@@ -6104,6 +6106,7 @@ train = [
 ]
 vllm = [
     { name = "httpx" },
+    { name = "triton", version = "3.8.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.15' and sys_platform == 'linux'" },
     { name = "vllm" },
 ]
 
@@ -6144,6 +6147,7 @@ requires-dist = [
     { name = "huggingface-hub", marker = "extra == 'train'" },
     { name = "instructor", marker = "extra == 'optim'", specifier = ">=1.17" },
     { name = "modal", marker = "extra == 'compute'", specifier = ">=1.6.3" },
+    { name = "numpy" },
     { name = "pydantic", specifier = ">=2" },
     { name = "torch", specifier = ">=2.14,<2.15" },
     { name = "torchtitan", marker = "sys_platform == 'linux' and extra == 'train'", specifier = "==0.3.0" },

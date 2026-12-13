@@ -11,6 +11,7 @@ from vllm import (  # ty: ignore[unresolved-import] -- Optional Linux GPU depend
 from vllm.config import PoolerConfig  # ty: ignore[unresolved-import]
 from vllm.v1.engine.async_llm import AsyncLLM  # ty: ignore[unresolved-import]
 
+from ..data import TokenizedSample
 from . import engine_settings
 
 
@@ -42,35 +43,40 @@ class VllmEngine:
     async def start(self, model, settings):
         self.engine = AsyncLLM.from_engine_args(AsyncEngineArgs(model=str(model), **settings))
 
-    async def submit_query_option_sequence(self, ids: list[int]) -> float:
+    async def submit_prompt(self, prompt: list[int] | TokenizedSample) -> list[float]:
+        params = PoolingParams(task="embed")
+        if isinstance(prompt, TokenizedSample):
+            ids = prompt.ids
+            params.extra_kwargs = {
+                "position_ids": prompt.position_ids,
+                "option_positions": [end for query in prompt.option_positions for end in query],
+            }
+        else:
+            ids = prompt
         assert self.engine is not None
         output = None
         async for result in self.engine.encode(
             {"prompt_token_ids": ids},
-            PoolingParams(task="embed"),
+            params,
             request_id=str(next(self.request_ids)),
         ):
             output = result
         assert output is not None
         assert output.finished
-        return output.outputs.data.item()
+        return output.outputs.data.reshape(-1).tolist()
 
-    async def submit_as_query_option_sequences(self, inputs: list[list[int]]) -> list[float]:
+    async def submit_prompts(self, inputs: list[list[int]] | list[TokenizedSample]) -> list[float]:
         async with asyncio.TaskGroup() as group:
-            tasks = [group.create_task(self.submit_query_option_sequence(ids)) for ids in inputs]
-        return [task.result() for task in tasks]
+            tasks = [group.create_task(self.submit_prompt(prompt)) for prompt in inputs]
+        return [score for task in tasks for score in task.result()]
 
-    def process(self, inputs: list[list[int]]) -> list[float]:
+    def process(self, inputs: list[list[int]] | list[TokenizedSample]) -> list[float]:
         """Process token sequences synchronously and return scalar scores in input order."""
-        return asyncio.run_coroutine_threadsafe(
-            self.submit_as_query_option_sequences(inputs), self.loop
-        ).result()
+        return asyncio.run_coroutine_threadsafe(self.submit_prompts(inputs), self.loop).result()
 
-    async def aprocess(self, inputs: list[list[int]]) -> list[float]:
+    async def aprocess(self, inputs: list[list[int]] | list[TokenizedSample]) -> list[float]:
         """Process token sequences asynchronously and return scalar scores in input order."""
-        future = asyncio.run_coroutine_threadsafe(
-            self.submit_as_query_option_sequences(inputs), self.loop
-        )
+        future = asyncio.run_coroutine_threadsafe(self.submit_prompts(inputs), self.loop)
         return await asyncio.wrap_future(future)
 
     async def shutdown(self):
