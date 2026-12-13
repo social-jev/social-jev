@@ -60,7 +60,7 @@ class AttentionMask:
         )
 
 
-def flex_attention_layout(boundaries, roles):
+def visibility_bounds(boundaries, roles):
     """Describe the state, query and own-message spans visible to each token."""
     bounds = np.empty((boundaries[-1] + 1, 5), dtype=np.int32)
     state_end = query_start = query_end = 0
@@ -70,10 +70,54 @@ def flex_attention_layout(boundaries, roles):
         elif role == "query":
             query_start, query_end = start, end
         bounds[start:end] = (0, state_end, query_start, query_end, start)
-    return {"bounds": bounds.tobytes()}
+    return bounds
 
 
-ATTENTION_LAYOUTS = {"flex": flex_attention_layout}
+def flex_attention_layout(boundaries, roles):
+    return {"bounds": visibility_bounds(boundaries, roles).tobytes()}
+
+
+def fa4_attention_layout(boundaries, roles):
+    """Classify 128-token FA4 blocks as full, partial or invisible on CPU."""
+    layout = {}
+    bounds = visibility_bounds(boundaries, roles)
+    layout["bounds"] = bounds.tobytes()
+    layout["tiles"] = attention_tiles(bounds)
+    return layout
+
+
+def attention_tiles(bounds, width=128):
+    n = len(bounds)
+    count = (n + width - 1) // width
+    left = np.arange(count) * width
+    right = left + width
+    partial_counts, full_counts = np.zeros((2, count), np.int32)
+    partial_ids, full_ids = np.zeros((2, count, count), np.int32)
+    for row, first in enumerate(range(0, n, width)):
+        last = min(first + width, n)
+        origins = bounds[first:last, 4]
+        starts = np.r_[first, first + 1 + np.flatnonzero(origins[1:] != origins[:-1])]
+        stops = np.r_[starts[1:], last]
+        state, end, question, qend, own = bounds[starts].T[:, :, None]
+
+        def overlap(a, b):
+            return np.maximum(0, np.minimum(right, b) - np.maximum(left, a))
+
+        ancestors = (own != state) * overlap(state, end)
+        ancestors += ((question != own) & (question >= end)) * overlap(question, qend)
+        visible = (ancestors + overlap(own, stops[:, None]) > 0).any(axis=0)
+        full = (ancestors + overlap(own, starts[:, None] + 1) == width).all(axis=0)
+        for mask, counts, indices in (
+            (full, full_counts, full_ids),
+            (visible & ~full, partial_counts, partial_ids),
+        ):
+            selected = np.flatnonzero(mask)
+            counts[row] = len(selected)
+            indices[row, : len(selected)] = selected
+    return [a.tobytes() for a in (partial_counts, partial_ids, full_counts, full_ids)]
+
+
+ATTENTION_LAYOUTS = {"flex": flex_attention_layout, "fa4": fa4_attention_layout}
 
 
 class AttentionLayout:

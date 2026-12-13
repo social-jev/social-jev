@@ -3,7 +3,7 @@
 import asyncio
 import importlib
 import sys
-from itertools import count
+from itertools import count, pairwise
 from types import SimpleNamespace
 
 import numpy as np
@@ -12,8 +12,8 @@ import torch
 from torch.nn.attention.flex_attention import create_mask
 
 from social_jev import Query, Request, SocialJev
-from social_jev.attention import AttentionLayout, flex_attention_layout
-from social_jev.data import Processor, TokenizedSample
+from social_jev.attention import AttentionLayout, AttentionMask, flex_attention_layout
+from social_jev.data import Processor, TokenizedSample, TrainingBatch
 
 
 @pytest.fixture
@@ -62,7 +62,14 @@ def test_score_reordered_states(state_worker):
         pooler.decision_head.network[0].weight.fill_(1)
         pooler.decision_head.network[0].bias.zero_()
     state = state_worker.StateModel.get_model_state_cls()(
-        SimpleNamespace(model_config=None), SimpleNamespace(pooler=pooler), None, "cpu"
+        SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(social_jev_attention_backend="flex")
+            )
+        ),
+        SimpleNamespace(pooler=pooler),
+        None,
+        "cpu",
     )
     for index, ends in enumerate(([2, 3, 4], [2, 3])):
         sample = TokenizedSample(
@@ -277,3 +284,62 @@ def test_state_flex_kernel_uses_grouped_mask_on_cpu(state_worker):
         )
         scores = (query[end] @ key[allowed, 0].T * attention.scale).softmax(-1)
         torch.testing.assert_close(output[end], scores @ value[allowed, 0])
+
+
+@pytest.mark.parametrize("backend", ["flex", "fa4"])
+def test_scheduled_visibility_matches_existing_attention_mask(backend, state_worker, monkeypatch):  # noqa: C901 -- reconstruct visible pairs for each kernel.
+
+    # Only the optional CUDA kernel import is substituted. Exercise actual CPU
+    # preparation and scheduled-batch assembly, including a non-aligned second state.
+    for name in ("fa4",):
+        monkeypatch.setitem(sys.modules, f"social_jev.vllm.{name}", SimpleNamespace(attend=None))
+    roles = ["state", "query", "option", "option", "query", "option", "option"]
+    samples = []
+    for lengths in ([138, 7, 4, 17, 133, 4, 22], [2, 4, 3, 2, 5, 6, 1]):
+        sample = TokenizedSample([42] * sum(lengths), (np.cumsum(lengths) - 1).tolist(), roles)
+        samples.append(sample)
+    samples.reverse()
+    offsets = np.cumsum([0, *map(len, samples)])
+    n = int(offsets[-1])
+    batch = SimpleNamespace(
+        positions=torch.zeros(n, dtype=torch.long),
+        req_ids=["second", "first"],
+        query_start_loc_np=offsets,
+        num_computed_tokens_np=[0, 0],
+    )
+    scheduled = state_worker.StateBatch.from_requests(
+        dict(zip(batch.req_ids, [request_fields(s, backend) for s in samples], strict=True)),
+        batch,
+        "cpu",
+        state_worker.BATCH_LAYOUTS[backend],
+    )
+    combined = TrainingBatch.from_samples([samples[0] + samples[1]])
+    expected = create_mask(AttentionMask(combined).value.mask_mod, 1, 1, n, n, device="cpu")[0, 0]
+    assert batch.positions.tolist() == combined.position_ids[0].tolist()
+    assert scheduled.option_end_indices.tolist() == combined.option_positions[:, 1].tolist()
+    meta = scheduled.metadata
+    if backend == "flex":
+        actual = create_mask(meta.mask_mod, 1, 1, n, n, device="cpu")[0, 0]
+    else:
+        actual = torch.zeros_like(expected)
+        partial_counts, partial, full_counts, full, row_offsets, tile_offsets = meta["sparse"]
+        state, state_end, question, question_end, own = meta["boundaries"]
+        keys = torch.arange(n)[None]
+        visible = (keys <= torch.arange(n)[:, None]) & (
+            ((keys >= state[:, None]) & (keys < state_end[:, None]))
+            | ((keys >= question[:, None]) & (keys < question_end[:, None]))
+            | (keys >= own[:, None])
+        )
+        for i, (start, end) in enumerate(pairwise(offsets)):
+            blocks = int(row_offsets[i + 1] - row_offsets[i])
+            for row in range(blocks):
+                rows = slice(start + 128 * row, min(start + 128 * (row + 1), end))
+                for counts, table, complete in (
+                    (partial_counts, partial, False),
+                    (full_counts, full, True),
+                ):
+                    position = int(tile_offsets[i]) + row * blocks
+                    for col in table[0, position : position + counts[0, row_offsets[i] + row]]:
+                        cols = slice(start + 128 * int(col), min(start + 128 * (int(col) + 1), end))
+                        actual[rows, cols] = True if complete else visible[rows, cols]
+    torch.testing.assert_close(actual, expected)

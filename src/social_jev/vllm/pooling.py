@@ -142,7 +142,7 @@ class StateModelState(DefaultModelState):
     def __init__(self, vllm_config, model, encoder_cache, device):
         super().__init__(vllm_config, model, encoder_cache, device)
         self.request_layouts = {}
-        self.assemble = flex_batch
+        self.assemble = BATCH_LAYOUTS[self.model_config.hf_config.social_jev_attention_backend]
         self.scheduled_input = None
 
     def add_request(self, req_index, new_req_data):
@@ -339,3 +339,25 @@ class StateBackend(FlexAttentionBackend):
     @staticmethod
     def get_impl_cls():
         return StateAttention
+
+
+def fa4_batch(layouts, lengths, device):
+    from .fa4 import attend  # noqa: PLC0415 -- optional GPU kernel.
+
+    bounds = batch_bounds(layouts, lengths)
+    counts = (np.asarray(lengths) + BLOCK_SIZE - 1) // BLOCK_SIZE
+    blocks = [
+        np.concatenate([np.frombuffer(layout["tiles"][i], np.int32) for layout in layouts])[None]
+        for i in range(4)
+    ]
+    blocks.extend([cumulative_lengths(counts), cumulative_lengths(counts**2)])
+    metadata = {
+        "cu": torch.from_numpy(cumulative_lengths(lengths)).to(device),
+        "maximum": max(lengths),
+        "sparse": [torch.from_numpy(array).to(device) for array in blocks],
+        "boundaries": [torch.from_numpy(col.copy()).to(device) for col in bounds.T],
+    }
+    return metadata, attend
+
+
+BATCH_LAYOUTS = {"flex": flex_batch, "fa4": fa4_batch}
