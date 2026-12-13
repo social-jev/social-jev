@@ -18,7 +18,7 @@ from transformers import (
     Qwen3Model,
 )
 
-from .attention import AttentionMask, Positions
+from .attention import AttentionMask
 from .data import InferenceBatch, Processor, TrainingBatch
 from .evaluation import evaluate
 from .metrics import accuracy
@@ -176,7 +176,7 @@ class SocialJevModel(PreTrainedModel):
         input_ids = batch.input_ids
         if isinstance(batch, TrainingBatch):
             attention_mask = {"full_attention": AttentionMask(batch).value}
-            position_ids = Positions(batch).value
+            position_ids = batch.position_ids
             option_positions = batch.option_positions
             option_indices = batch.option_indices
         else:

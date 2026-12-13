@@ -21,33 +21,6 @@ def message_spans(boundaries, roles):
         start = end
 
 
-class Positions:
-    def __init__(self, batch: "TrainingBatch"):
-        positions = []
-        for boundaries, roles in zip(batch.message_boundaries, batch.roles, strict=True):
-            sequence = []
-            state_length = query_length = longest_example = 0
-            for start, end, role in message_spans(boundaries, roles):
-                length = end - start
-                if role == "state":
-                    state_length = length
-                    query_length = longest_example = 0
-                    offset = 0
-                elif role == "query":
-                    query_length = length
-                    longest_example = 0
-                    offset = state_length
-                elif role == "example":
-                    offset = state_length + query_length
-                    longest_example = max(longest_example, length)
-                else:  # option
-                    offset = state_length + query_length + longest_example
-                sequence.extend(range(offset, offset + length))
-            padding = batch.input_ids.shape[1] - len(sequence)
-            positions.append(sequence + [0] * padding)
-        self.value = torch.tensor(positions, dtype=torch.long, device=batch.input_ids.device)
-
-
 def attention_metadata(batch):
     metadata = torch.full((*batch.input_ids.shape, 4), -1, dtype=torch.long)
     for row, (boundaries, roles) in enumerate(
