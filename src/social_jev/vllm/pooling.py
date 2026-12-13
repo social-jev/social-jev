@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import override
 
 import numpy as np
 import torch
@@ -17,6 +18,12 @@ from vllm.model_executor.models.adapters import (  # ty: ignore[unresolved-impor
 )
 from vllm.model_executor.models.qwen3 import (  # ty: ignore[unresolved-import]
     Qwen3ForCausalLM,
+)
+from vllm.v1.attention.backend import AttentionCGSupport  # ty: ignore[unresolved-import]
+from vllm.v1.attention.backends.flex_attention import (  # ty: ignore[unresolved-import]
+    FlexAttentionBackend,
+    FlexAttentionImpl,
+    FlexAttentionMetadataBuilder,
 )
 from vllm.v1.worker.gpu.model_states.default import (  # ty: ignore[unresolved-import]
     DefaultModelState,
@@ -136,6 +143,7 @@ class StateModelState(DefaultModelState):
         super().__init__(vllm_config, model, encoder_cache, device)
         self.request_layouts = {}
         self.assemble = flex_batch
+        self.scheduled_input = None
 
     def add_request(self, req_index, new_req_data):
         super().add_request(req_index, new_req_data)
@@ -149,9 +157,26 @@ class StateModelState(DefaultModelState):
     def preprocess_state(self, input_batch, *args, **kwargs):
         # vLLM calls this hook only for real forwards, before prepare_attn.
         super().preprocess_state(input_batch, *args, **kwargs)
+        self.scheduled_input = input_batch
         self.model.pooler.state_batch = StateBatch.from_requests(
             self.request_layouts, input_batch, self.device, self.assemble
         )
+
+    def prepare_attn(  # noqa: PLR0913, PLR0917 -- vLLM model-state hook.
+        self,
+        input_batch,
+        cudagraph_mode,
+        block_tables,
+        slot_mappings,
+        attn_groups,
+        kv_cache_config,
+        **kwargs,
+    ):
+        del cudagraph_mode, block_tables, slot_mappings, kv_cache_config, kwargs
+        batch = self.model.pooler.state_batch if input_batch is self.scheduled_input else None
+        return {
+            name: batch for groups in attn_groups for group in groups for name in group.layer_names
+        }
 
 
 class StateModel(PoolingModel):
@@ -264,3 +289,53 @@ def flex_forward(q, k, v, mask, scale):
         .squeeze(0)
         .transpose(0, 1)
     )
+
+
+class StateAttention(FlexAttentionImpl):
+    def do_kv_cache_update(self, layer, key, value, kv_cache, slot_mapping):
+        """Every request completes in a single forward."""
+        del layer, key, value, kv_cache, slot_mapping
+
+    @override
+    def forward(
+        self,
+        layer,
+        query,
+        key,
+        value,
+        kv_cache,
+        attn_metadata,
+        output,
+        output_scale=None,
+        output_block_scale=None,
+    ):
+        del layer, kv_cache, output_scale, output_block_scale
+        batch = attn_metadata
+        if batch is None:  # vLLM dummy profiling forward
+            return output.zero_()
+        n = attn_metadata.num_actual_tokens
+        q = query[:n].view(n, self.num_heads, self.head_size)
+        k = key[:n].view(n, self.num_kv_heads, self.head_size)
+        v = value[:n].view_as(k)
+        result = batch.attention(q, k, v, batch.metadata, self.scale)
+        output[:n].view_as(q).copy_(result)
+        return output
+
+
+class StateMetadataBuilder(FlexAttentionMetadataBuilder):
+    # The per-forward mask changes. Only the surrounding backbone can replay a graph.
+    _cudagraph_support = AttentionCGSupport.NEVER
+
+
+class StateBackend(FlexAttentionBackend):
+    @staticmethod
+    def get_name():
+        return "SOCIAL_JEV_STATE"
+
+    @staticmethod
+    def get_builder_cls():
+        return StateMetadataBuilder
+
+    @staticmethod
+    def get_impl_cls():
+        return StateAttention

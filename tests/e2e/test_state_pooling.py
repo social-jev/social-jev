@@ -6,8 +6,10 @@ import sys
 from itertools import count
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
+from torch.nn.attention.flex_attention import create_mask
 
 from social_jev import Query, Request, SocialJev
 from social_jev.attention import AttentionLayout, flex_attention_layout
@@ -132,3 +134,146 @@ def test_state_layout_keeps_options_independent(checkpoint):
     )
     assert list(map(len, sample.option_positions)) == [2, 2]
     model.stop()
+
+
+def request_fields(sample, backend="flex"):
+    return {
+        "attention_layout": AttentionLayout(sample, backend).visibility,
+        "position_ids": sample.position_ids,
+        "option_positions": [end for query in sample.option_positions for end in query],
+    }
+
+
+@torch.inference_mode()
+def test_scheduled_states_preserve_masks_positions_and_raw_scores(checkpoint, state_worker):  # noqa: C901 -- exercise the complete scheduled forward.
+    baseline = SocialJev.from_pretrained(checkpoint)
+    processor = Processor(baseline.processor.tokenizer, splitting_strategy="state")
+    passages = [
+        Request(
+            state="S " * 145,
+            queries=[
+                Query(text="Q", options=["A", "B", "C"]),
+                Query(text="R", options=["C", "A"]),
+            ],
+        ),
+        Request(state="S", queries=[Query(text="R", options=["A", "C"])]),
+        Request(
+            state="T",
+            queries=[Query(text=f"Q {i}", options=list("ABCDEFGH")) for i in range(8)],
+        ),
+    ]
+    for replacement in ["A", "B B B"]:
+        passages[0].queries[0].options[0] = replacement
+        encoded = processor.encode(passages)
+        # Request slots can be non-contiguous and differ from incoming request order.
+        schedule = [1, 0, 2]
+        samples = [p for p in encoded.inputs if isinstance(p, TokenizedSample)]
+        ids = [samples[i].ids for i in schedule]
+        lengths = list(map(len, ids))
+        n = sum(lengths)
+        positions = torch.zeros(n, dtype=torch.long)
+        config = SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(social_jev_attention_backend="flex")
+            )
+        )
+        pooler = importlib.import_module("social_jev.vllm.pooling").ScalarPooler(
+            baseline.engine.model.config
+        )
+        state = state_worker.StateModel.get_model_state_cls()(
+            config, SimpleNamespace(pooler=pooler), None, "cpu"
+        )
+        slots = [2, 7, 9]
+        for i, sample in enumerate(samples):
+            state.add_request(
+                i,
+                SimpleNamespace(
+                    req_id=slots[i],
+                    pooling_params=SimpleNamespace(extra_kwargs=request_fields(sample)),
+                ),
+            )
+        batch = SimpleNamespace(
+            num_tokens=n,
+            req_ids=[7, 2, 9],
+            query_start_loc_np=np.cumsum([0, *lengths]),
+            positions=positions,
+            num_computed_tokens_np=[0, 0, 0],
+        )
+        state.preprocess_state(batch)
+        layers = [[SimpleNamespace(layer_names=["layer0", "layer1"])]]
+        metadata = state.prepare_attn(batch, None, (), None, layers, None)
+        layout = metadata["layer0"]
+        assert layout is metadata["layer1"] is pooler.state_batch
+        for slot in slots:
+            state.remove_request(slot)
+        assert not state.request_layouts
+        visible = create_mask(layout.metadata.mask_mod, 1, 1, n, n, device="cpu")
+        # Include the full/partial/absent tile decisions in the reference comparison.
+        tile = torch.arange(n) // layout.metadata.BLOCK_SIZE[0]
+        present = layout.metadata.to_dense()[0, 0][tile[:, None], tile[None, :]].bool()
+        full_table = torch.zeros_like(layout.metadata.to_dense()[0, 0], dtype=torch.bool)
+        for row, full_count in enumerate(layout.metadata.full_kv_num_blocks[0, 0]):
+            full_table[row, layout.metadata.full_kv_indices[0, 0, row, :full_count].long()] = True
+        mask = (visible & present) | full_table[tile[:, None], tile[None, :]]
+        candidates = baseline.processor.encode([passages[i] for i in schedule]).inputs
+        packed_ids = torch.tensor([token for sequence in ids for token in sequence])
+        for end, expected in zip(layout.option_end_indices, candidates, strict=True):
+            allowed = mask[0, 0, end]
+            assert packed_ids[allowed].tolist() == expected
+            assert positions[allowed].tolist() == list(range(len(expected)))
+        model = baseline.engine.model
+        hidden = model.backbone(
+            input_ids=packed_ids[None],
+            attention_mask=mask,
+            position_ids=positions[None],
+            use_cache=False,
+        ).last_hidden_state[0]
+        pooler.decision_head = model.decision_head
+        pooler.state_batch = layout
+        scores = pooler(hidden, None)
+
+        assert [len(row) for row in scores] == [2, 5, 64]
+        flat = torch.cat(scores).tolist()
+        assert flat == pytest.approx(baseline.engine.process(candidates), abs=1e-5)
+        if replacement == "A":
+            original = flat
+        else:
+            assert flat[:2] + flat[3:] == pytest.approx(original[:2] + original[3:], abs=1e-5)
+    baseline.stop()
+
+
+@torch.inference_mode()
+@pytest.mark.filterwarnings("ignore:flex_attention called without torch.compile:UserWarning")
+def test_state_flex_kernel_uses_grouped_mask_on_cpu(state_worker):
+    n = 142
+    batch = SimpleNamespace(
+        num_tokens=n,
+        req_ids=[0],
+        query_start_loc_np=[0, n],
+        positions=torch.zeros(n, dtype=torch.long),
+        num_computed_tokens_np=[0],
+    )
+    sample = TokenizedSample([1] * n, [128, 131, 135, 141], ["state", "query", "option", "option"])
+    layout = state_worker.StateBatch.from_requests(
+        {0: request_fields(sample)}, batch, "cpu", state_worker.flex_batch
+    )
+    attention = state_worker.StateAttention()
+    attention.num_heads, attention.num_kv_heads, attention.head_size, attention.scale = (
+        2,
+        1,
+        16,
+        0.25,
+    )
+    query = torch.arange(n * 32).reshape(n, 2, 16).float().sin()
+    key = query[:, :1].contiguous()
+    value = key.cos()
+    output = torch.empty_like(query)
+    with torch.compiler.set_stance("force_eager"):
+        attention.forward(None, query, key, value, None, layout, output)
+
+    for end in [135, 141]:
+        allowed = list(range(132)) + (
+            list(range(132, 136)) if end == 135 else list(range(136, 142))
+        )
+        scores = (query[end] @ key[allowed, 0].T * attention.scale).softmax(-1)
+        torch.testing.assert_close(output[end], scores @ value[allowed, 0])

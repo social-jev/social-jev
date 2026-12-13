@@ -6,5 +6,13 @@ def register():
     from vllm import (  # ty: ignore[unresolved-import]  # noqa: PLC0415
         ModelRegistry,
     )
+    from vllm.v1.attention.backends.registry import (  # noqa: PLC0415  # ty: ignore[unresolved-import]
+        AttentionBackendEnum,
+        register_backend,
+    )
 
+    if "SOCIAL_JEV_STATE" not in AttentionBackendEnum.__members__:
+        register_backend("SOCIAL_JEV_STATE", "social_jev.vllm.pooling.StateBackend")
     ModelRegistry.register_model("SocialJevPoolingModel", "social_jev.vllm.pooling:PoolingModel")
+
+    ModelRegistry.register_model("SocialJevStatePoolingModel", "social_jev.vllm.pooling:StateModel")
