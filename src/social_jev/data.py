@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Literal
 import torch
 from torch.nn.utils.rnn import pad_sequence
 
-from .attention import message_spans
+from .attention import AttentionLayout, message_spans
 from .types import OptionLabels, QueryLabel, QueryResult, Request
 
 if TYPE_CHECKING:
@@ -96,6 +96,8 @@ class TokenizedSample:
 
     query_ids: list[int] = field(default_factory=list)
     """Original query positions aligned with query messages."""
+
+    attention_layout: AttentionLayout | None = None
 
     @classmethod
     def from_sample(
@@ -335,7 +337,7 @@ class TrainingBatch:
 class Encoded:
     """Candidate inputs and their document/question output grouping."""
 
-    inputs: list[list[int]]
+    inputs: list[list[int]] | list[TokenizedSample]
     """Unpadded candidate sequences in document, question, and option order."""
     requests: list[Request]
     """Original requests used to reconstruct nested results."""
@@ -577,6 +579,20 @@ class SplitStep(Step[TokenizedSample]):
                 self.warned = True
 
 
+class AttentionLayoutStep(Step[TokenizedSample]):
+    """Attach the selected attention layout after splitting."""
+
+    def __init__(self, parent: Step[TokenizedSample], attention_backend: str):
+        self.parent = parent
+        self.attention_backend = attention_backend
+
+    def next(self) -> TokenizedSample | None:
+        sample = self.parent.next()
+        if sample is not None:
+            sample.attention_layout = AttentionLayout(sample, self.attention_backend)
+        return sample
+
+
 class PackAndPadStep(Step[TokenizedSample]):
     """Pack samples into open buckets and optionally pad emitted rows to seq_len."""
 
@@ -659,9 +675,17 @@ class Processor:
         []
     """
 
-    def __init__(self, tokenizer: PreTrainedTokenizerBase):
+    def __init__(
+        self,
+        tokenizer: PreTrainedTokenizerBase,
+        *,
+        splitting_strategy: Literal["option", "state"] = "option",
+        attention_backend: str = "flex",
+    ):
         """Store immutable preparation settings; each encode builds its own chain."""
         self.tokenizer = tokenizer
+        self.splitting_strategy = splitting_strategy
+        self.attention_backend = attention_backend
 
     @staticmethod
     def template() -> str:
@@ -673,7 +697,10 @@ class Processor:
         items = [requests] if isinstance(requests, Request) else requests
         formatted = FormatStep(items)
         tokenized = TokenizeStep(formatted, self.tokenizer, batch_size=64, cache_messages=True)
-        split = SplitStep(tokenized)
+        split = SplitStep(tokenized, split_on=self.splitting_strategy)
+        if self.splitting_strategy == "state":
+            layouts = AttentionLayoutStep(split, self.attention_backend)
+            return Encoded(list(iter(layouts.next, None)), items)
         inputs = []
         while (sample := split.next()) is not None:
             inputs.append(sample.ids)

@@ -2,6 +2,7 @@
 
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 from torch.nn.attention.flex_attention import create_block_mask
 
@@ -57,3 +58,26 @@ class AttentionMask:
         self.value = create_block_mask(
             allowed, batch_size, None, length, length, device=batch.input_ids.device
         )
+
+
+def flex_attention_layout(boundaries, roles):
+    """Describe the state, query and own-message spans visible to each token."""
+    bounds = np.empty((boundaries[-1] + 1, 5), dtype=np.int32)
+    state_end = query_start = query_end = 0
+    for start, end, role in message_spans(boundaries, roles):
+        if role == "state":
+            state_end = end
+        elif role == "query":
+            query_start, query_end = start, end
+        bounds[start:end] = (0, state_end, query_start, query_end, start)
+    return {"bounds": bounds.tobytes()}
+
+
+ATTENTION_LAYOUTS = {"flex": flex_attention_layout}
+
+
+class AttentionLayout:
+    """Visibility data for one prompt in the chosen backend's representation."""
+
+    def __init__(self, sample, backend):
+        self.visibility = ATTENTION_LAYOUTS[backend](sample.message_boundaries, sample.roles)

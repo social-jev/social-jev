@@ -47,7 +47,9 @@ class VllmEngine:
         params = PoolingParams(task="embed")
         if isinstance(prompt, TokenizedSample):
             ids = prompt.ids
+            assert prompt.attention_layout is not None
             params.extra_kwargs = {
+                "attention_layout": prompt.attention_layout.visibility,
                 "position_ids": prompt.position_ids,
                 "option_positions": [end for query in prompt.option_positions for end in query],
             }

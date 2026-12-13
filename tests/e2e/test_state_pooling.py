@@ -9,7 +9,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from social_jev.data import TokenizedSample
+from social_jev import Query, Request, SocialJev
+from social_jev.attention import AttentionLayout, flex_attention_layout
+from social_jev.data import Processor, TokenizedSample
 
 
 @pytest.fixture
@@ -61,7 +63,14 @@ def test_score_reordered_states(state_worker):
         SimpleNamespace(model_config=None), SimpleNamespace(pooler=pooler), None, "cpu"
     )
     for index, ends in enumerate(([2, 3, 4], [2, 3])):
-        fields = {"position_ids": [0, 1] + [2] * len(ends), "option_positions": ends}
+        sample = TokenizedSample(
+            [1] * (2 + len(ends)), [0, 1, *ends], ["state", "query"] + ["option"] * len(ends)
+        )
+        fields = {
+            "attention_layout": AttentionLayout(sample, "flex").visibility,
+            "position_ids": [0, 1] + [2] * len(ends),
+            "option_positions": ends,
+        }
         state.add_request(
             index,
             SimpleNamespace(req_id=index, pooling_params=SimpleNamespace(extra_kwargs=fields)),
@@ -106,4 +115,20 @@ def test_local_state_pooling_transport(monkeypatch):
     prompts = [
         TokenizedSample([1, 2, 3, 4], [0, 1, 2, 3], ["state", "query", "option", "option"])
     ] * 2
+    for sample in prompts:
+        sample.attention_layout = AttentionLayout(sample, "flex")
     assert asyncio.run(engine.submit_prompts(prompts)) == [3, 4, 3, 4]
+
+
+def test_state_layout_keeps_options_independent(checkpoint):
+    model = SocialJev.from_pretrained(checkpoint)
+    request = Request(state="S", queries=[Query(text=q, options=["A", "B"]) for q in ("Q", "R")])
+    processor = Processor(model.processor.tokenizer, splitting_strategy="state")
+    [sample] = processor.encode(request).inputs
+    assert isinstance(sample, TokenizedSample)
+    assert sample.attention_layout is not None
+    assert sample.attention_layout.visibility == flex_attention_layout(
+        sample.message_boundaries, sample.roles
+    )
+    assert list(map(len, sample.option_positions)) == [2, 2]
+    model.stop()
