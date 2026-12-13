@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Literal
 import torch
 from torch.nn.utils.rnn import pad_sequence
 
+from .attention import message_spans
 from .types import OptionLabels, QueryLabel, QueryResult, Request
 
 if TYPE_CHECKING:
@@ -121,6 +122,40 @@ class TokenizedSample:
             sample.query_ids,
         )
 
+    @property
+    def position_ids(self) -> list[int]:
+        """Logical positions of the real tokens in this sample."""
+        sequence = []
+        state_length = query_length = longest_example = 0
+        for start, end, role in message_spans(self.message_boundaries, self.roles):
+            length = end - start
+            if role == "state":
+                state_length = length
+                query_length = longest_example = 0
+                offset = 0
+            elif role == "query":
+                query_length = length
+                longest_example = 0
+                offset = state_length
+            elif role == "example":
+                offset = state_length + query_length
+                longest_example = max(longest_example, length)
+            else:  # option
+                offset = state_length + query_length + longest_example
+            sequence.extend(range(offset, offset + length))
+        return sequence
+
+    @property
+    def option_positions(self) -> list[list[int]]:
+        """Final token index of each option, grouped by query."""
+        by_query = []
+        for role, end in zip(self.roles, self.message_boundaries, strict=True):
+            if role == "query":
+                by_query.append([])
+            elif role == "option":
+                by_query[-1].append(end)
+        return by_query
+
     def __len__(self) -> int:
         """Return the number of tokens."""
         return len(self.ids)
@@ -223,6 +258,7 @@ class TrainingBatch:
     """Packed sequences for training, validation and online evaluation, with optional labels."""
 
     input_ids: torch.Tensor
+    position_ids: torch.Tensor
     message_boundaries: list[list[int]]
     roles: list[list[str]]
     metadata: list[dict[str, str]]
@@ -237,13 +273,14 @@ class TrainingBatch:
         """Stack packed rows and align option coordinates, labels, and metadata."""
         groups: list[list[int]] = []
         positions = []
+        position_rows = []
         for row, sample in enumerate(samples):
-            for end, role in zip(sample.message_boundaries, sample.roles, strict=True):
-                if role == "query":
-                    groups.append([])
-                elif role == "option":
-                    groups[-1].append(len(positions))
-                    positions.append((row, end))
+            ids = sample.position_ids
+            position_rows.append(ids + [0] * (len(sample.ids) - len(ids)))
+            for ends in sample.option_positions:
+                first = len(positions)
+                positions.extend((row, end) for end in ends)
+                groups.append(list(range(first, len(positions))))
 
         labels = None
         if samples[0].labels is not None:
@@ -263,6 +300,7 @@ class TrainingBatch:
 
         return cls(
             input_ids=torch.tensor([sample.ids for sample in samples]),
+            position_ids=torch.tensor(position_rows, dtype=torch.long),
             message_boundaries=[sample.message_boundaries for sample in samples],
             roles=[sample.roles for sample in samples],
             metadata=[values for sample in samples for values in sample.metadata],
@@ -286,6 +324,7 @@ class TrainingBatch:
         return replace(
             self,
             input_ids=self.input_ids.to(device),
+            position_ids=self.position_ids.to(device),
             option_indices=self.option_indices.to(device),
             option_positions=self.option_positions.to(device),
             labels=None if self.labels is None else self.labels.to(device),
