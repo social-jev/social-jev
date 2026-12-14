@@ -5,6 +5,9 @@ import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import torch
+
+from social_jev.data import InferenceBatch
 from social_jev.transformers import TransformersEngine
 
 engine = TransformersEngine(sys.argv[1])
@@ -18,8 +21,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        with lock:
-            scores = engine.process(payload["input"])
+        with lock, torch.inference_mode():
+            assert engine.model is not None
+            batch = InferenceBatch.from_inputs(payload["input"], engine.pad_id)
+            scores = engine.model(batch.to(engine.model.device)).squeeze(-1).float().tolist()
         data = [{"index": index, "data": [score]} for index, score in enumerate(scores)]
         body = json.dumps({"data": list(reversed(data))}).encode()
         self.send_response(200)

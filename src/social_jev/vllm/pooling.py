@@ -98,7 +98,7 @@ class PoolingModel(as_embedding_model(Qwen3ForCausalLM)):
 
 
 @dataclass
-class StateBatch:
+class StateSplitBatch:
     """Rows to score in the order vLLM scheduled the prompts."""
 
     option_end_indices: torch.Tensor
@@ -124,7 +124,7 @@ class StateBatch:
         return cls(torch.from_numpy(rows).to(device), counts)
 
 
-class StateModelState(DefaultModelState):
+class StateSplitModelState(DefaultModelState):
     """Associate each vLLM request ID with its layout until vLLM removes it."""
 
     def __init__(self, vllm_config, model, encoder_cache, device):
@@ -143,12 +143,12 @@ class StateModelState(DefaultModelState):
     def preprocess_state(self, input_batch, *args, **kwargs):
         # vLLM calls this hook only for real forwards, before prepare_attn.
         super().preprocess_state(input_batch, *args, **kwargs)
-        self.model.pooler.state_batch = StateBatch.from_requests(
+        self.model.pooler.state_batch = StateSplitBatch.from_requests(
             self.request_layouts, input_batch, self.device
         )
 
 
-class StateModel(PoolingModel):
+class StateSplitModel(PoolingModel):
     def __init__(self, *, vllm_config, prefix=""):
         if not vllm_config.use_v2_model_runner:
             message = "State splitting requires the vLLM V2 model runner."
@@ -157,4 +157,4 @@ class StateModel(PoolingModel):
 
     @staticmethod
     def get_model_state_cls():
-        return StateModelState
+        return StateSplitModelState
