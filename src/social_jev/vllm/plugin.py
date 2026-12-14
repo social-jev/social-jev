@@ -69,6 +69,8 @@ def register():
         register_backend,
     )
 
-    # Spawned processes deserialize the backend before loading plugins.
+    # vLLM worker processes read their configuration before loading our
+    # plugin. We therefore register our implementation under the built-in
+    # CUSTOM backend name, which they already recognize.
     register_backend(AttentionBackendEnum.CUSTOM, "social_jev.vllm.attention.StateSplitBackend")
     ModelRegistry.register_model("SocialJevPoolingModel", "social_jev.vllm.pooling:PoolingModel")
