@@ -1,14 +1,11 @@
 """Disjoint ancestor/self attention using installed FA3, without repeated ancestor KV."""
 
-from importlib import import_module
-
 import torch
+import triton  # ty: ignore[unresolved-import]
+import triton.language as tl  # ty: ignore[unresolved-import]
 from vllm.v1.attention.backends.fa_utils import (  # ty: ignore[unresolved-import]
     flash_attn_varlen_func,
 )
-
-triton = import_module("triton")
-tl = import_module("triton.language")
 
 
 @triton.jit
