@@ -13,6 +13,7 @@ from http import HTTPStatus
 
 import httpx
 
+from ..data import TokenizedSample
 from . import engine_settings
 
 
@@ -55,6 +56,8 @@ class Server:
         )
 
         settings = engine_settings(**kwargs)
+        if kwargs.get("splitting_strategy") == "state":
+            settings["io_processor_plugin"] = "social_jev"
         settings["served_model_name"] = "social-jev"
         arguments = [str(model), *cli_arguments(settings)]
         parsed = make_arg_parser(FlexibleArgumentParser()).parse_args(arguments)
@@ -102,7 +105,33 @@ class Server:
         """Create the HTTP client on the loop that owns its connections."""
         self.client = httpx.AsyncClient(base_url=self.url, timeout=None)
 
-    async def submit_as_query_option_sequences(self, inputs: list[list[int]]) -> list[float]:
+    async def submit_state(self, sample: TokenizedSample) -> list[float]:
+        assert self.client is not None
+        response = await self.client.post(
+            "/pooling",
+            json={
+                "model": "social-jev",
+                "task": "plugin",
+                "data": {
+                    "ids": sample.ids,
+                    "message_boundaries": sample.message_boundaries,
+                    "roles": sample.roles,
+                },
+            },
+        )
+        response.raise_for_status()
+        return response.json()["data"]
+
+    async def submit_prompts(self, inputs: list[list[int]] | list[TokenizedSample]) -> list[float]:
+        # vLLM assigns one set of pooling parameters to each HTTP request.
+        if inputs and isinstance(inputs[0], TokenizedSample):
+            async with asyncio.TaskGroup() as group:
+                tasks = []
+                for sample in inputs:
+                    assert isinstance(sample, TokenizedSample)
+                    tasks.append(group.create_task(self.submit_state(sample)))
+            return [score for task in tasks for score in task.result()]
+
         assert self.client is not None
         response = await self.client.post(
             "/pooling",
@@ -116,21 +145,17 @@ class Server:
         entries = sorted(response.json()["data"], key=lambda entry: entry["index"])
         return [entry["data"][0] for entry in entries]
 
-    def process(self, inputs: list[list[int]]) -> list[float]:
+    def process(self, inputs: list[list[int]] | list[TokenizedSample]) -> list[float]:
         """Process token sequences synchronously and return scalar scores in input order."""
         if not inputs:
             return []
-        return asyncio.run_coroutine_threadsafe(
-            self.submit_as_query_option_sequences(inputs), self.loop
-        ).result()
+        return asyncio.run_coroutine_threadsafe(self.submit_prompts(inputs), self.loop).result()
 
-    async def aprocess(self, inputs: list[list[int]]) -> list[float]:
+    async def aprocess(self, inputs: list[list[int]] | list[TokenizedSample]) -> list[float]:
         """Process token sequences asynchronously and return scalar scores in input order."""
         if not inputs:
             return []
-        future = asyncio.run_coroutine_threadsafe(
-            self.submit_as_query_option_sequences(inputs), self.loop
-        )
+        future = asyncio.run_coroutine_threadsafe(self.submit_prompts(inputs), self.loop)
         return await asyncio.wrap_future(future)
 
     def stop(self):

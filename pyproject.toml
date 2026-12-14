@@ -23,6 +23,9 @@ vllm = ["vllm==0.33.0", "httpx", "triton; sys_platform == 'linux'", "nvidia-cutl
 optim = ["async-gepa", "instructor>=1.17"]
 train = ["huggingface-hub", "torchtitan==0.3.0; sys_platform == 'linux'"]
 
+[project.entry-points."vllm.io_processor_plugins"]
+social_jev = "social_jev.vllm.plugin:register_io_processor"
+
 [project.entry-points."vllm.general_plugins"]
 social_jev = "social_jev.vllm.plugin:register"
 

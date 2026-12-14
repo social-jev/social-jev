@@ -311,9 +311,6 @@ class SocialJev:
         ):
             message = "Use backend='vllm' to configure vLLM splitting and attention."
             raise ValueError(message)
-        if serve and splitting_strategy == "state":
-            message = "State splitting requires local vLLM until HTTP supports message boundaries."
-            raise ValueError(message)
         if isinstance(model, Path):
             model = model.expanduser().resolve()
         else:

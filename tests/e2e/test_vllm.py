@@ -84,7 +84,8 @@ model.stop()
         asyncio.run(check_backend(serve))
 
 
-def test_state_split_raw_scores_and_option_isolation(checkpoint):
+@pytest.mark.parametrize("serve", [False, True], ids=["offline", "managed-http"])
+def test_state_split_raw_scores_and_option_isolation(checkpoint, serve):
     passages = [
         Request(
             state="S",
@@ -99,6 +100,7 @@ def test_state_split_raw_scores_and_option_isolation(checkpoint):
     grouped = SocialJev.from_pretrained(
         checkpoint,
         backend="vllm",
+        serve=serve,
         splitting_strategy="state",
         max_model_len=256,
         max_num_batched_tokens=512,
