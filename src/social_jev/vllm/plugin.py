@@ -24,7 +24,9 @@ class StateSplitIOProcessor(IOProcessor):
         config = vllm_config.model_config
         self.backend = config.hf_config.state_split_attention_backend
         self.max_length = config.max_model_len
-        # vLLM calls pre_process and merge_pooling_params separately within one request.
+        # vLLM requests the tokens and pooling parameters in separate calls.
+        # Keep the parameters local to each asynchronous request so concurrent
+        # requests cannot overwrite one another's attention layouts.
         self.pending = ContextVar("state_pooling_params")
 
     @override

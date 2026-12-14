@@ -60,7 +60,10 @@ def state_pooling_params(sample: TokenizedSample, attention_backend: str):
     """Prepare one complete passage for the local or HTTP engine."""
     from vllm import PoolingParams  # noqa: PLC0415  # ty: ignore[unresolved-import]
 
-    # Build the layout here so HTTP clients send only IDs, boundaries and roles.
+    # We measured that sending the full attention layout over HTTP took
+    # longer than rebuilding it here from token IDs, message boundaries and
+    # roles. Both local and remote inference therefore build the layout here
+    # instead of in Processor.encode().
     prompt = AttentionLayoutStep([sample], attention_backend).next()
     assert prompt is not None
     assert prompt.attention_layout is not None

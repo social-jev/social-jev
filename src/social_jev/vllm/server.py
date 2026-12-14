@@ -124,7 +124,9 @@ class Server:
         return response.json()["data"]
 
     async def submit_prompts(self, inputs: list[TokenizedSample]) -> list[float]:
-        # vLLM assigns one set of pooling parameters to each HTTP request.
+        # vLLM shares pooling parameters across all prompts in an HTTP request.
+        # Since each state requires its own attention layout and option positions,
+        # submit states separately and concurrently so vLLM can still batch them.
         if self.splitting_strategy == "state":
             async with asyncio.TaskGroup() as group:
                 tasks = [group.create_task(self.submit_state(sample)) for sample in inputs]
