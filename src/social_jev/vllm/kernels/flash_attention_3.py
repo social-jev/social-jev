@@ -1,3 +1,7 @@
+# Without Triton, only the import ignores apply. With Triton installed, only
+# the launch ignores are needed for Triton itself.
+# ty: ignore[unused-ignore-comment]
+
 """Disjoint ancestor/self attention using installed FA3, without repeated ancestor KV."""
 
 import torch
@@ -123,7 +127,10 @@ def attend(q, k, v, meta, scale=None):
     (state, lb), (query, lc) = outputs
     out = torch.empty_like(q)
     n, h, d = q.shape
-    merge_kernel[(triton.cdiv(n, 16), h)](
+    # With Triton 3.8, ty misreads the signatures of cdiv and next_power_of_2.
+    # It also checks num_warps against the kernel parameters, although Triton
+    # consumes that option when it launches the kernel.
+    merge_kernel[(triton.cdiv(n, 16), h)](  # ty: ignore[invalid-argument-type]
         own,
         la,
         state,
@@ -142,7 +149,7 @@ def attend(q, k, v, meta, scale=None):
         la.stride(),
         lb.stride(),
         lc.stride(),
-        triton.next_power_of_2(d),
-        num_warps=4,
+        triton.next_power_of_2(d),  # ty: ignore[invalid-argument-type]
+        num_warps=4,  # ty: ignore[unknown-argument]
     )
     return out
