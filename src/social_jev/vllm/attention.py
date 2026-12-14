@@ -1,0 +1,104 @@
+"""Prepare and execute attention for scheduled state-split requests."""
+
+import numpy as np
+import torch
+from torch.nn.attention.flex_attention import BlockMask, flex_attention
+
+BLOCK_SIZE = 128
+
+
+def flex_mask(bounds, device):
+    """Classify full, partial, and skipped blocks on the CPU before the forward."""
+    length = len(bounds)
+    rows = np.arange(0, length, BLOCK_SIZE)
+    starts = bounds[:, [0, 2, 4]]
+    ends = np.minimum(
+        np.column_stack((bounds[:, 1], bounds[:, 3], np.arange(1, length + 1))),
+        np.arange(1, length + 1)[:, None],
+    )
+    first, last = np.minimum.reduceat(starts, rows), np.maximum.reduceat(ends, rows)
+    common_first, common_last = np.maximum.reduceat(starts, rows), np.minimum.reduceat(ends, rows)
+    left = rows[None, :, None]
+    possible = ((left + BLOCK_SIZE > first[:, None]) & (left < last[:, None])).any(2)
+    full = ((left >= common_first[:, None]) & (left + BLOCK_SIZE <= common_last[:, None])).any(2)
+
+    def indices(selected):
+        counts = selected.sum(1, dtype=np.int32)
+        row, column = np.nonzero(selected)
+        slots = np.arange(len(row)) - np.repeat(np.cumsum(counts) - counts, counts)
+        table = np.zeros(selected.shape, dtype=np.int32)
+        table[row, slots] = column
+        return (
+            torch.from_numpy(counts[None, None]).to(device),
+            torch.from_numpy(table[None, None]).to(device),
+        )
+
+    visibility = torch.from_numpy(bounds).to(device)
+
+    def visible(_batch, _head, query, key):
+        state_start, state_end, query_start, query_end, own = visibility[
+            query.clamp(max=length - 1)
+        ].unbind(-1)
+        return (
+            (query < length)
+            & (key <= query)
+            & (
+                ((key >= state_start) & (key < state_end))
+                | ((key >= query_start) & (key < query_end))
+                | (key >= own)
+            )
+        )
+
+    return BlockMask.from_kv_blocks(
+        *indices(possible & ~full),
+        *indices(full),
+        BLOCK_SIZE=BLOCK_SIZE,
+        mask_mod=visible,
+        seq_lengths=(length, length),
+        compute_q_blocks=False,
+    )
+
+
+def cumulative_lengths(lengths):
+    return np.asarray([0, *np.cumsum(lengths)], dtype=np.int32)
+
+
+def build_flex_batch_attention_layout(layouts, lengths, device):
+    bounds = batch_bounds(layouts, lengths)
+    return flex_mask(bounds, device), flex_forward
+
+
+def batch_bounds(layouts, lengths):
+    return np.concatenate(
+        [
+            np.frombuffer(layout["bounds"], np.int32).reshape(-1, 5) + offset
+            for offset, layout in zip(cumulative_lengths(lengths)[:-1], layouts, strict=True)
+        ]
+    )
+
+
+@torch.compile(fullgraph=True, dynamic=True)
+def state_attention(query, key, value, mask, scale):
+    options = {"FORCE_USE_FLEX_ATTENTION": True}
+    if value.is_cuda and torch.cuda.get_device_capability(value.device)[0] == 9:  # noqa: PLR2004 -- Hopper.
+        options["USE_TMA"] = True
+    value = value.transpose(1, 2).contiguous().transpose(1, 2)
+    return flex_attention(  # ty: ignore[no-matching-overload] -- backend-specific options.
+        query,
+        key,
+        value,
+        block_mask=mask,
+        scale=scale,
+        enable_gqa=query.shape[1] != key.shape[1],
+        kernel_options=options,
+    )
+
+
+def flex_forward(q, k, v, mask, scale):
+    return (
+        state_attention(
+            q.transpose(0, 1)[None], k.transpose(0, 1)[None], v.transpose(0, 1)[None], mask, scale
+        )
+        .squeeze(0)
+        .transpose(0, 1)
+    )

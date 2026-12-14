@@ -15,6 +15,11 @@ from social_jev.attention import AttentionLayout, flex_attention_layout
 from social_jev.data import AttentionLayoutStep, Processor, TokenizedSample
 
 
+class Backbone(torch.nn.Module):
+    def __init__(self, **_kwargs):
+        super().__init__()
+
+
 @pytest.fixture
 def state_worker(monkeypatch):
     # Substitute only vLLM base classes, which are unavailable on CPU CI.
@@ -44,13 +49,34 @@ def state_worker(monkeypatch):
         "vllm.model_executor.layers.pooler": {"Pooler": torch.nn.Module},
         "vllm.model_executor.model_loader.weight_utils": {"default_weight_loader": None},
         "vllm.model_executor.models.adapters": {"as_embedding_model": lambda cls: cls},
-        "vllm.model_executor.models.qwen3": {"Qwen3ForCausalLM": torch.nn.Module},
+        "vllm.model_executor.models.qwen3": {"Qwen3ForCausalLM": Backbone},
     }
     for name, symbols in modules.items():
         monkeypatch.setitem(sys.modules, name, SimpleNamespace(**symbols))
     worker = importlib.import_module("social_jev.vllm.pooling")
     yield worker
     sys.modules.pop("social_jev.vllm.pooling", None)
+    sys.modules.pop("social_jev.vllm.batching", None)
+    sys.modules.pop("social_jev.vllm.attention", None)
+
+
+@pytest.mark.parametrize("state_split", [False, True])
+def test_model_selects_batch_preparation(state_worker, state_split):
+    config = SimpleNamespace(backbone_config=SimpleNamespace(hidden_size=1))
+    if state_split:
+        config.state_split_attention_backend = "flex"
+    settings = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=config),
+        use_v2_model_runner=state_split,
+        with_hf_config=lambda *_args, **_kwargs: config,
+    )
+    model = state_worker.PoolingModel(vllm_config=settings)
+    expected = state_worker.StateSplitModelState if state_split else state_worker.DefaultModelState
+    assert model.get_model_state_cls() is expected
+    if state_split:
+        settings.use_v2_model_runner = False
+        with pytest.raises(ValueError, match="V2 model runner"):
+            state_worker.PoolingModel(vllm_config=settings)
 
 
 def test_score_reordered_states(state_worker):
@@ -60,7 +86,7 @@ def test_score_reordered_states(state_worker):
     with torch.no_grad():
         pooler.decision_head.network[0].weight.fill_(1)
         pooler.decision_head.network[0].bias.zero_()
-    state = state_worker.StateSplitModel.get_model_state_cls()(
+    state = state_worker.StateSplitModelState(
         SimpleNamespace(model_config=None), SimpleNamespace(pooler=pooler), None, "cpu"
     )
     for index, ends in enumerate(([2, 3, 4], [2, 3])):

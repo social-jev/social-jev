@@ -1,11 +1,5 @@
 """Native vLLM Qwen3 execution with a replicated trained scalar pooler."""
 
-from collections.abc import Callable
-from dataclasses import dataclass
-
-import numpy as np
-import torch
-from torch.nn.attention.flex_attention import BlockMask, flex_attention
 from vllm.model_executor.layers.pooler import (  # ty: ignore[unresolved-import]
     Pooler,
 )
@@ -23,6 +17,7 @@ from vllm.v1.worker.gpu.model_states.default import (  # ty: ignore[unresolved-i
 )
 
 from ..model import DecisionHead
+from .batching import StateSplitModelState
 
 
 class ScalarPooler(Pooler):
@@ -38,7 +33,7 @@ class ScalarPooler(Pooler):
     def __init__(self, config):
         """Create the replicated scalar head on the worker's allocation device."""
         super().__init__()
-        self.state_batch = None
+        self.state_split_metadata = None
         self.decision_head = DecisionHead(config.backbone_config.hidden_size)
 
     def get_supported_tasks(self):
@@ -47,12 +42,12 @@ class ScalarPooler(Pooler):
 
     def forward(self, hidden_states, pooling_metadata):
         """Select the final token and return raw logits without normalization."""
-        batch = self.state_batch
-        self.state_batch = None
+        batch = self.state_split_metadata
+        self.state_split_metadata = None
         if batch is None:
             indices = pooling_metadata.get_pooling_cursor().last_token_indices_gpu
         else:
-            indices = batch.option_end_indices
+            indices = batch.option_positions
         hidden = hidden_states[indices]
         dtype = next(self.decision_head.parameters()).dtype
         scores = self.decision_head(hidden.to(dtype)).float()
@@ -74,11 +69,21 @@ class PoolingModel(as_embedding_model(Qwen3ForCausalLM)):
     def __init__(self, *, vllm_config, prefix=""):
         """Replace the embedding wrapper's default pooler with scalar scoring."""
         config = vllm_config.model_config.hf_config
+        state_split = getattr(config, "state_split_attention_backend", None) is not None
+        if state_split and not vllm_config.use_v2_model_runner:
+            message = "State splitting requires the vLLM V2 model runner."
+            raise ValueError(message)
+
         backbone_view = vllm_config.with_hf_config(
             config.backbone_config, architectures=["Qwen3ForCausalLM"]
         )
         super().__init__(vllm_config=backbone_view, prefix=prefix)
         self.pooler = ScalarPooler(config)
+        self.state_split = state_split
+
+    def get_model_state_cls(self):
+        """Select batch preparation once when vLLM initializes the model."""
+        return StateSplitModelState if self.state_split else DefaultModelState
 
     def load_weights(self, weights):
         """Route backbone weights to native loading and head weights to the pooler."""
@@ -97,172 +102,3 @@ class PoolingModel(as_embedding_model(Qwen3ForCausalLM)):
 
         loaded = super().load_weights(backbone_weights())
         return loaded | loaded_head
-
-
-@dataclass
-class StateSplitBatch:
-    """Rows to score in the order vLLM scheduled the prompts."""
-
-    option_end_indices: torch.Tensor
-    option_counts: list[int]
-    num_actual_tokens: int
-    metadata: object
-    attention: Callable
-
-    @classmethod
-    def from_requests(cls, request_layouts, batch, device, assemble):
-        prompts = [request_layouts[request_id] for request_id in batch.req_ids]
-        offsets = np.asarray(batch.query_start_loc_np[: len(prompts) + 1])
-        lengths = np.diff(offsets)
-        positions = [np.frombuffer(prompt["position_ids"], np.int32) for prompt in prompts]
-        if any(batch.num_computed_tokens_np[: len(prompts)]) or not np.array_equal(
-            lengths, list(map(len, positions))
-        ):
-            message = "State splitting requires a complete, uncached prefill."
-            raise ValueError(message)
-        positions_on_device = torch.from_numpy(np.concatenate(positions)).to(device)
-        batch.positions.zero_()
-        batch.positions[: offsets[-1]].copy_(positions_on_device)
-        ends = [prompt["option_positions"] for prompt in prompts]
-        counts = list(map(len, ends))
-        rows = np.repeat(offsets[:-1], counts) + np.concatenate(ends)
-        layouts = [prompt["attention_layout"] for prompt in prompts]
-        metadata, attention = assemble(layouts, lengths, device)
-        return cls(torch.from_numpy(rows).to(device), counts, int(offsets[-1]), metadata, attention)
-
-
-class StateSplitModelState(DefaultModelState):
-    """Associate each vLLM request ID with its layout until vLLM removes it."""
-
-    def __init__(self, vllm_config, model, encoder_cache, device):
-        super().__init__(vllm_config, model, encoder_cache, device)
-        self.request_layouts = {}
-        self.assemble = flex_batch
-
-    def add_request(self, req_index, new_req_data):
-        super().add_request(req_index, new_req_data)
-        params = new_req_data.pooling_params
-        self.request_layouts[new_req_data.req_id] = params.extra_kwargs
-
-    def remove_request(self, req_id):
-        super().remove_request(req_id)
-        self.request_layouts.pop(req_id, None)
-
-    def preprocess_state(self, input_batch, *args, **kwargs):
-        # vLLM calls this hook only for real forwards, before prepare_attn.
-        super().preprocess_state(input_batch, *args, **kwargs)
-        self.model.pooler.state_batch = StateSplitBatch.from_requests(
-            self.request_layouts, input_batch, self.device, self.assemble
-        )
-
-
-class StateSplitModel(PoolingModel):
-    def __init__(self, *, vllm_config, prefix=""):
-        if not vllm_config.use_v2_model_runner:
-            message = "State splitting requires the vLLM V2 model runner."
-            raise ValueError(message)
-        super().__init__(vllm_config=vllm_config, prefix=prefix)
-
-    @staticmethod
-    def get_model_state_cls():
-        return StateSplitModelState
-
-
-BLOCK_SIZE = 128
-
-
-def flex_mask(bounds, device):
-    """Classify full, partial, and skipped blocks on the CPU before the forward."""
-    length = len(bounds)
-    rows = np.arange(0, length, BLOCK_SIZE)
-    starts = bounds[:, [0, 2, 4]]
-    ends = np.minimum(
-        np.column_stack((bounds[:, 1], bounds[:, 3], np.arange(1, length + 1))),
-        np.arange(1, length + 1)[:, None],
-    )
-    first, last = np.minimum.reduceat(starts, rows), np.maximum.reduceat(ends, rows)
-    common_first, common_last = np.maximum.reduceat(starts, rows), np.minimum.reduceat(ends, rows)
-    left = rows[None, :, None]
-    possible = ((left + BLOCK_SIZE > first[:, None]) & (left < last[:, None])).any(2)
-    full = ((left >= common_first[:, None]) & (left + BLOCK_SIZE <= common_last[:, None])).any(2)
-
-    def indices(selected):
-        counts = selected.sum(1, dtype=np.int32)
-        row, column = np.nonzero(selected)
-        slots = np.arange(len(row)) - np.repeat(np.cumsum(counts) - counts, counts)
-        table = np.zeros(selected.shape, dtype=np.int32)
-        table[row, slots] = column
-        return (
-            torch.from_numpy(counts[None, None]).to(device),
-            torch.from_numpy(table[None, None]).to(device),
-        )
-
-    visibility = torch.from_numpy(bounds).to(device)
-
-    def visible(_batch, _head, query, key):
-        state_start, state_end, query_start, query_end, own = visibility[
-            query.clamp(max=length - 1)
-        ].unbind(-1)
-        return (
-            (query < length)
-            & (key <= query)
-            & (
-                ((key >= state_start) & (key < state_end))
-                | ((key >= query_start) & (key < query_end))
-                | (key >= own)
-            )
-        )
-
-    return BlockMask.from_kv_blocks(
-        *indices(possible & ~full),
-        *indices(full),
-        BLOCK_SIZE=BLOCK_SIZE,
-        mask_mod=visible,
-        seq_lengths=(length, length),
-        compute_q_blocks=False,
-    )
-
-
-def cumulative_lengths(lengths):
-    return np.asarray([0, *np.cumsum(lengths)], dtype=np.int32)
-
-
-def flex_batch(layouts, lengths, device):
-    bounds = batch_bounds(layouts, lengths)
-    return flex_mask(bounds, device), flex_forward
-
-
-def batch_bounds(layouts, lengths):
-    return np.concatenate(
-        [
-            np.frombuffer(layout["bounds"], np.int32).reshape(-1, 5) + offset
-            for offset, layout in zip(cumulative_lengths(lengths)[:-1], layouts, strict=True)
-        ]
-    )
-
-
-@torch.compile(fullgraph=True, dynamic=True)
-def state_attention(query, key, value, mask, scale):
-    options = {"FORCE_USE_FLEX_ATTENTION": True}
-    if value.is_cuda and torch.cuda.get_device_capability(value.device)[0] == 9:  # noqa: PLR2004 -- Hopper.
-        options["USE_TMA"] = True
-    value = value.transpose(1, 2).contiguous().transpose(1, 2)
-    return flex_attention(  # ty: ignore[no-matching-overload] -- backend-specific options.
-        query,
-        key,
-        value,
-        block_mask=mask,
-        scale=scale,
-        enable_gqa=query.shape[1] != key.shape[1],
-        kernel_options=options,
-    )
-
-
-def flex_forward(q, k, v, mask, scale):
-    return (
-        state_attention(
-            q.transpose(0, 1)[None], k.transpose(0, 1)[None], v.transpose(0, 1)[None], mask, scale
-        )
-        .squeeze(0)
-        .transpose(0, 1)
-    )
