@@ -18,7 +18,8 @@ from social_jev.attention import (
     AttentionMask,
     flex_attention_layout,
 )
-from social_jev.data import AttentionLayoutStep, Processor, TokenizedSample, TrainingBatch
+from social_jev.data import Processor, TokenizedSample, TrainingBatch
+from social_jev.vllm import state_pooling_params
 
 
 class Backbone(torch.nn.Module):
@@ -209,17 +210,17 @@ def test_local_state_pooling_transport(monkeypatch):
     assert not hasattr(engine.pooling_params, "extra_kwargs")
 
 
-def test_state_layout_keeps_options_independent(checkpoint):
+def test_state_layout_is_built_at_submission(checkpoint, monkeypatch):
+    monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(PoolingParams=SimpleNamespace))
     model = SocialJev.from_pretrained(checkpoint)
     request = Request(state="S", queries=[Query(text=q, options=["A", "B"]) for q in ("Q", "R")])
     processor = Processor(model.processor.tokenizer, splitting_strategy="state")
     [sample] = processor.encode(request).inputs
     assert isinstance(sample, TokenizedSample)
     assert sample.attention_layout is None
-    layouts = AttentionLayoutStep([sample], "flex")
-    assert layouts.next() is sample
-    assert layouts.next() is None
+    params = state_pooling_params(sample, "flex")
     assert sample.attention_layout is not None
+    assert params.extra_kwargs["attention_layout"] == sample.attention_layout.visibility
     assert sample.attention_layout.visibility == flex_attention_layout(
         sample.message_boundaries, sample.roles
     )
