@@ -458,11 +458,27 @@ def test_auto_attention_selection(monkeypatch, available, expected):
         "vllm.vllm_flash_attn.flash_attn_interface",
         SimpleNamespace(is_fa_version_supported=available.__contains__),
     )
-    assert resolve_attention_backend("auto") == expected
+    if expected == "fa4":
+        assert resolve_attention_backend("auto") == expected
+    else:
+        with pytest.warns(
+            UserWarning, match="Using FA3" if expected == "fa3" else "Using FlexAttention"
+        ):
+            assert resolve_attention_backend("auto") == expected
     assert resolve_attention_backend("flex") == "flex"
     if 4 not in available:
         with pytest.raises(ValueError, match="fa4"):
             resolve_attention_backend("fa4")
+
+
+def test_missing_flash_attention(monkeypatch):
+    monkeypatch.setitem(sys.modules, "vllm.vllm_flash_attn.flash_attn_interface", None)
+    assert resolve_attention_backend("flex") == "flex"
+    with pytest.warns(UserWarning, match="Using FlexAttention"):
+        assert resolve_attention_backend("auto") == "flex"
+    for backend in ("fa3", "fa4"):
+        with pytest.raises(ImportError):
+            resolve_attention_backend(backend)
 
 
 @pytest.mark.parametrize("backend", ["fa4", "fa3", "flex"])
