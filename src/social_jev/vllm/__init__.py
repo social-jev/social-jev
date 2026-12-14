@@ -2,8 +2,6 @@
 
 from dataclasses import asdict, is_dataclass
 
-import numpy as np
-
 from ..data import AttentionLayoutStep, TokenizedSample
 
 
@@ -24,17 +22,11 @@ def engine_settings(*, splitting_strategy="option", attention_backend="flex", **
     }
     settings["runner"] = "pooling"
     if state_split:
-        # vLLM validates attention_config before AsyncEngineArgs loads general plugins.
-        from vllm.plugins import (  # ty: ignore[unresolved-import]  # noqa: PLC0415
-            load_general_plugins,
-        )
-
-        load_general_plugins()
         settings["hf_overrides"]["social_jev_attention_backend"] = attention_backend
         settings.update(
             attention_config={
                 **(settings.get("attention_config") or {}),
-                "backend": "SOCIAL_JEV_STATE",
+                "backend": "CUSTOM",
             },
             enable_prefix_caching=False,
             enable_chunked_prefill=False,
@@ -53,7 +45,7 @@ def state_pooling_params(sample: TokenizedSample, attention_backend: str):
         task="embed",
         extra_kwargs={
             "attention_layout": prompt.attention_layout.visibility,
-            "position_ids": np.asarray(prompt.position_ids, dtype=np.int32).tobytes(),
+            "position_ids": prompt.position_ids.tobytes(),
             "option_positions": [end for query in prompt.option_positions for end in query],
         },
     )

@@ -29,6 +29,7 @@ from vllm.v1.worker.gpu.model_states.default import (  # ty: ignore[unresolved-i
     DefaultModelState,
 )
 
+from ..attention import ATTENTION_LAYOUTS
 from ..model import DecisionHead
 
 
@@ -60,7 +61,7 @@ class ScalarPooler(Pooler):
             indices = pooling_metadata.get_pooling_cursor().last_token_indices_gpu
         else:
             indices = batch.option_end_indices
-        hidden = hidden_states.index_select(0, indices)
+        hidden = hidden_states[indices]
         dtype = next(self.decision_head.parameters()).dtype
         scores = self.decision_head(hidden.to(dtype)).float()
         return list(scores.split(1 if batch is None else batch.option_counts))
@@ -127,7 +128,9 @@ class StateBatch:
         ):
             message = "State splitting requires a complete, uncached prefill."
             raise ValueError(message)
-        batch.positions[: offsets[-1]].copy_(torch.from_numpy(np.concatenate(positions)))
+        positions_on_device = torch.from_numpy(np.concatenate(positions)).to(device)
+        batch.positions.zero_()
+        batch.positions[: offsets[-1]].copy_(positions_on_device)
         ends = [prompt["option_positions"] for prompt in prompts]
         counts = list(map(len, ends))
         rows = np.repeat(offsets[:-1], counts) + np.concatenate(ends)
@@ -137,7 +140,7 @@ class StateBatch:
 
 
 class StateModelState(DefaultModelState):
-    """Associate each vLLM request ID with its layout until vLLM removes it."""
+    """Align passage layouts and option endpoints with the token order scheduled by vLLM."""
 
     def __init__(self, vllm_config, model, encoder_cache, device):
         super().__init__(vllm_config, model, encoder_cache, device)
@@ -147,15 +150,26 @@ class StateModelState(DefaultModelState):
 
     def add_request(self, req_index, new_req_data):
         super().add_request(req_index, new_req_data)
-        params = new_req_data.pooling_params
-        self.request_layouts[new_req_data.req_id] = params.extra_kwargs
+        layout = new_req_data.pooling_params.extra_kwargs
+        if layout is None:
+            # vLLM 0.33 sends its own causal prompts during kernel warmup.
+            if not new_req_data.req_id.startswith("_warmup_"):
+                message = "State splitting requires an attention layout for every passage."
+                raise ValueError(message)
+            length = new_req_data.prompt_len
+            backend = self.model_config.hf_config.social_jev_attention_backend
+            layout = {
+                "attention_layout": ATTENTION_LAYOUTS[backend]([length - 1], ["state"]),
+                "position_ids": np.arange(length, dtype=np.int32).tobytes(),
+                "option_positions": [length - 1],
+            }
+        self.request_layouts[new_req_data.req_id] = layout
 
     def remove_request(self, req_id):
         super().remove_request(req_id)
         self.request_layouts.pop(req_id, None)
 
     def preprocess_state(self, input_batch, *args, **kwargs):
-        # vLLM calls this hook only for real forwards, before prepare_attn.
         super().preprocess_state(input_batch, *args, **kwargs)
         self.scheduled_input = input_batch
         self.model.pooler.state_batch = StateBatch.from_requests(
@@ -328,9 +342,11 @@ class StateMetadataBuilder(FlexAttentionMetadataBuilder):
 
 
 class StateBackend(FlexAttentionBackend):
+    """Reuse the Flex backend interface. StateAttention calls the selected kernel."""
+
     @staticmethod
     def get_name():
-        return "SOCIAL_JEV_STATE"
+        return "CUSTOM"
 
     @staticmethod
     def get_builder_cls():
