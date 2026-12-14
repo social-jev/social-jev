@@ -13,7 +13,7 @@ from torch.nn.attention.flex_attention import create_mask
 
 from social_jev import Query, Request, SocialJev
 from social_jev.attention import AttentionLayout, AttentionMask, flex_attention_layout
-from social_jev.data import Processor, TokenizedSample, TrainingBatch
+from social_jev.data import AttentionLayoutStep, Processor, TokenizedSample, TrainingBatch
 
 
 @pytest.fixture
@@ -124,8 +124,7 @@ def test_local_state_pooling_transport(monkeypatch):
     prompts = [
         TokenizedSample([1, 2, 3, 4], [0, 1, 2, 3], ["state", "query", "option", "option"])
     ] * 2
-    for sample in prompts:
-        sample.attention_layout = AttentionLayout(sample, "flex")
+    engine.attention_backend = "flex"
     assert asyncio.run(engine.submit_prompts(prompts)) == [3, 4, 3, 4]
 
 
@@ -135,6 +134,10 @@ def test_state_layout_keeps_options_independent(checkpoint):
     processor = Processor(model.processor.tokenizer, splitting_strategy="state")
     [sample] = processor.encode(request).inputs
     assert isinstance(sample, TokenizedSample)
+    assert sample.attention_layout is None
+    layouts = AttentionLayoutStep([sample], "flex")
+    assert layouts.next() is sample
+    assert layouts.next() is None
     assert sample.attention_layout is not None
     assert sample.attention_layout.visibility == flex_attention_layout(
         sample.message_boundaries, sample.roles
