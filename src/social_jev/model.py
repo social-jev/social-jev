@@ -253,7 +253,16 @@ class SocialJev:
         return self.local_processor
 
     @classmethod
-    def from_pretrained(cls, model, *, backend=None, serve=False, **kwargs):
+    def from_pretrained(  # noqa: C901 -- resolve the model and backend together.
+        cls,
+        model,
+        *,
+        backend=None,
+        serve=False,
+        splitting_strategy="option",
+        attention_backend="auto",
+        **kwargs,
+    ):
         """Load a checkpoint and configure its inference backend.
 
         Args:
@@ -262,6 +271,8 @@ class SocialJev:
                 Transformers.
             serve: Launch a managed vLLM HTTP server. Requires backend="vllm".
                 Otherwise, inference runs through the local backend.
+            splitting_strategy: One vLLM prompt per option or per state.
+            attention_backend: Use auto, fa4, fa3, or flex for vLLM.
             **kwargs: Arguments forwarded to the selected backend's model loader.
                 Transformers accepts options such as device_map and dtype.
                 vLLM accepts options such as tensor_parallel_size,
@@ -292,6 +303,17 @@ class SocialJev:
         if backend not in {"transformers", "vllm"} or (serve and backend != "vllm"):
             message = "Choose transformers offline, vllm offline, or vllm with serve=True"
             raise ValueError(message)
+        if splitting_strategy not in ("option", "state"):
+            message = f"Unsupported splitting_strategy {splitting_strategy!r}"
+            raise ValueError(message)
+        if backend == "transformers" and (
+            splitting_strategy != "option" or attention_backend != "auto"
+        ):
+            message = "Use backend='vllm' to configure vLLM splitting and attention."
+            raise ValueError(message)
+        if serve and splitting_strategy == "state":
+            message = "State splitting requires local vLLM until HTTP supports message boundaries."
+            raise ValueError(message)
         if isinstance(model, Path):
             model = model.expanduser().resolve()
         else:
@@ -312,6 +334,9 @@ class SocialJev:
         else:
             model = str(model)
             tokenizer = AutoTokenizer.from_pretrained(model, revision=kwargs.get("revision"))
+            kwargs.update(
+                splitting_strategy=splitting_strategy, attention_backend=attention_backend
+            )
             if serve:
                 from .vllm.server import Server  # noqa: PLC0415
 
@@ -320,7 +345,9 @@ class SocialJev:
                 from .vllm.offline import VllmEngine  # noqa: PLC0415
 
                 engine = VllmEngine(model, **kwargs)
-        processor = Processor(cast("PreTrainedTokenizerBase", tokenizer))
+        processor = Processor(
+            cast("PreTrainedTokenizerBase", tokenizer), splitting_strategy=splitting_strategy
+        )
         return cls(processor, engine, serve=serve)
 
     @classmethod

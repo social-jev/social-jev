@@ -82,3 +82,41 @@ model.stop()
 
     for serve in (False, True):
         asyncio.run(check_backend(serve))
+
+
+def test_state_split_raw_scores_and_option_isolation(checkpoint):
+    passages = [
+        Request(
+            state="S",
+            queries=[
+                Query(text="Q", options=["A", "B", "C"]),
+                Query(text="R", options=["C", "B", "A"]),
+            ],
+        ),
+        Request(state="S S", queries=[Query(text="R", options=["B", "C"])]),
+    ]
+    reference = SocialJev.from_pretrained(checkpoint)
+    grouped = SocialJev.from_pretrained(
+        checkpoint,
+        backend="vllm",
+        splitting_strategy="state",
+        max_model_len=256,
+        max_num_batched_tokens=512,
+    )
+    try:
+        for option in ["A", "S S S"]:
+            passages[0].queries[0].options[0] = option
+            expected = reference.engine.process(reference.processor.encode(passages).inputs)
+            encoded = grouped.processor.encode(passages)
+            assert len(encoded.inputs) == 2
+            scores = grouped.engine.process(encoded.inputs)
+            assert scores == pytest.approx(expected, abs=0.01)
+            if option == "A":
+                original = scores
+            else:
+                assert scores[1:] == pytest.approx(original[1:], abs=0.01)
+            results = asyncio.run(grouped.aquery(passages))
+            assert [[len(q.probabilities) for q in row] for row in results] == [[3, 3], [2]]
+    finally:
+        grouped.stop()
+        reference.stop()

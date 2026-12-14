@@ -14,6 +14,7 @@ from torch.nn.attention.flex_attention import create_mask
 from social_jev import Query, Request, SocialJev
 from social_jev.attention import AttentionLayout, AttentionMask, flex_attention_layout
 from social_jev.data import AttentionLayoutStep, Processor, TokenizedSample, TrainingBatch
+from social_jev.vllm import engine_settings, resolve_attention_backend
 
 
 @pytest.fixture
@@ -358,3 +359,47 @@ def test_scheduled_visibility_matches_existing_attention_mask(backend, state_wor
                         cols = slice(start + 128 * int(col), min(start + 128 * (int(col) + 1), end))
                         actual[rows, cols] = True if complete else visible[rows, cols]
     torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize(
+    ("available", "expected"), [({3, 4}, "fa4"), ({3}, "fa3"), (set(), "flex")]
+)
+def test_auto_attention_selection(monkeypatch, available, expected):
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.vllm_flash_attn.flash_attn_interface",
+        SimpleNamespace(is_fa_version_supported=available.__contains__),
+    )
+    assert resolve_attention_backend("auto") == expected
+    assert resolve_attention_backend("flex") == "flex"
+    if 4 not in available:
+        with pytest.raises(ValueError, match="fa4"):
+            resolve_attention_backend("fa4")
+
+
+@pytest.mark.parametrize("backend", ["fa4", "fa3", "flex"])
+def test_splitting_and_attention_are_independent(monkeypatch, backend):
+    monkeypatch.setitem(
+        sys.modules, "vllm.plugins", SimpleNamespace(load_general_plugins=lambda: None)
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.vllm_flash_attn.flash_attn_interface",
+        SimpleNamespace(is_fa_version_supported=lambda _version: True),
+    )
+    options = engine_settings(
+        splitting_strategy="option", attention_backend=backend, enable_prefix_caching=True
+    )
+    assert options["enable_prefix_caching"]
+    assert "enable_chunked_prefill" not in options
+    if backend == "flex":
+        assert options["attention_config"] == {"backend": "FLEX_ATTENTION"}
+    else:
+        assert options["attention_config"] == {
+            "backend": "FLASH_ATTN",
+            "flash_attn_version": int(backend[-1]),
+        }
+    state = engine_settings(splitting_strategy="state", attention_backend=backend)
+    assert state["hf_overrides"]["social_jev_attention_backend"] == backend
+    assert not state["enable_prefix_caching"]
+    assert not state["enable_chunked_prefill"]

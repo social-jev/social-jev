@@ -5,8 +5,24 @@ from dataclasses import asdict, is_dataclass
 from ..data import AttentionLayoutStep, TokenizedSample
 
 
-def engine_settings(*, splitting_strategy="option", attention_backend="flex", **kwargs) -> dict:
+def resolve_attention_backend(attention_backend):
+    """Choose the first supported kernel in the order FA4, FA3, Flex."""
+    from vllm.vllm_flash_attn.flash_attn_interface import (  # noqa: PLC0415  # ty: ignore[unresolved-import]
+        is_fa_version_supported,
+    )
+
+    for name, version in (("fa4", 4), ("fa3", 3), ("flex", None)):
+        if attention_backend in ("auto", name) and (
+            version is None or is_fa_version_supported(version)
+        ):
+            return name
+    message = f"Unsupported attention_backend {attention_backend!r} on this device"
+    raise ValueError(message)
+
+
+def engine_settings(*, splitting_strategy="option", attention_backend="auto", **kwargs) -> dict:
     """Combine caller settings with the required classification integration."""
+    attention_backend = resolve_attention_backend(attention_backend)
     settings = dict(kwargs)
     state_split = splitting_strategy == "state"
     settings["hf_overrides"] = {
@@ -37,6 +53,12 @@ def engine_settings(*, splitting_strategy="option", attention_backend="flex", **
             enable_prefix_caching=False,
             enable_chunked_prefill=False,
         )
+    else:
+        config = dict(settings.get("attention_config") or {})
+        config["backend"] = "FLEX_ATTENTION" if attention_backend == "flex" else "FLASH_ATTN"
+        if attention_backend != "flex":
+            config["flash_attn_version"] = int(attention_backend[-1])
+        settings["attention_config"] = config
     return settings
 
 

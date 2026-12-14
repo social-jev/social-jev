@@ -47,7 +47,7 @@ class Server:
         if importlib.util.find_spec("vllm") is None:
             message = 'Install the optional backend with uv pip install "social-jev[vllm]" on Linux'
             raise ImportError(message)
-        from vllm.entrypoints.launchers.cli_args import (  # noqa: PLC0415  # ty: ignore[unresolved-import]
+        from vllm.entrypoints.common.cli_args import (  # noqa: PLC0415  # ty: ignore[unresolved-import]
             make_arg_parser,
         )
         from vllm.utils.argparse_utils import (  # noqa: PLC0415  # ty: ignore[unresolved-import]

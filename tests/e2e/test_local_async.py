@@ -15,6 +15,7 @@ from social_jev.transformers import TransformersEngine
 def test_local_queries_share_engine_and_keep_results_with_their_call(  # noqa: C901 -- Exercise one complete local engine lifecycle.
     checkpoint, monkeypatch
 ):
+    monkeypatch.setattr("social_jev.vllm.resolve_attention_backend", lambda _: "flex")
     monkeypatch.delenv("VLLM_WORKER_MULTIPROC_METHOD", raising=False)
     reference = SocialJev.from_pretrained(checkpoint)
     items = [

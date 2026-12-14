@@ -27,8 +27,8 @@ class VllmEngine:
     """
 
     def __init__(self, model, **kwargs):
-        self.attention_backend = kwargs.get("attention_backend", "flex")
         settings = engine_settings(**kwargs)
+        self.attention_backend = settings["hf_overrides"].get("social_jev_attention_backend")
         settings["pooler_config"] = PoolerConfig(**settings["pooler_config"])
         self.request_ids = count()
         self.engine = None
