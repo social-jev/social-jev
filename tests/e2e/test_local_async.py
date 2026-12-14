@@ -47,6 +47,7 @@ def test_local_queries_share_engine_and_keep_results_with_their_call(  # noqa: C
             try:
                 assert params.task == "embed"
                 assert params is model.engine.pooling_params
+                assert not hasattr(params, "extra_kwargs")
                 if self.hold:
                     await asyncio.sleep(60)
                 await asyncio.sleep(0.01)
