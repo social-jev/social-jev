@@ -52,19 +52,22 @@ def engine_settings(*, splitting_strategy="option", attention_backend="auto", **
         **pooler,
         "seq_pooling_type": "LAST",
     }
+    attention = settings.get("attention_config") or {}
+    if is_dataclass(attention):
+        attention = asdict(attention)
     settings["runner"] = "pooling"
     if state_split:
         settings["hf_overrides"]["state_split_attention_backend"] = attention_backend
         settings.update(
             attention_config={
-                **(settings.get("attention_config") or {}),
+                **attention,
                 "backend": "CUSTOM",
             },
             enable_prefix_caching=False,
             enable_chunked_prefill=False,
         )
     else:
-        config = dict(settings.get("attention_config") or {})
+        config = dict(attention)
         config["backend"] = "FLEX_ATTENTION" if attention_backend == "flex" else "FLASH_ATTN"
         if attention_backend != "flex":
             config["flash_attn_version"] = int(attention_backend[-1])

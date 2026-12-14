@@ -2,7 +2,10 @@
 
 import asyncio
 import importlib
+import json
 import sys
+from dataclasses import dataclass
+from enum import Enum
 from itertools import count, pairwise
 from types import SimpleNamespace
 
@@ -20,6 +23,7 @@ from social_jev.attention import (
 )
 from social_jev.data import AttentionLayoutStep, Processor, TokenizedSample, TrainingBatch
 from social_jev.vllm import engine_settings, resolve_attention_backend
+from social_jev.vllm.server import cli_arguments
 
 
 class Backbone(torch.nn.Module):
@@ -505,3 +509,38 @@ def test_splitting_and_attention_are_independent(monkeypatch, backend):
     assert state["hf_overrides"]["state_split_attention_backend"] == backend
     assert not state["enable_prefix_caching"]
     assert not state["enable_chunked_prefill"]
+
+
+@pytest.mark.parametrize(
+    ("strategy", "backend"), [("option", "FLEX_ATTENTION"), ("state", "CUSTOM")]
+)
+def test_attention_config_for_local_and_server_inference(strategy, backend):
+    class Backend(Enum):
+        FLASH_ATTN = "module.Class"
+
+    @dataclass
+    class AttentionConfig:
+        backend_per_kind: dict[str, Backend]
+        backend: Backend = Backend.FLASH_ATTN
+
+    overrides = {"full_attention": Backend.FLASH_ATTN}
+    config = AttentionConfig(overrides)
+    mapping = {"backend_per_kind": overrides, "backend": Backend.FLASH_ATTN}
+    for supplied in (config, mapping):
+        settings = engine_settings(
+            splitting_strategy=strategy, attention_backend="flex", attention_config=supplied
+        )
+        assert settings["attention_config"] == {"backend": backend, "backend_per_kind": overrides}
+        args = cli_arguments(settings)
+        assert json.loads(args[args.index("--attention-config") + 1]) == {
+            "backend": backend,
+            "backend_per_kind": {"full_attention": "FLASH_ATTN"},
+        }
+    assert config.backend is Backend.FLASH_ATTN
+    assert mapping["backend"] is Backend.FLASH_ATTN
+    assert overrides["full_attention"] is Backend.FLASH_ATTN
+
+
+def test_invalid_server_attention_setting():
+    with pytest.raises(TypeError, match=r"attention_config.*set.*Replace.*JSON-compatible"):
+        cli_arguments({"attention_config": {"backend_per_kind": {"FLASH_ATTN"}}})

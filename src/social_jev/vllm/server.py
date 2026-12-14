@@ -9,12 +9,26 @@ import subprocess
 import sys
 import threading
 import time
+from enum import Enum
+from functools import partial
 from http import HTTPStatus
 
 import httpx
 
 from ..data import TokenizedSample
 from . import engine_settings
+
+
+def serialize_enum(setting: str, value: object) -> str:
+    """vLLM looks up attention backends by enum name when parsing server arguments."""
+    if isinstance(value, Enum):
+        return value.name
+    message = (
+        f"Cannot start the vLLM server because {setting} contains a value of type "
+        f"{type(value).__name__}. Replace it with a JSON-compatible value, "
+        "such as a string, number, list or dictionary."
+    )
+    raise TypeError(message)
 
 
 def cli_arguments(settings: dict) -> list[str]:
@@ -25,7 +39,7 @@ def cli_arguments(settings: dict) -> list[str]:
         if isinstance(value, bool):
             arguments.append(flag if value else "--no-" + name.replace("_", "-"))
         elif isinstance(value, dict):
-            arguments.extend([flag, json.dumps(value)])
+            arguments.extend([flag, json.dumps(value, default=partial(serialize_enum, name))])
         elif isinstance(value, (list, tuple)):
             arguments.extend([flag, *map(str, value)])
         elif value is not None:
