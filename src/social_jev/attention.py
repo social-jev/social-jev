@@ -77,6 +77,35 @@ def flex_attention_layout(boundaries, roles):
     return {"bounds": visibility_bounds(boundaries, roles).tobytes()}
 
 
+def fa3_attention_layout(boundaries, roles):  # noqa: C901 -- index disjoint state and query spans.
+    """Index the three disjoint attention calculations: own message, state and query."""
+    layout = {}
+    groups = {"state": [], "query": []}
+    query_start = query_end = 0
+    for start, end, role in message_spans(boundaries, roles):
+        if role == "query":
+            if query_end and query_end < start:
+                groups["query"].append((query_end, start, query_start, query_end))
+            query_start, query_end = start, end
+    length = boundaries[-1] + 1
+    state_end = boundaries[0] + 1
+    if query_end and query_end < length:
+        groups["query"].append((query_end, length, query_start, query_end))
+    if state_end < length:
+        groups["state"].append((state_end, length, 0, state_end))
+    layout["messages"] = np.asarray([0, *(end + 1 for end in boundaries)], np.int32).tobytes()
+    for name, regions in groups.items():
+        indices = []
+        for col in (0, 2):
+            segments = [np.arange(r[col], r[col + 1], dtype=np.int32) for r in regions]
+            indices.append(np.concatenate(segments) if segments else np.empty(0, np.int32))
+            indices.append(np.asarray([0, *np.cumsum([len(seg) for seg in segments])], np.int32))
+        mapping = np.full(length, -1, np.int32)
+        mapping[indices[0]] = np.arange(len(indices[0]), dtype=np.int32)
+        layout[name] = [array.tobytes() for array in (*indices, mapping)]
+    return layout
+
+
 def fa4_attention_layout(boundaries, roles):
     """Classify 128-token FA4 blocks as full, partial or invisible on CPU."""
     layout = {}
@@ -117,7 +146,11 @@ def attention_tiles(bounds, width=128):
     return [a.tobytes() for a in (partial_counts, partial_ids, full_counts, full_ids)]
 
 
-ATTENTION_LAYOUTS = {"flex": flex_attention_layout, "fa4": fa4_attention_layout}
+ATTENTION_LAYOUTS = {
+    "fa3": fa3_attention_layout,
+    "flex": flex_attention_layout,
+    "fa4": fa4_attention_layout,
+}
 
 
 class AttentionLayout:

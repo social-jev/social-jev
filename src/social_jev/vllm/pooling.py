@@ -360,4 +360,48 @@ def fa4_batch(layouts, lengths, device):
     return metadata, attend
 
 
-BATCH_LAYOUTS = {"flex": flex_batch, "fa4": fa4_batch}
+def fa3_batch(layouts, lengths, device):
+    from .fa3 import attend  # noqa: PLC0415 -- optional GPU kernel.
+
+    def tensor(array):
+        return torch.from_numpy(array).to(device)
+
+    def cumulative(parts):
+        return cumulative_lengths(np.concatenate([np.diff(part) for part in parts]))
+
+    messages = cumulative([np.frombuffer(layout["messages"], np.int32) for layout in layouts])
+    metadata = {"messages": tensor(messages), "max_message": int(np.diff(messages).max())}
+    offsets = cumulative_lengths(lengths)[:-1]
+    for name in ("state", "query"):
+        groups = [[np.frombuffer(col, np.int32) for col in layout[name]] for layout in layouts]
+        queries, query_lengths, keys, key_lengths, mappings = zip(*groups, strict=True)
+        cq, ck = cumulative(query_lengths), cumulative(key_lengths)
+        query_offsets = cumulative_lengths([len(q) for q in queries])[:-1]
+        metadata[name] = {
+            "qi": tensor(
+                np.concatenate(
+                    [q.astype(np.int64) + off for q, off in zip(queries, offsets, strict=True)]
+                )
+            ),
+            "ki": tensor(
+                np.concatenate(
+                    [k.astype(np.int64) + off for k, off in zip(keys, offsets, strict=True)]
+                )
+            ),
+            "cq": tensor(cq),
+            "ck": tensor(ck),
+            "maxq": int(np.diff(cq).max(initial=0)),
+            "maxk": int(np.diff(ck).max(initial=0)),
+            "map": tensor(
+                np.concatenate(
+                    [
+                        np.where(m >= 0, m + off, -1)
+                        for m, off in zip(mappings, query_offsets, strict=True)
+                    ]
+                )
+            ),
+        }
+    return metadata, attend
+
+
+BATCH_LAYOUTS = {"fa3": fa3_batch, "flex": flex_batch, "fa4": fa4_batch}

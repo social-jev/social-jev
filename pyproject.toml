@@ -19,7 +19,7 @@ compute = [
     "uvicorn",
     "httpx",
 ]
-vllm = ["vllm==0.33.0", "httpx", "nvidia-cutlass-dsl; sys_platform == 'linux'"]
+vllm = ["vllm==0.33.0", "httpx", "triton; sys_platform == 'linux'", "nvidia-cutlass-dsl; sys_platform == 'linux'"]
 optim = ["async-gepa", "instructor>=1.17"]
 train = ["huggingface-hub", "torchtitan==0.3.0; sys_platform == 'linux'"]
 
