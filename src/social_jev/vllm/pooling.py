@@ -108,7 +108,7 @@ class PoolingModel(as_embedding_model(Qwen3ForCausalLM)):
 
 
 @dataclass
-class StateBatch:
+class StateSplitBatch:
     """Rows to score in the order vLLM scheduled the prompts."""
 
     option_end_indices: torch.Tensor
@@ -139,7 +139,7 @@ class StateBatch:
         return cls(torch.from_numpy(rows).to(device), counts, int(offsets[-1]), metadata, attention)
 
 
-class StateModelState(DefaultModelState):
+class StateSplitModelState(DefaultModelState):
     """Align passage layouts and option endpoints with the token order scheduled by vLLM."""
 
     def __init__(self, vllm_config, model, encoder_cache, device):
@@ -157,7 +157,7 @@ class StateModelState(DefaultModelState):
                 message = "State splitting requires an attention layout for every passage."
                 raise ValueError(message)
             length = new_req_data.prompt_len
-            backend = self.model_config.hf_config.social_jev_attention_backend
+            backend = self.model_config.hf_config.state_split_attention_backend
             layout = {
                 "attention_layout": ATTENTION_LAYOUTS[backend]([length - 1], ["state"]),
                 "position_ids": np.arange(length, dtype=np.int32).tobytes(),
@@ -172,7 +172,7 @@ class StateModelState(DefaultModelState):
     def preprocess_state(self, input_batch, *args, **kwargs):
         super().preprocess_state(input_batch, *args, **kwargs)
         self.scheduled_input = input_batch
-        self.model.pooler.state_batch = StateBatch.from_requests(
+        self.model.pooler.state_batch = StateSplitBatch.from_requests(
             self.request_layouts, input_batch, self.device, self.assemble
         )
 
@@ -193,7 +193,7 @@ class StateModelState(DefaultModelState):
         }
 
 
-class StateModel(PoolingModel):
+class StateSplitModel(PoolingModel):
     def __init__(self, *, vllm_config, prefix=""):
         if not vllm_config.use_v2_model_runner:
             message = "State splitting requires the vLLM V2 model runner."
@@ -202,7 +202,7 @@ class StateModel(PoolingModel):
 
     @staticmethod
     def get_model_state_cls():
-        return StateModelState
+        return StateSplitModelState
 
 
 BLOCK_SIZE = 128
@@ -305,7 +305,7 @@ def flex_forward(q, k, v, mask, scale):
     )
 
 
-class StateAttention(FlexAttentionImpl):
+class StateSplitAttention(FlexAttentionImpl):
     def do_kv_cache_update(self, layer, key, value, kv_cache, slot_mapping):
         """Every request completes in a single forward."""
         del layer, key, value, kv_cache, slot_mapping
@@ -336,13 +336,13 @@ class StateAttention(FlexAttentionImpl):
         return output
 
 
-class StateMetadataBuilder(FlexAttentionMetadataBuilder):
+class StateSplitMetadataBuilder(FlexAttentionMetadataBuilder):
     # The per-forward mask changes. Only the surrounding backbone can replay a graph.
     _cudagraph_support = AttentionCGSupport.NEVER
 
 
-class StateBackend(FlexAttentionBackend):
-    """Reuse the Flex backend interface. StateAttention calls the selected kernel."""
+class StateSplitBackend(FlexAttentionBackend):
+    """Reuse the Flex backend interface. StateSplitAttention calls the selected kernel."""
 
     @staticmethod
     def get_name():
@@ -350,8 +350,8 @@ class StateBackend(FlexAttentionBackend):
 
     @staticmethod
     def get_builder_cls():
-        return StateMetadataBuilder
+        return StateSplitMetadataBuilder
 
     @staticmethod
     def get_impl_cls():
-        return StateAttention
+        return StateSplitAttention

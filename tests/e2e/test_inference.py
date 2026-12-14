@@ -57,8 +57,10 @@ def test_candidates_are_isolated_and_processor_is_reentrant(checkpoint):
     with ThreadPoolExecutor(max_workers=2) as executor:
         encoded = list(executor.map(processor.encode, requests()))
     assert [len(sample.inputs) for sample in encoded] == [5, 2]
-    for sample in encoded:
-        for ids in sample.inputs:
+    for submission in encoded:
+        for sample in submission.inputs:
+            assert isinstance(sample, TokenizedSample)
+            ids = sample.ids
             text = processor.tokenizer.decode(ids, skip_special_tokens=False)
             assert text.count("state") == 1
             assert text.count("query") == 1
@@ -110,7 +112,7 @@ def test_processor_batches_tokenization_and_preserves_candidate_ids(
         return apply_template(conversations, **kwargs)
 
     monkeypatch.setattr(processor.tokenizer, "apply_chat_template", tokenize)
-    assert processor.encode(items).inputs == expected
+    assert [sample.ids for sample in processor.encode(items).inputs] == expected
     first_call, second_call = tokenizer_calls
     assert [message["role"] for message in first_call[:64]] == ["state"] * 64
     assert len(first_call) == 64 + (65 + 66 if overflow else 2 + 3)

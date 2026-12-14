@@ -58,11 +58,11 @@ def state_worker(monkeypatch):
 def test_state_warmup(state_worker, backend, monkeypatch):
     if backend != "flex":
         monkeypatch.setitem(sys.modules, f"social_jev.vllm.{backend}", SimpleNamespace(attend=None))
-    config = SimpleNamespace(hf_config=SimpleNamespace(social_jev_attention_backend=backend))
-    state = state_worker.StateModelState(
+    config = SimpleNamespace(hf_config=SimpleNamespace(state_split_attention_backend=backend))
+    state = state_worker.StateSplitModelState(
         SimpleNamespace(model_config=config), SimpleNamespace(pooler=SimpleNamespace()), None, "cpu"
     )
-    assert state_worker.StateBackend.get_name() == "CUSTOM"
+    assert state_worker.StateSplitBackend.get_name() == "CUSTOM"
     request = SimpleNamespace(
         req_id="_warmup_0_", prompt_len=2, pooling_params=SimpleNamespace(extra_kwargs=None)
     )
@@ -89,7 +89,7 @@ def test_score_reordered_states(state_worker):
     with torch.no_grad():
         pooler.decision_head.network[0].weight.fill_(1)
         pooler.decision_head.network[0].bias.zero_()
-    state = state_worker.StateModel.get_model_state_cls()(
+    state = state_worker.StateSplitModel.get_model_state_cls()(
         SimpleNamespace(model_config=None), SimpleNamespace(pooler=pooler), None, "cpu"
     )
     for index, ends in enumerate(([2, 3, 4], [2, 3])):
@@ -131,8 +131,11 @@ def test_local_state_pooling_transport(monkeypatch):
     monkeypatch.delitem(sys.modules, "social_jev.vllm.offline", raising=False)
     offline = importlib.import_module("social_jev.vllm.offline")
 
+    submitted_params = []
+
     class Engine:
         async def encode(self, prompt, params, request_id):
+            submitted_params.append(params)
             assert request_id
             assert (
                 params.extra_kwargs["position_ids"] == np.asarray([0, 1, 2, 2], np.int32).tobytes()
@@ -145,11 +148,15 @@ def test_local_state_pooling_transport(monkeypatch):
     engine = offline.VllmEngine.__new__(offline.VllmEngine)
     engine.request_ids = count()
     engine.engine = Engine()
+    engine.splitting_strategy = "state"
+    engine.pooling_params = SimpleNamespace(task="embed")
     prompts = [
         TokenizedSample([1, 2, 3, 4], [0, 1, 2, 3], ["state", "query", "option", "option"])
     ] * 2
     engine.attention_backend = "flex"
     assert asyncio.run(engine.submit_prompts(prompts)) == [3, 4, 3, 4]
+    assert submitted_params[0] is not submitted_params[1]
+    assert not hasattr(engine.pooling_params, "extra_kwargs")
 
 
 def test_state_layout_keeps_options_independent(checkpoint):
@@ -201,20 +208,20 @@ def test_scheduled_states_preserve_masks_positions_and_raw_scores(checkpoint, st
         encoded = processor.encode(passages)
         # Request slots can be non-contiguous and differ from incoming request order.
         schedule = [1, 0, 2]
-        samples = [p for p in encoded.inputs if isinstance(p, TokenizedSample)]
+        samples = encoded.inputs
         ids = [samples[i].ids for i in schedule]
         lengths = list(map(len, ids))
         n = sum(lengths)
         positions = torch.zeros(n, dtype=torch.long)
         config = SimpleNamespace(
             model_config=SimpleNamespace(
-                hf_config=SimpleNamespace(social_jev_attention_backend="flex")
+                hf_config=SimpleNamespace(state_split_attention_backend="flex")
             )
         )
         pooler = importlib.import_module("social_jev.vllm.pooling").ScalarPooler(
             baseline.engine.model.config
         )
-        state = state_worker.StateModel.get_model_state_cls()(
+        state = state_worker.StateSplitModel.get_model_state_cls()(
             config, SimpleNamespace(pooler=pooler), None, "cpu"
         )
         slots = [2, 7, 9]
@@ -253,7 +260,7 @@ def test_scheduled_states_preserve_masks_positions_and_raw_scores(checkpoint, st
         packed_ids = torch.tensor([token for sequence in ids for token in sequence])
         for end, expected in zip(layout.option_end_indices, candidates, strict=True):
             allowed = mask[0, 0, end]
-            assert packed_ids[allowed].tolist() == expected
+            assert packed_ids[allowed].tolist() == expected.ids
             assert positions[allowed].tolist() == list(range(len(expected)))
         model = baseline.engine.model
         hidden = model.backbone(
@@ -288,10 +295,10 @@ def test_state_flex_kernel_uses_grouped_mask_on_cpu(state_worker):
         num_computed_tokens_np=[0],
     )
     sample = TokenizedSample([1] * n, [128, 131, 135, 141], ["state", "query", "option", "option"])
-    layout = state_worker.StateBatch.from_requests(
+    layout = state_worker.StateSplitBatch.from_requests(
         {0: request_fields(sample)}, batch, "cpu", state_worker.flex_batch
     )
-    attention = state_worker.StateAttention()
+    attention = state_worker.StateSplitAttention()
     attention.num_heads, attention.num_kv_heads, attention.head_size, attention.scale = (
         2,
         1,
