@@ -12,6 +12,7 @@ from math import isclose
 from random import Random
 from typing import TYPE_CHECKING, Literal
 
+import numpy as np
 import torch
 from torch.nn.utils.rnn import pad_sequence
 
@@ -123,9 +124,9 @@ class TokenizedSample:
         )
 
     @property
-    def position_ids(self) -> list[int]:
+    def position_ids(self) -> np.ndarray:
         """Logical positions of the real tokens in this sample."""
-        sequence = []
+        sequence = np.empty(self.message_boundaries[-1] + 1, dtype=np.int32)
         state_length = query_length = longest_example = 0
         for start, end, role in message_spans(self.message_boundaries, self.roles):
             length = end - start
@@ -142,7 +143,7 @@ class TokenizedSample:
                 longest_example = max(longest_example, length)
             else:  # option
                 offset = state_length + query_length + longest_example
-            sequence.extend(range(offset, offset + length))
+            sequence[start:end] = np.arange(offset, offset + length, dtype=np.int32)
         return sequence
 
     @property
@@ -273,10 +274,10 @@ class TrainingBatch:
         """Stack packed rows and align option coordinates, labels, and metadata."""
         groups: list[list[int]] = []
         positions = []
-        position_rows = []
+        position_rows = np.zeros((len(samples), len(samples[0])), dtype=np.int64)
         for row, sample in enumerate(samples):
             ids = sample.position_ids
-            position_rows.append(ids + [0] * (len(sample.ids) - len(ids)))
+            position_rows[row, : len(ids)] = ids
             for ends in sample.option_positions:
                 first = len(positions)
                 positions.extend((row, end) for end in ends)
@@ -300,7 +301,7 @@ class TrainingBatch:
 
         return cls(
             input_ids=torch.tensor([sample.ids for sample in samples]),
-            position_ids=torch.tensor(position_rows, dtype=torch.long),
+            position_ids=torch.from_numpy(position_rows),
             message_boundaries=[sample.message_boundaries for sample in samples],
             roles=[sample.roles for sample in samples],
             metadata=[values for sample in samples for values in sample.metadata],
@@ -335,8 +336,8 @@ class TrainingBatch:
 class Encoded:
     """Candidate inputs and their document/question output grouping."""
 
-    inputs: list[list[int]]
-    """Unpadded candidate sequences in document, question, and option order."""
+    inputs: list[TokenizedSample]
+    """Unpadded prompts in submission order, one per option or state."""
     requests: list[Request]
     """Original requests used to reconstruct nested results."""
 
@@ -674,10 +675,7 @@ class Processor:
         formatted = FormatStep(items)
         tokenized = TokenizeStep(formatted, self.tokenizer, batch_size=64, cache_messages=True)
         split = SplitStep(tokenized)
-        inputs = []
-        while (sample := split.next()) is not None:
-            inputs.append(sample.ids)
-        return Encoded(inputs, items)
+        return Encoded(list(iter(split.next, None)), items)
 
     @staticmethod
     def decode(scores: list[float], encoded: Encoded) -> list[list[QueryResult]]:

@@ -1,0 +1,60 @@
+"""Align state-split requests with the batch scheduled by vLLM."""
+
+from dataclasses import dataclass
+
+import numpy as np
+import torch
+from vllm.v1.worker.gpu.model_states.default import (  # ty: ignore[unresolved-import]
+    DefaultModelState,
+)
+
+
+@dataclass
+class StateSplitMetadata:
+    """Rows to score in the order vLLM scheduled the prompts."""
+
+    option_positions: torch.Tensor
+    option_counts: list[int]
+
+    @classmethod
+    def from_requests(cls, request_layouts, batch, device):
+        prompts = [request_layouts[request_id] for request_id in batch.req_ids]
+        offsets = np.asarray(batch.query_start_loc_np[: len(prompts) + 1])
+        lengths = np.diff(offsets)
+        positions = [np.frombuffer(prompt["position_ids"], np.int32) for prompt in prompts]
+        if any(batch.num_computed_tokens_np[: len(prompts)]) or not np.array_equal(
+            lengths, list(map(len, positions))
+        ):
+            message = "State splitting requires a complete, uncached prefill."
+            raise ValueError(message)
+        positions_on_device = torch.from_numpy(np.concatenate(positions)).to(device)
+        batch.positions.zero_()
+        batch.positions[: offsets[-1]].copy_(positions_on_device)
+        ends = [prompt["option_positions"] for prompt in prompts]
+        counts = list(map(len, ends))
+        rows = np.repeat(offsets[:-1], counts) + np.concatenate(ends)
+        return cls(torch.from_numpy(rows).to(device), counts)
+
+
+class StateSplitModelState(DefaultModelState):
+    """Associate each vLLM request ID with its layout until vLLM removes it."""
+
+    def __init__(self, vllm_config, model, encoder_cache, device):
+        super().__init__(vllm_config, model, encoder_cache, device)
+        self.request_layouts = {}
+
+    def add_request(self, req_index, new_req_data):
+        super().add_request(req_index, new_req_data)
+        params = new_req_data.pooling_params
+        self.request_layouts[new_req_data.req_id] = params.extra_kwargs
+
+    def remove_request(self, req_id):
+        super().remove_request(req_id)
+        self.request_layouts.pop(req_id, None)
+
+    def preprocess_state(self, input_batch, *args, **kwargs):
+        # vLLM calls this hook only for real forwards, before prepare_attn.
+        super().preprocess_state(input_batch, *args, **kwargs)
+        self.model.pooler.state_split_metadata = StateSplitMetadata.from_requests(
+            self.request_layouts, input_batch, self.device
+        )
