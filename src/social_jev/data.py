@@ -580,14 +580,14 @@ class SplitStep(Step[TokenizedSample]):
 
 
 class AttentionLayoutStep(Step[TokenizedSample]):
-    """Attach the selected attention layout after splitting."""
+    """Attach the selected layout where inference runs."""
 
-    def __init__(self, parent: Step[TokenizedSample], attention_backend: str):
-        self.parent = parent
+    def __init__(self, samples: Iterable[TokenizedSample], attention_backend: str):
+        self.samples = iter(samples)
         self.attention_backend = attention_backend
 
     def next(self) -> TokenizedSample | None:
-        sample = self.parent.next()
+        sample = next(self.samples, None)
         if sample is not None:
             sample.attention_layout = AttentionLayout(sample, self.attention_backend)
         return sample
@@ -680,12 +680,10 @@ class Processor:
         tokenizer: PreTrainedTokenizerBase,
         *,
         splitting_strategy: Literal["option", "state"] = "option",
-        attention_backend: str = "flex",
     ):
         """Store immutable preparation settings; each encode builds its own chain."""
         self.tokenizer = tokenizer
         self.splitting_strategy = splitting_strategy
-        self.attention_backend = attention_backend
 
     @staticmethod
     def template() -> str:
@@ -699,8 +697,8 @@ class Processor:
         tokenized = TokenizeStep(formatted, self.tokenizer, batch_size=64, cache_messages=True)
         split = SplitStep(tokenized, split_on=self.splitting_strategy)
         if self.splitting_strategy == "state":
-            layouts = AttentionLayoutStep(split, self.attention_backend)
-            return Encoded(list(iter(layouts.next, None)), items)
+            # Build layouts next to vLLM so HTTP only carries IDs, boundaries and roles.
+            return Encoded(list(iter(split.next, None)), items)
         inputs = []
         while (sample := split.next()) is not None:
             inputs.append(sample.ids)
