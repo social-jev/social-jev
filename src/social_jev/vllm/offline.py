@@ -4,7 +4,6 @@ import asyncio
 import threading
 from itertools import count
 
-import numpy as np
 from vllm import (  # ty: ignore[unresolved-import] -- Optional Linux GPU dependency.
     AsyncEngineArgs,
     PoolingParams,
@@ -49,7 +48,7 @@ class VllmEngine:
         if isinstance(prompt, TokenizedSample):
             ids = prompt.ids
             params.extra_kwargs = {
-                "position_ids": np.asarray(prompt.position_ids, dtype=np.int32).tobytes(),
+                "position_ids": prompt.position_ids.tobytes(),
                 "option_positions": [end for query in prompt.option_positions for end in query],
             }
         else:
