@@ -22,6 +22,11 @@ from social_jev.data import AttentionLayoutStep, Processor, TokenizedSample, Tra
 from social_jev.vllm import engine_settings, resolve_attention_backend
 
 
+class Backbone(torch.nn.Module):
+    def __init__(self, **_kwargs):
+        super().__init__()
+
+
 @pytest.fixture
 def state_worker(monkeypatch):
     # Substitute only vLLM base classes, which are unavailable on CPU CI.
@@ -51,24 +56,57 @@ def state_worker(monkeypatch):
         "vllm.model_executor.layers.pooler": {"Pooler": torch.nn.Module},
         "vllm.model_executor.model_loader.weight_utils": {"default_weight_loader": None},
         "vllm.model_executor.models.adapters": {"as_embedding_model": lambda cls: cls},
-        "vllm.model_executor.models.qwen3": {"Qwen3ForCausalLM": torch.nn.Module},
+        "vllm.model_executor.models.qwen3": {"Qwen3ForCausalLM": Backbone},
     }
     for name, symbols in modules.items():
         monkeypatch.setitem(sys.modules, name, SimpleNamespace(**symbols))
     worker = importlib.import_module("social_jev.vllm.pooling")
-    yield worker
+    yield SimpleNamespace(
+        pooling=worker,
+        batching=importlib.import_module("social_jev.vllm.batching"),
+        attention=importlib.import_module("social_jev.vllm.attention"),
+    )
     sys.modules.pop("social_jev.vllm.pooling", None)
+    sys.modules.pop("social_jev.vllm.batching", None)
+    sys.modules.pop("social_jev.vllm.attention", None)
+
+
+@pytest.mark.parametrize("state_split", [False, True])
+def test_model_selects_batch_preparation(state_worker, state_split):
+    config = SimpleNamespace(backbone_config=SimpleNamespace(hidden_size=1))
+    if state_split:
+        config.state_split_attention_backend = "flex"
+    settings = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=config),
+        use_v2_model_runner=state_split,
+        with_hf_config=lambda *_args, **_kwargs: config,
+    )
+    model = state_worker.pooling.PoolingModel(vllm_config=settings)
+    expected = (
+        state_worker.batching.StateSplitModelState
+        if state_split
+        else state_worker.pooling.DefaultModelState
+    )
+    assert model.get_model_state_cls() is expected
+    if state_split:
+        settings.use_v2_model_runner = False
+        with pytest.raises(ValueError, match="V2 model runner"):
+            state_worker.pooling.PoolingModel(vllm_config=settings)
 
 
 @pytest.mark.parametrize("backend", ATTENTION_LAYOUTS)
 def test_state_warmup(state_worker, backend, monkeypatch):
     if backend != "flex":
-        monkeypatch.setitem(sys.modules, f"social_jev.vllm.{backend}", SimpleNamespace(attend=None))
+        monkeypatch.setitem(
+            sys.modules,
+            f"social_jev.vllm.kernels.flash_attention_{backend[-1]}",
+            SimpleNamespace(attend=None),
+        )
     config = SimpleNamespace(hf_config=SimpleNamespace(state_split_attention_backend=backend))
-    state = state_worker.StateSplitModelState(
+    state = state_worker.batching.StateSplitModelState(
         SimpleNamespace(model_config=config), SimpleNamespace(pooler=SimpleNamespace()), None, "cpu"
     )
-    assert state_worker.StateSplitBackend.get_name() == "CUSTOM"
+    assert state_worker.attention.StateSplitBackend.get_name() == "CUSTOM"
     request = SimpleNamespace(
         req_id="_warmup_0_", prompt_len=2, pooling_params=SimpleNamespace(extra_kwargs=None)
     )
@@ -81,7 +119,7 @@ def test_state_warmup(state_worker, backend, monkeypatch):
     )
     state.preprocess_state(batch)
     assert batch.positions.tolist() == [0, 1, 0, 0]
-    assert state.model.pooler.state_batch.option_end_indices.tolist() == [1]
+    assert state.model.pooler.state_split_metadata.option_positions.tolist() == [1]
 
     request.req_id = "real-passage"
     with pytest.raises(ValueError, match="requires an attention layout"):
@@ -89,13 +127,13 @@ def test_state_warmup(state_worker, backend, monkeypatch):
 
 
 def test_score_reordered_states(state_worker):
-    pooler = state_worker.ScalarPooler(
+    pooler = state_worker.pooling.ScalarPooler(
         SimpleNamespace(backbone_config=SimpleNamespace(hidden_size=1))
     )
     with torch.no_grad():
         pooler.decision_head.network[0].weight.fill_(1)
         pooler.decision_head.network[0].bias.zero_()
-    state = state_worker.StateSplitModel.get_model_state_cls()(
+    state = state_worker.batching.StateSplitModelState(
         SimpleNamespace(
             model_config=SimpleNamespace(
                 hf_config=SimpleNamespace(state_split_attention_backend="flex")
@@ -231,10 +269,8 @@ def test_scheduled_states_preserve_masks_positions_and_raw_scores(checkpoint, st
                 hf_config=SimpleNamespace(state_split_attention_backend="flex")
             )
         )
-        pooler = importlib.import_module("social_jev.vllm.pooling").ScalarPooler(
-            baseline.engine.model.config
-        )
-        state = state_worker.StateSplitModel.get_model_state_cls()(
+        pooler = state_worker.pooling.ScalarPooler(baseline.engine.model.config)
+        state = state_worker.batching.StateSplitModelState(
             config, SimpleNamespace(pooler=pooler), None, "cpu"
         )
         slots = [2, 7, 9]
@@ -257,21 +293,23 @@ def test_scheduled_states_preserve_masks_positions_and_raw_scores(checkpoint, st
         layers = [[SimpleNamespace(layer_names=["layer0", "layer1"])]]
         metadata = state.prepare_attn(batch, None, (), None, layers, None)
         layout = metadata["layer0"]
-        assert layout is metadata["layer1"] is pooler.state_batch
+        assert layout is metadata["layer1"] is pooler.state_split_metadata
         for slot in slots:
             state.remove_request(slot)
         assert not state.request_layouts
-        visible = create_mask(layout.metadata.mask_mod, 1, 1, n, n, device="cpu")
+        visible = create_mask(layout.attention_layout.mask_mod, 1, 1, n, n, device="cpu")
         # Include the full/partial/absent tile decisions in the reference comparison.
-        tile = torch.arange(n) // layout.metadata.BLOCK_SIZE[0]
-        present = layout.metadata.to_dense()[0, 0][tile[:, None], tile[None, :]].bool()
-        full_table = torch.zeros_like(layout.metadata.to_dense()[0, 0], dtype=torch.bool)
-        for row, full_count in enumerate(layout.metadata.full_kv_num_blocks[0, 0]):
-            full_table[row, layout.metadata.full_kv_indices[0, 0, row, :full_count].long()] = True
+        tile = torch.arange(n) // layout.attention_layout.BLOCK_SIZE[0]
+        present = layout.attention_layout.to_dense()[0, 0][tile[:, None], tile[None, :]].bool()
+        full_table = torch.zeros_like(layout.attention_layout.to_dense()[0, 0], dtype=torch.bool)
+        for row, full_count in enumerate(layout.attention_layout.full_kv_num_blocks[0, 0]):
+            full_table[
+                row, layout.attention_layout.full_kv_indices[0, 0, row, :full_count].long()
+            ] = True
         mask = (visible & present) | full_table[tile[:, None], tile[None, :]]
         candidates = baseline.processor.encode([passages[i] for i in schedule]).inputs
         packed_ids = torch.tensor([token for sequence in ids for token in sequence])
-        for end, expected in zip(layout.option_end_indices, candidates, strict=True):
+        for end, expected in zip(layout.option_positions, candidates, strict=True):
             allowed = mask[0, 0, end]
             assert packed_ids[allowed].tolist() == expected.ids
             assert positions[allowed].tolist() == list(range(len(expected)))
@@ -283,7 +321,7 @@ def test_scheduled_states_preserve_masks_positions_and_raw_scores(checkpoint, st
             use_cache=False,
         ).last_hidden_state[0]
         pooler.decision_head = model.decision_head
-        pooler.state_batch = layout
+        pooler.state_split_metadata = layout
         scores = pooler(hidden, None)
 
         assert [len(row) for row in scores] == [2, 5, 64]
@@ -308,10 +346,13 @@ def test_state_flex_kernel_uses_grouped_mask_on_cpu(state_worker):
         num_computed_tokens_np=[0],
     )
     sample = TokenizedSample([1] * n, [128, 131, 135, 141], ["state", "query", "option", "option"])
-    layout = state_worker.StateSplitBatch.from_requests(
-        {0: request_fields(sample)}, batch, "cpu", state_worker.flex_batch
+    layout = state_worker.batching.StateSplitMetadata.from_requests(
+        {0: request_fields(sample)},
+        batch,
+        "cpu",
+        state_worker.attention.build_flex_batch_attention_layout,
     )
-    attention = state_worker.StateSplitAttention()
+    attention = state_worker.attention.StateSplitAttention()
     attention.num_heads, attention.num_kv_heads, attention.head_size, attention.scale = (
         2,
         1,
@@ -339,7 +380,11 @@ def test_scheduled_visibility_matches_existing_attention_mask(backend, state_wor
     # Only the optional CUDA kernel import is substituted. Exercise actual CPU
     # preparation and scheduled-batch assembly, including a non-aligned second state.
     for name in ("fa3", "fa4"):
-        monkeypatch.setitem(sys.modules, f"social_jev.vllm.{name}", SimpleNamespace(attend=None))
+        monkeypatch.setitem(
+            sys.modules,
+            f"social_jev.vllm.kernels.flash_attention_{name[-1]}",
+            SimpleNamespace(attend=None),
+        )
     roles = ["state", "query", "option", "option", "query", "option", "option"]
     samples = []
     for lengths in ([138, 7, 4, 17, 133, 4, 22], [2, 4, 3, 2, 5, 6, 1]):
@@ -354,17 +399,17 @@ def test_scheduled_visibility_matches_existing_attention_mask(backend, state_wor
         query_start_loc_np=offsets,
         num_computed_tokens_np=[0, 0],
     )
-    scheduled = state_worker.StateSplitBatch.from_requests(
+    scheduled = state_worker.batching.StateSplitMetadata.from_requests(
         dict(zip(batch.req_ids, [request_fields(s, backend) for s in samples], strict=True)),
         batch,
         "cpu",
-        state_worker.BATCH_LAYOUTS[backend],
+        state_worker.attention.BATCH_ATTENTION_LAYOUTS[backend],
     )
     combined = TrainingBatch.from_samples([samples[0] + samples[1]])
     expected = create_mask(AttentionMask(combined).value.mask_mod, 1, 1, n, n, device="cpu")[0, 0]
     assert batch.positions.tolist() == combined.position_ids[0].tolist()
-    assert scheduled.option_end_indices.tolist() == combined.option_positions[:, 1].tolist()
-    meta = scheduled.metadata
+    assert scheduled.option_positions.tolist() == combined.option_positions[:, 1].tolist()
+    meta = scheduled.attention_layout
     if backend == "flex":
         actual = create_mask(meta.mask_mod, 1, 1, n, n, device="cpu")[0, 0]
     elif backend == "fa3":

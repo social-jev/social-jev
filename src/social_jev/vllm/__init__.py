@@ -27,9 +27,7 @@ def engine_settings(*, splitting_strategy="option", attention_backend="auto", **
     state_split = splitting_strategy == "state"
     settings["hf_overrides"] = {
         **(settings.get("hf_overrides") or {}),
-        "architectures": [
-            "SocialJevStateSplitPoolingModel" if state_split else "SocialJevPoolingModel"
-        ],
+        "architectures": ["SocialJevPoolingModel"],
     }
     pooler = settings.get("pooler_config") or {}
     if is_dataclass(pooler):
