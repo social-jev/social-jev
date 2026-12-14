@@ -69,8 +69,8 @@ def register():
         register_backend,
     )
 
-    if "SOCIAL_JEV_STATE" not in AttentionBackendEnum.__members__:
-        register_backend("SOCIAL_JEV_STATE", "social_jev.vllm.pooling.StateBackend")
+    # Spawned processes deserialize the backend before loading plugins.
+    register_backend(AttentionBackendEnum.CUSTOM, "social_jev.vllm.pooling.StateBackend")
     ModelRegistry.register_model("SocialJevPoolingModel", "social_jev.vllm.pooling:PoolingModel")
 
     ModelRegistry.register_model("SocialJevStatePoolingModel", "social_jev.vllm.pooling:StateModel")

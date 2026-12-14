@@ -12,7 +12,12 @@ import torch
 from torch.nn.attention.flex_attention import create_mask
 
 from social_jev import Query, Request, SocialJev
-from social_jev.attention import AttentionLayout, AttentionMask, flex_attention_layout
+from social_jev.attention import (
+    ATTENTION_LAYOUTS,
+    AttentionLayout,
+    AttentionMask,
+    flex_attention_layout,
+)
 from social_jev.data import AttentionLayoutStep, Processor, TokenizedSample, TrainingBatch
 from social_jev.vllm import engine_settings, resolve_attention_backend
 
@@ -53,6 +58,34 @@ def state_worker(monkeypatch):
     worker = importlib.import_module("social_jev.vllm.pooling")
     yield worker
     sys.modules.pop("social_jev.vllm.pooling", None)
+
+
+@pytest.mark.parametrize("backend", ATTENTION_LAYOUTS)
+def test_state_warmup(state_worker, backend, monkeypatch):
+    if backend != "flex":
+        monkeypatch.setitem(sys.modules, f"social_jev.vllm.{backend}", SimpleNamespace(attend=None))
+    config = SimpleNamespace(hf_config=SimpleNamespace(social_jev_attention_backend=backend))
+    state = state_worker.StateModelState(
+        SimpleNamespace(model_config=config), SimpleNamespace(pooler=SimpleNamespace()), None, "cpu"
+    )
+    assert state_worker.StateBackend.get_name() == "CUSTOM"
+    request = SimpleNamespace(
+        req_id="_warmup_0_", prompt_len=2, pooling_params=SimpleNamespace(extra_kwargs=None)
+    )
+    state.add_request(0, request)
+    batch = SimpleNamespace(
+        req_ids=[request.req_id],
+        query_start_loc_np=[0, 2],
+        num_computed_tokens_np=[0],
+        positions=torch.full((4,), -1, dtype=torch.long),
+    )
+    state.preprocess_state(batch)
+    assert batch.positions.tolist() == [0, 1, 0, 0]
+    assert state.model.pooler.state_batch.option_end_indices.tolist() == [1]
+
+    request.req_id = "real-passage"
+    with pytest.raises(ValueError, match="requires an attention layout"):
+        state.add_request(1, request)
 
 
 def test_score_reordered_states(state_worker):
@@ -153,7 +186,7 @@ def test_state_layout_keeps_options_independent(checkpoint):
 def request_fields(sample, backend="flex"):
     return {
         "attention_layout": AttentionLayout(sample, backend).visibility,
-        "position_ids": np.asarray(sample.position_ids, np.int32).tobytes(),
+        "position_ids": sample.position_ids.tobytes(),
         "option_positions": [end for query in sample.option_positions for end in query],
     }
 
@@ -383,9 +416,6 @@ def test_auto_attention_selection(monkeypatch, available, expected):
 @pytest.mark.parametrize("backend", ["fa4", "fa3", "flex"])
 def test_splitting_and_attention_are_independent(monkeypatch, backend):
     monkeypatch.setitem(
-        sys.modules, "vllm.plugins", SimpleNamespace(load_general_plugins=lambda: None)
-    )
-    monkeypatch.setitem(
         sys.modules,
         "vllm.vllm_flash_attn.flash_attn_interface",
         SimpleNamespace(is_fa_version_supported=lambda _version: True),
@@ -403,6 +433,7 @@ def test_splitting_and_attention_are_independent(monkeypatch, backend):
             "flash_attn_version": int(backend[-1]),
         }
     state = engine_settings(splitting_strategy="state", attention_backend=backend)
+    assert state["attention_config"]["backend"] == "CUSTOM"
     assert state["hf_overrides"]["social_jev_attention_backend"] == backend
     assert not state["enable_prefix_caching"]
     assert not state["enable_chunked_prefill"]
