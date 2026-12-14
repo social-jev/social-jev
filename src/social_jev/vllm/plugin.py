@@ -70,9 +70,5 @@ def register():
     )
 
     # Spawned processes deserialize the backend before loading plugins.
-    register_backend(AttentionBackendEnum.CUSTOM, "social_jev.vllm.pooling.StateSplitBackend")
+    register_backend(AttentionBackendEnum.CUSTOM, "social_jev.vllm.attention.StateSplitBackend")
     ModelRegistry.register_model("SocialJevPoolingModel", "social_jev.vllm.pooling:PoolingModel")
-
-    ModelRegistry.register_model(
-        "SocialJevStateSplitPoolingModel", "social_jev.vllm.pooling:StateSplitModel"
-    )
