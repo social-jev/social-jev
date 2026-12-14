@@ -2,6 +2,8 @@
 
 from dataclasses import asdict, is_dataclass
 
+from ..data import AttentionLayoutStep, TokenizedSample
+
 
 def engine_settings(**kwargs) -> dict:
     """Combine caller settings with the required classification integration."""
@@ -19,3 +21,20 @@ def engine_settings(**kwargs) -> dict:
     }
     settings["runner"] = "pooling"
     return settings
+
+
+def state_pooling_params(sample: TokenizedSample, attention_backend: str):
+    """Prepare one complete passage for the local or HTTP engine."""
+    from vllm import PoolingParams  # noqa: PLC0415  # ty: ignore[unresolved-import]
+
+    prompt = AttentionLayoutStep([sample], attention_backend).next()
+    assert prompt is not None
+    assert prompt.attention_layout is not None
+    return PoolingParams(
+        task="embed",
+        extra_kwargs={
+            "attention_layout": prompt.attention_layout.visibility,
+            "position_ids": prompt.position_ids,
+            "option_positions": [end for query in prompt.option_positions for end in query],
+        },
+    )
