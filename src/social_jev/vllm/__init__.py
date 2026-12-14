@@ -3,7 +3,8 @@
 import warnings
 from dataclasses import asdict, is_dataclass
 
-from ..data import AttentionLayoutStep, TokenizedSample
+from ..attention import AttentionLayout
+from ..data import TokenizedSample
 
 
 def resolve_attention_backend(attention_backend):  # noqa: C901 -- keep fallback order and warnings together.
@@ -79,14 +80,12 @@ def state_pooling_params(sample: TokenizedSample, attention_backend: str):
     """Prepare one complete passage for the local or HTTP engine."""
     from vllm import PoolingParams  # noqa: PLC0415  # ty: ignore[unresolved-import]
 
-    prompt = AttentionLayoutStep([sample], attention_backend).next()
-    assert prompt is not None
-    assert prompt.attention_layout is not None
+    sample.attention_layout = AttentionLayout(sample, attention_backend)
     return PoolingParams(
         task="embed",
         extra_kwargs={
-            "attention_layout": prompt.attention_layout.visibility,
-            "position_ids": prompt.position_ids.tobytes(),
-            "option_positions": [end for query in prompt.option_positions for end in query],
+            "attention_layout": sample.attention_layout.visibility,
+            "position_ids": sample.position_ids.tobytes(),
+            "option_positions": [end for query in sample.option_positions for end in query],
         },
     )

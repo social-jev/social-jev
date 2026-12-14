@@ -580,20 +580,6 @@ class SplitStep(Step[TokenizedSample]):
                 self.warned = True
 
 
-class AttentionLayoutStep(Step[TokenizedSample]):
-    """Attach the selected layout where inference runs."""
-
-    def __init__(self, samples: Iterable[TokenizedSample], attention_backend: str):
-        self.samples = iter(samples)
-        self.attention_backend = attention_backend
-
-    def next(self) -> TokenizedSample | None:
-        sample = next(self.samples, None)
-        if sample is not None:
-            sample.attention_layout = AttentionLayout(sample, self.attention_backend)
-        return sample
-
-
 class PackAndPadStep(Step[TokenizedSample]):
     """Pack samples into open buckets and optionally pad emitted rows to seq_len."""
 
