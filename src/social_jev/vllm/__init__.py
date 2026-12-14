@@ -2,8 +2,6 @@
 
 from dataclasses import asdict, is_dataclass
 
-import numpy as np
-
 from ..data import AttentionLayoutStep, TokenizedSample
 
 
@@ -36,7 +34,7 @@ def state_pooling_params(sample: TokenizedSample, attention_backend: str):
         task="embed",
         extra_kwargs={
             "attention_layout": prompt.attention_layout.visibility,
-            "position_ids": np.asarray(prompt.position_ids, dtype=np.int32).tobytes(),
+            "position_ids": prompt.position_ids.tobytes(),
             "option_positions": [end for query in prompt.option_positions for end in query],
         },
     )

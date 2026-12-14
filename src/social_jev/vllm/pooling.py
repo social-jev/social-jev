@@ -53,7 +53,7 @@ class ScalarPooler(Pooler):
             indices = pooling_metadata.get_pooling_cursor().last_token_indices_gpu
         else:
             indices = batch.option_end_indices
-        hidden = hidden_states.index_select(0, indices)
+        hidden = hidden_states[indices]
         dtype = next(self.decision_head.parameters()).dtype
         scores = self.decision_head(hidden.to(dtype)).float()
         return list(scores.split(1 if batch is None else batch.option_counts))
@@ -120,7 +120,9 @@ class StateBatch:
         ):
             message = "State splitting requires a complete, uncached prefill."
             raise ValueError(message)
-        batch.positions[: offsets[-1]].copy_(torch.from_numpy(np.concatenate(positions)))
+        positions_on_device = torch.from_numpy(np.concatenate(positions)).to(device)
+        batch.positions.zero_()
+        batch.positions[: offsets[-1]].copy_(positions_on_device)
         ends = [prompt["option_positions"] for prompt in prompts]
         counts = list(map(len, ends))
         rows = np.repeat(offsets[:-1], counts) + np.concatenate(ends)
