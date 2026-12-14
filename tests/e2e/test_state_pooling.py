@@ -60,7 +60,7 @@ def test_score_reordered_states(state_worker):
     with torch.no_grad():
         pooler.decision_head.network[0].weight.fill_(1)
         pooler.decision_head.network[0].bias.zero_()
-    state = state_worker.StateModel.get_model_state_cls()(
+    state = state_worker.StateSplitModel.get_model_state_cls()(
         SimpleNamespace(model_config=None), SimpleNamespace(pooler=pooler), None, "cpu"
     )
     for index, ends in enumerate(([2, 3, 4], [2, 3])):
@@ -102,8 +102,11 @@ def test_local_state_pooling_transport(monkeypatch):
     monkeypatch.delitem(sys.modules, "social_jev.vllm.offline", raising=False)
     offline = importlib.import_module("social_jev.vllm.offline")
 
+    submitted_params = []
+
     class Engine:
         async def encode(self, prompt, params, request_id):
+            submitted_params.append(params)
             assert request_id
             assert (
                 params.extra_kwargs["position_ids"] == np.asarray([0, 1, 2, 2], np.int32).tobytes()
@@ -116,11 +119,15 @@ def test_local_state_pooling_transport(monkeypatch):
     engine = offline.VllmEngine.__new__(offline.VllmEngine)
     engine.request_ids = count()
     engine.engine = Engine()
+    engine.splitting_strategy = "state"
+    engine.pooling_params = SimpleNamespace(task="embed")
     prompts = [
         TokenizedSample([1, 2, 3, 4], [0, 1, 2, 3], ["state", "query", "option", "option"])
     ] * 2
     engine.attention_backend = "flex"
     assert asyncio.run(engine.submit_prompts(prompts)) == [3, 4, 3, 4]
+    assert submitted_params[0] is not submitted_params[1]
+    assert not hasattr(engine.pooling_params, "extra_kwargs")
 
 
 def test_state_layout_keeps_options_independent(checkpoint):
