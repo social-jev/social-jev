@@ -62,7 +62,9 @@ class StateSplitModelState(DefaultModelState):
         super().add_request(req_index, new_req_data)
         layout = new_req_data.pooling_params.extra_kwargs
         if layout is None:
-            # vLLM 0.33 sends its own causal prompts during kernel warmup.
+            # vLLM generates its own warmup requests without attention layouts.
+            # Treat these as ordinary causal sequences, but reject missing layouts
+            # on real requests to preserve independence between options.
             if not new_req_data.req_id.startswith("_warmup_"):
                 message = "State splitting requires an attention layout for every passage."
                 raise ValueError(message)

@@ -144,7 +144,9 @@ class StateSplitAttention(FlexAttentionImpl):
 
 
 class StateSplitMetadataBuilder(FlexAttentionMetadataBuilder):
-    # The per-forward mask changes. Only the surrounding backbone can replay a graph.
+    # Even batches of identical length can require different attention
+    # masks and lookup table sizes. Our attention implementation cannot
+    # safely replay a CUDA graph across these batches.
     _cudagraph_support = AttentionCGSupport.NEVER
 
 
