@@ -70,7 +70,7 @@ def test_score_reordered_states(state_worker):
         )
         fields = {
             "attention_layout": AttentionLayout(sample, "flex").visibility,
-            "position_ids": [0, 1] + [2] * len(ends),
+            "position_ids": np.asarray([0, 1] + [2] * len(ends), np.int32).tobytes(),
             "option_positions": ends,
         }
         state.add_request(
@@ -106,6 +106,9 @@ def test_local_state_pooling_transport(monkeypatch):
     class Engine:
         async def encode(self, prompt, params, request_id):
             assert request_id
+            assert (
+                params.extra_kwargs["position_ids"] == np.asarray([0, 1, 2, 2], np.int32).tobytes()
+            )
             scores = [
                 prompt["prompt_token_ids"][end] for end in params.extra_kwargs["option_positions"]
             ]
@@ -142,7 +145,7 @@ def test_state_layout_keeps_options_independent(checkpoint):
 def request_fields(sample, backend="flex"):
     return {
         "attention_layout": AttentionLayout(sample, backend).visibility,
-        "position_ids": sample.position_ids,
+        "position_ids": np.asarray(sample.position_ids, np.int32).tobytes(),
         "option_positions": [end for query in sample.option_positions for end in query],
     }
 
