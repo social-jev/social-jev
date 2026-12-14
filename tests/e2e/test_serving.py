@@ -171,7 +171,7 @@ def test_http_and_local_state_inputs_match(monkeypatch, backend):
     registration = entry_points(group="vllm.io_processor_plugins", name="social_jev")["social_jev"]
     module, name = registration.load()().rsplit(".", 1)
     config = SimpleNamespace(
-        hf_config=SimpleNamespace(social_jev_attention_backend=backend), max_model_len=256
+        hf_config=SimpleNamespace(state_split_attention_backend=backend), max_model_len=256
     )
     plugin = getattr(importlib.import_module(module), name)(
         SimpleNamespace(model_config=config), None
@@ -207,6 +207,7 @@ def test_http_and_local_state_inputs_match(monkeypatch, backend):
 
     async def run():
         client = server.Server.__new__(server.Server)
+        client.splitting_strategy = "state"
         async with httpx.AsyncClient(
             transport=httpx.MockTransport(pooling), base_url="http://localhost"
         ) as client.client:

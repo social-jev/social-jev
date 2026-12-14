@@ -26,10 +26,12 @@ class VllmEngine:
         >>> engine.stop()  # doctest: +SKIP
     """
 
-    def __init__(self, model, **kwargs):
-        settings = engine_settings(**kwargs)
-        self.attention_backend = settings["hf_overrides"].get("social_jev_attention_backend")
+    def __init__(self, model, *, splitting_strategy="option", **kwargs):
+        self.splitting_strategy = splitting_strategy
+        settings = engine_settings(splitting_strategy=splitting_strategy, **kwargs)
+        self.attention_backend = settings["hf_overrides"].get("state_split_attention_backend")
         settings["pooler_config"] = PoolerConfig(**settings["pooler_config"])
+        self.pooling_params = PoolingParams(task="embed")
         self.request_ids = count()
         self.engine = None
         self.loop = asyncio.new_event_loop()
@@ -44,17 +46,14 @@ class VllmEngine:
     async def start(self, model, settings):
         self.engine = AsyncLLM.from_engine_args(AsyncEngineArgs(model=str(model), **settings))
 
-    async def submit_prompt(self, prompt: list[int] | TokenizedSample) -> list[float]:
-        if isinstance(prompt, TokenizedSample):
-            ids = prompt.ids
-            params = state_pooling_params(prompt, self.attention_backend)
-        else:
-            ids = prompt
-            params = PoolingParams(task="embed")
+    async def submit_prompt(self, sample: TokenizedSample) -> list[float]:
+        params = self.pooling_params
+        if self.splitting_strategy == "state":
+            params = state_pooling_params(sample, self.attention_backend)
         assert self.engine is not None
         output = None
         async for result in self.engine.encode(
-            {"prompt_token_ids": ids},
+            {"prompt_token_ids": sample.ids},
             params,
             request_id=str(next(self.request_ids)),
         ):
@@ -63,16 +62,16 @@ class VllmEngine:
         assert output.finished
         return output.outputs.data.reshape(-1).tolist()
 
-    async def submit_prompts(self, inputs: list[list[int]] | list[TokenizedSample]) -> list[float]:
+    async def submit_prompts(self, inputs: list[TokenizedSample]) -> list[float]:
         async with asyncio.TaskGroup() as group:
-            tasks = [group.create_task(self.submit_prompt(prompt)) for prompt in inputs]
+            tasks = [group.create_task(self.submit_prompt(sample)) for sample in inputs]
         return [score for task in tasks for score in task.result()]
 
-    def process(self, inputs: list[list[int]] | list[TokenizedSample]) -> list[float]:
+    def process(self, inputs: list[TokenizedSample]) -> list[float]:
         """Process token sequences synchronously and return scalar scores in input order."""
         return asyncio.run_coroutine_threadsafe(self.submit_prompts(inputs), self.loop).result()
 
-    async def aprocess(self, inputs: list[list[int]] | list[TokenizedSample]) -> list[float]:
+    async def aprocess(self, inputs: list[TokenizedSample]) -> list[float]:
         """Process token sequences asynchronously and return scalar scores in input order."""
         future = asyncio.run_coroutine_threadsafe(self.submit_prompts(inputs), self.loop)
         return await asyncio.wrap_future(future)

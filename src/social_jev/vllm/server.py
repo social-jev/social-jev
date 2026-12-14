@@ -44,7 +44,8 @@ class Server:
         >>> server.stop()  # doctest: +SKIP
     """
 
-    def __init__(self, model, **kwargs):
+    def __init__(self, model, *, splitting_strategy="option", **kwargs):
+        self.splitting_strategy = splitting_strategy
         if importlib.util.find_spec("vllm") is None:
             message = 'Install the optional backend with uv pip install "social-jev[vllm]" on Linux'
             raise ImportError(message)
@@ -55,8 +56,8 @@ class Server:
             FlexibleArgumentParser,
         )
 
-        settings = engine_settings(**kwargs)
-        if kwargs.get("splitting_strategy") == "state":
+        settings = engine_settings(splitting_strategy=splitting_strategy, **kwargs)
+        if self.splitting_strategy == "state":
             settings["io_processor_plugin"] = "social_jev"
         settings["served_model_name"] = "social-jev"
         arguments = [str(model), *cli_arguments(settings)]
@@ -122,14 +123,11 @@ class Server:
         response.raise_for_status()
         return response.json()["data"]
 
-    async def submit_prompts(self, inputs: list[list[int]] | list[TokenizedSample]) -> list[float]:
+    async def submit_prompts(self, inputs: list[TokenizedSample]) -> list[float]:
         # vLLM assigns one set of pooling parameters to each HTTP request.
-        if inputs and isinstance(inputs[0], TokenizedSample):
+        if self.splitting_strategy == "state":
             async with asyncio.TaskGroup() as group:
-                tasks = []
-                for sample in inputs:
-                    assert isinstance(sample, TokenizedSample)
-                    tasks.append(group.create_task(self.submit_state(sample)))
+                tasks = [group.create_task(self.submit_state(sample)) for sample in inputs]
             return [score for task in tasks for score in task.result()]
 
         assert self.client is not None
@@ -138,20 +136,20 @@ class Server:
             json={
                 "model": "social-jev",
                 "task": "embed",
-                "input": inputs,
+                "input": [sample.ids for sample in inputs],
             },
         )
         response.raise_for_status()
         entries = sorted(response.json()["data"], key=lambda entry: entry["index"])
         return [entry["data"][0] for entry in entries]
 
-    def process(self, inputs: list[list[int]] | list[TokenizedSample]) -> list[float]:
+    def process(self, inputs: list[TokenizedSample]) -> list[float]:
         """Process token sequences synchronously and return scalar scores in input order."""
         if not inputs:
             return []
         return asyncio.run_coroutine_threadsafe(self.submit_prompts(inputs), self.loop).result()
 
-    async def aprocess(self, inputs: list[list[int]] | list[TokenizedSample]) -> list[float]:
+    async def aprocess(self, inputs: list[TokenizedSample]) -> list[float]:
         """Process token sequences asynchronously and return scalar scores in input order."""
         if not inputs:
             return []

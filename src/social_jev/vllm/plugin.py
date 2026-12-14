@@ -13,16 +13,16 @@ from . import state_pooling_params
 
 def register_io_processor():
     """Expose state prompts through vLLM's existing /pooling endpoint."""
-    return "social_jev.vllm.plugin.StateIOProcessor"
+    return "social_jev.vllm.plugin.StateSplitIOProcessor"
 
 
-class StateIOProcessor(IOProcessor):
+class StateSplitIOProcessor(IOProcessor):
     """Translate one HTTP state into the same inputs used by local inference."""
 
     def __init__(self, vllm_config, renderer):
         super().__init__(vllm_config, renderer)
         config = vllm_config.model_config
-        self.backend = config.hf_config.social_jev_attention_backend
+        self.backend = config.hf_config.state_split_attention_backend
         self.max_length = config.max_model_len
         # vLLM calls pre_process and merge_pooling_params separately within one request.
         self.pending = ContextVar("state_pooling_params")
@@ -70,7 +70,9 @@ def register():
     )
 
     # Spawned processes deserialize the backend before loading plugins.
-    register_backend(AttentionBackendEnum.CUSTOM, "social_jev.vllm.pooling.StateBackend")
+    register_backend(AttentionBackendEnum.CUSTOM, "social_jev.vllm.pooling.StateSplitBackend")
     ModelRegistry.register_model("SocialJevPoolingModel", "social_jev.vllm.pooling:PoolingModel")
 
-    ModelRegistry.register_model("SocialJevStatePoolingModel", "social_jev.vllm.pooling:StateModel")
+    ModelRegistry.register_model(
+        "SocialJevStateSplitPoolingModel", "social_jev.vllm.pooling:StateSplitModel"
+    )

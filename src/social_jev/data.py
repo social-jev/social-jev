@@ -338,8 +338,8 @@ class TrainingBatch:
 class Encoded:
     """Candidate inputs and their document/question output grouping."""
 
-    inputs: list[list[int]] | list[TokenizedSample]
-    """Unpadded candidate sequences in document, question, and option order."""
+    inputs: list[TokenizedSample]
+    """Unpadded prompts in submission order, one per option or state."""
     requests: list[Request]
     """Original requests used to reconstruct nested results."""
 
@@ -697,13 +697,7 @@ class Processor:
         formatted = FormatStep(items)
         tokenized = TokenizeStep(formatted, self.tokenizer, batch_size=64, cache_messages=True)
         split = SplitStep(tokenized, split_on=self.splitting_strategy)
-        if self.splitting_strategy == "state":
-            # Build layouts next to vLLM so HTTP only carries IDs, boundaries and roles.
-            return Encoded(list(iter(split.next, None)), items)
-        inputs = []
-        while (sample := split.next()) is not None:
-            inputs.append(sample.ids)
-        return Encoded(inputs, items)
+        return Encoded(list(iter(split.next, None)), items)
 
     @staticmethod
     def decode(scores: list[float], encoded: Encoded) -> list[list[QueryResult]]:
