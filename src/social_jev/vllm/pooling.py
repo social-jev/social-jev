@@ -109,7 +109,7 @@ class StateBatch:
         prompts = [request_layouts[request_id] for request_id in batch.req_ids]
         offsets = np.asarray(batch.query_start_loc_np[: len(prompts) + 1])
         lengths = np.diff(offsets)
-        positions = [prompt["position_ids"] for prompt in prompts]
+        positions = [np.frombuffer(prompt["position_ids"], np.int32) for prompt in prompts]
         if any(batch.num_computed_tokens_np[: len(prompts)]) or not np.array_equal(
             lengths, list(map(len, positions))
         ):
