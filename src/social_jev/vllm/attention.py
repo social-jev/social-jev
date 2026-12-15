@@ -202,10 +202,10 @@ def build_fa4_batch_attention_layout(layouts, lengths, device):
     ]
     blocks.extend([cumulative_lengths(counts), cumulative_lengths(counts**2)])
     metadata = {
-        "cu": torch.from_numpy(cumulative_lengths(lengths)).to(device),
-        "maximum": max(lengths),
-        "sparse": [torch.from_numpy(array).to(device) for array in blocks],
-        "boundaries": [torch.from_numpy(col.copy()).to(device) for col in bounds.T],
+        "cu_seqlens": torch.from_numpy(cumulative_lengths(lengths)).to(device),
+        "max_seqlen": max(lengths),
+        "block_tables": [torch.from_numpy(array).to(device) for array in blocks],
+        "boundaries": [torch.from_numpy(column.copy()).to(device) for column in bounds.T],
     }
     return metadata, attend
 
