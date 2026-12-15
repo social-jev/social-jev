@@ -461,15 +461,19 @@ def test_scheduled_visibility_matches_existing_attention_mask(backend, state_wor
         actual = create_mask(meta.mask_mod, 1, 1, n, n, device="cpu")[0, 0]
     elif backend == "fa3":
         actual = torch.zeros_like(expected)
-        for start, end in pairwise(meta["messages"]):
+        for start, end in pairwise(meta["message_cu_seqlens"]):
             actual[start:end, start:end] = torch.ones(
                 end - start, end - start, dtype=torch.bool
             ).tril()
         for name in ("state", "query"):
             group = meta[name]
-            for i in range(len(group["cq"]) - 1):
-                rows = group["qi"][group["cq"][i] : group["cq"][i + 1]]
-                columns = group["ki"][group["ck"][i] : group["ck"][i + 1]]
+            for i in range(len(group["cu_seqlens_q"]) - 1):
+                rows = group["query_indices"][
+                    group["cu_seqlens_q"][i] : group["cu_seqlens_q"][i + 1]
+                ]
+                columns = group["key_indices"][
+                    group["cu_seqlens_k"][i] : group["cu_seqlens_k"][i + 1]
+                ]
                 actual[rows[:, None], columns] = True
     else:
         actual = torch.zeros_like(expected)

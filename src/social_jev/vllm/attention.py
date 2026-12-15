@@ -219,30 +219,35 @@ def build_fa3_batch_attention_layout(layouts, lengths, device):
     def cumulative(parts):
         return cumulative_lengths(np.concatenate([np.diff(part) for part in parts]))
 
-    messages = cumulative([np.frombuffer(layout["messages"], np.int32) for layout in layouts])
-    metadata = {"messages": tensor(messages), "max_message": int(np.diff(messages).max())}
+    message_cu_seqlens = cumulative(
+        [np.frombuffer(layout["message_cu_seqlens"], np.int32) for layout in layouts]
+    )
+    metadata = {
+        "message_cu_seqlens": tensor(message_cu_seqlens),
+        "max_message_seqlen": int(np.diff(message_cu_seqlens).max()),
+    }
     offsets = cumulative_lengths(lengths)[:-1]
     for name in ("state", "query"):
         groups = [[np.frombuffer(col, np.int32) for col in layout[name]] for layout in layouts]
         queries, query_lengths, keys, key_lengths, mappings = zip(*groups, strict=True)
-        cq, ck = cumulative(query_lengths), cumulative(key_lengths)
+        cu_seqlens_q, cu_seqlens_k = cumulative(query_lengths), cumulative(key_lengths)
         query_offsets = cumulative_lengths([len(q) for q in queries])[:-1]
         metadata[name] = {
-            "qi": tensor(
+            "query_indices": tensor(
                 np.concatenate(
                     [q.astype(np.int64) + off for q, off in zip(queries, offsets, strict=True)]
                 )
             ),
-            "ki": tensor(
+            "key_indices": tensor(
                 np.concatenate(
                     [k.astype(np.int64) + off for k, off in zip(keys, offsets, strict=True)]
                 )
             ),
-            "cq": tensor(cq),
-            "ck": tensor(ck),
-            "maxq": int(np.diff(cq).max(initial=0)),
-            "maxk": int(np.diff(ck).max(initial=0)),
-            "map": tensor(
+            "cu_seqlens_q": tensor(cu_seqlens_q),
+            "cu_seqlens_k": tensor(cu_seqlens_k),
+            "max_seqlen_q": int(np.diff(cu_seqlens_q).max(initial=0)),
+            "max_seqlen_k": int(np.diff(cu_seqlens_k).max(initial=0)),
+            "output_indices": tensor(
                 np.concatenate(
                     [
                         np.where(m >= 0, m + off, -1)

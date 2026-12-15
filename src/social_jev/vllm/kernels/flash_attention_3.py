@@ -14,22 +14,23 @@ from vllm.v1.attention.backends.fa_utils import (  # ty: ignore[unresolved-impor
 
 @triton.jit
 def merge_kernel(  # noqa: PLR0913, PLR0917 -- Triton kernel tensor inputs and strides.
-    own,
-    own_lse,
-    state,
-    state_lse,
-    query,
-    query_lse,
-    state_map,
-    query_map,
+    message_output,
+    # LSE means log-sum-exp. It records the log of the softmax denominator for each token and head.
+    message_lse_ptr,
+    state_output,
+    state_lse_ptr,
+    query_output,
+    query_lse_ptr,
+    state_output_indices,
+    query_output_indices,
     output,
     num_tokens,
     head_dim: tl.constexpr,
-    own_stride,
+    message_stride,
     state_stride,
     query_stride,
     output_stride,
-    own_lse_stride,
+    message_lse_stride,
     state_lse_stride,
     query_lse_stride,
     block_size: tl.constexpr,
@@ -37,47 +38,59 @@ def merge_kernel(  # noqa: PLR0913, PLR0917 -- Triton kernel tensor inputs and s
     row = tl.program_id(0) * 16 + tl.arange(0, 16)
     head = tl.program_id(1)
     d = tl.arange(0, block_size)
-    si = tl.load(state_map + row, row < num_tokens, other=-1)
-    qi = tl.load(query_map + row, row < num_tokens, other=-1)
-    a = tl.load(
-        own_lse + head * own_lse_stride[0] + row * own_lse_stride[1], row < num_tokens, other=0
+    state_idx = tl.load(state_output_indices + row, row < num_tokens, other=-1)
+    query_idx = tl.load(query_output_indices + row, row < num_tokens, other=-1)
+    message_lse = tl.load(
+        message_lse_ptr + head * message_lse_stride[0] + row * message_lse_stride[1],
+        row < num_tokens,
+        other=0,
     )
-    b = tl.load(
-        state_lse + head * state_lse_stride[0] + si * state_lse_stride[1],
-        (row < num_tokens) & (si >= 0),
+    state_lse = tl.load(
+        state_lse_ptr + head * state_lse_stride[0] + state_idx * state_lse_stride[1],
+        (row < num_tokens) & (state_idx >= 0),
         other=-float("inf"),
     )
-    c = tl.load(
-        query_lse + head * query_lse_stride[0] + qi * query_lse_stride[1],
-        (row < num_tokens) & (qi >= 0),
+    query_lse = tl.load(
+        query_lse_ptr + head * query_lse_stride[0] + query_idx * query_lse_stride[1],
+        (row < num_tokens) & (query_idx >= 0),
         other=-float("inf"),
     )
-    maximum = tl.maximum(a, tl.maximum(b, c))
-    wa = tl.exp(a - maximum)
-    wb = tl.exp(b - maximum)
-    wc = tl.exp(c - maximum)
-    av = tl.load(
-        own + row[:, None] * own_stride[0] + head * own_stride[1] + d[None, :] * own_stride[2],
+    # FA3 normalizes attention separately within each group of tokens.
+    # These weights combine the groups as if FA3 had normalized attention
+    # over all visible tokens together.
+    max_lse = tl.maximum(message_lse, tl.maximum(state_lse, query_lse))
+    message_weight = tl.exp(message_lse - max_lse)
+    state_weight = tl.exp(state_lse - max_lse)
+    query_weight = tl.exp(query_lse - max_lse)
+    message_values = tl.load(
+        message_output
+        + row[:, None] * message_stride[0]
+        + head * message_stride[1]
+        + d[None, :] * message_stride[2],
         (row[:, None] < num_tokens) & (d[None, :] < head_dim),
         other=0,
     ).to(tl.float32)
-    bv = tl.load(
-        state
-        + si[:, None] * state_stride[0]
+    state_values = tl.load(
+        state_output
+        + state_idx[:, None] * state_stride[0]
         + head * state_stride[1]
         + d[None, :] * state_stride[2],
-        (row[:, None] < num_tokens) & (si[:, None] >= 0) & (d[None, :] < head_dim),
+        (row[:, None] < num_tokens) & (state_idx[:, None] >= 0) & (d[None, :] < head_dim),
         other=0,
     ).to(tl.float32)
-    cv = tl.load(
-        query
-        + qi[:, None] * query_stride[0]
+    query_values = tl.load(
+        query_output
+        + query_idx[:, None] * query_stride[0]
         + head * query_stride[1]
         + d[None, :] * query_stride[2],
-        (row[:, None] < num_tokens) & (qi[:, None] >= 0) & (d[None, :] < head_dim),
+        (row[:, None] < num_tokens) & (query_idx[:, None] >= 0) & (d[None, :] < head_dim),
         other=0,
     ).to(tl.float32)
-    result = (av * wa[:, None] + bv * wb[:, None] + cv * wc[:, None]) / (wa + wb + wc)[:, None]
+    result = (
+        message_values * message_weight[:, None]
+        + state_values * state_weight[:, None]
+        + query_values * query_weight[:, None]
+    ) / (message_weight + state_weight + query_weight)[:, None]
     tl.store(
         output
         + row[:, None] * output_stride[0]
@@ -88,67 +101,74 @@ def merge_kernel(  # noqa: PLR0913, PLR0917 -- Triton kernel tensor inputs and s
     )
 
 
-def attend(q, k, v, meta, scale=None):
-    def flash(q, k, v, cq, ck, mq, mk, causal):  # noqa: PLR0913, PLR0917
+def attend(q, k, v, metadata, scale=None):
+    def flash(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, causal):  # noqa: PLR0913, PLR0917
         return flash_attn_varlen_func(
             q,
             k,
             v,
-            cu_seqlens_q=cq,
-            cu_seqlens_k=ck,
-            max_seqlen_q=mq,
-            max_seqlen_k=mk,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_k,
             causal=causal,
             softmax_scale=scale,
             return_softmax_lse=True,
             fa_version=3,
         )
 
-    own, la = flash(
-        q, k, v, meta["messages"], meta["messages"], meta["max_message"], meta["max_message"], True
+    message_output, message_lse = flash(
+        q,
+        k,
+        v,
+        metadata["message_cu_seqlens"],
+        metadata["message_cu_seqlens"],
+        metadata["max_message_seqlen"],
+        metadata["max_message_seqlen"],
+        True,
     )
-    if not meta["state"]["maxq"]:
-        return own
+    if not metadata["state"]["max_seqlen_q"]:
+        return message_output
     outputs = []
     for name in ("state", "query"):
-        g = meta[name]
+        group = metadata[name]
         outputs.append(
             flash(
-                q.index_select(0, g["qi"]),
-                k.index_select(0, g["ki"]),
-                v.index_select(0, g["ki"]),
-                g["cq"],
-                g["ck"],
-                g["maxq"],
-                g["maxk"],
+                q.index_select(0, group["query_indices"]),
+                k.index_select(0, group["key_indices"]),
+                v.index_select(0, group["key_indices"]),
+                group["cu_seqlens_q"],
+                group["cu_seqlens_k"],
+                group["max_seqlen_q"],
+                group["max_seqlen_k"],
                 False,
             )
         )
-    (state, lb), (query, lc) = outputs
+    (state_output, state_lse), (query_output, query_lse) = outputs
     out = torch.empty_like(q)
     n, h, d = q.shape
     # With Triton 3.8, ty misreads the signatures of cdiv and next_power_of_2.
     # It also checks num_warps against the kernel parameters, although Triton
     # consumes that option when it launches the kernel.
     merge_kernel[(triton.cdiv(n, 16), h)](  # ty: ignore[invalid-argument-type]
-        own,
-        la,
-        state,
-        lb,
-        query,
-        lc,
-        meta["state"]["map"],
-        meta["query"]["map"],
+        message_output,
+        message_lse,
+        state_output,
+        state_lse,
+        query_output,
+        query_lse,
+        metadata["state"]["output_indices"],
+        metadata["query"]["output_indices"],
         out,
         n,
         d,
-        own.stride(),
-        state.stride(),
-        query.stride(),
+        message_output.stride(),
+        state_output.stride(),
+        query_output.stride(),
         out.stride(),
-        la.stride(),
-        lb.stride(),
-        lc.stride(),
+        message_lse.stride(),
+        state_lse.stride(),
+        query_lse.stride(),
         triton.next_power_of_2(d),  # ty: ignore[invalid-argument-type]
         num_warps=4,  # ty: ignore[unknown-argument]
     )
