@@ -1,5 +1,7 @@
-# Without Triton, only the import ignores apply. With Triton installed, only
-# the launch ignores are needed for Triton itself.
+# Triton is an optional dependency. When it is absent, ty cannot
+# resolve its imports. When it is installed, ty incorrectly reports
+# errors in the kernel launch instead. Consequently, some of the
+# ignore comments below are always unused.
 # ty: ignore[unused-ignore-comment]
 
 """Disjoint ancestor/self attention using installed FA3, without repeated ancestor KV."""
