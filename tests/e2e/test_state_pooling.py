@@ -477,7 +477,7 @@ def test_scheduled_visibility_matches_existing_attention_mask(backend, state_wor
                 actual[rows[:, None], columns] = True
     else:
         actual = torch.zeros_like(expected)
-        partial_counts, partial, full_counts, full, row_offsets, tile_offsets = meta["sparse"]
+        partial_counts, partial, full_counts, full, row_offsets, tile_offsets = meta["block_tables"]
         state, state_end, question, question_end, own = meta["boundaries"]
         keys = torch.arange(n)[None]
         visible = (keys <= torch.arange(n)[:, None]) & (
