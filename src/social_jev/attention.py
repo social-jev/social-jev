@@ -93,7 +93,9 @@ def fa3_attention_layout(boundaries, roles):  # noqa: C901 -- index disjoint sta
         groups["query"].append((query_end, length, query_start, query_end))
     if state_end < length:
         groups["state"].append((state_end, length, 0, state_end))
-    layout["messages"] = np.asarray([0, *(end + 1 for end in boundaries)], np.int32).tobytes()
+    layout["message_cu_seqlens"] = np.asarray(
+        [0, *(end + 1 for end in boundaries)], np.int32
+    ).tobytes()
     for name, regions in groups.items():
         indices = []
         for col in (0, 2):
