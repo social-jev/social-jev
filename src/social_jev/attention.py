@@ -86,30 +86,45 @@ def fa4_attention_layout(boundaries, roles):
     return layout
 
 
-def attention_tiles(bounds, width=128):
-    n = len(bounds)
-    count = (n + width - 1) // width
-    left = np.arange(count) * width
-    right = left + width
-    partial_counts, full_counts = np.zeros((2, count), np.int32)
-    partial_ids, full_ids = np.zeros((2, count, count), np.int32)
-    for row, first in enumerate(range(0, n, width)):
-        last = min(first + width, n)
-        origins = bounds[first:last, 4]
-        starts = np.r_[first, first + 1 + np.flatnonzero(origins[1:] != origins[:-1])]
-        stops = np.r_[starts[1:], last]
-        state, end, question, qend, own = bounds[starts].T[:, :, None]
+def attention_tiles(bounds, block_size=128):
+    num_tokens = len(bounds)
+    num_blocks = (num_tokens + block_size - 1) // block_size
+    key_block_starts = np.arange(num_blocks) * block_size
+    key_block_ends = key_block_starts + block_size
+    partial_counts, full_counts = np.zeros((2, num_blocks), np.int32)
+    partial_ids, full_ids = np.zeros((2, num_blocks, num_blocks), np.int32)
+    for row, block_start in enumerate(range(0, num_tokens, block_size)):
+        block_end = min(block_start + block_size, num_tokens)
+        message_starts = bounds[block_start:block_end, 4]
+        segment_starts = np.r_[
+            block_start, block_start + 1 + np.flatnonzero(message_starts[1:] != message_starts[:-1])
+        ]
+        segment_ends = np.r_[segment_starts[1:], block_end]
+        state_start, state_end, query_start, query_end, message_start = bounds[segment_starts].T[
+            :, :, None
+        ]
 
-        def overlap(a, b):
-            return np.maximum(0, np.minimum(right, b) - np.maximum(left, a))
+        def count_overlapping_tokens(a, b):
+            return np.maximum(0, np.minimum(key_block_ends, b) - np.maximum(key_block_starts, a))
 
-        ancestors = (own != state) * overlap(state, end)
-        ancestors += ((question != own) & (question >= end)) * overlap(question, qend)
-        visible = (ancestors + overlap(own, stops[:, None]) > 0).any(axis=0)
-        full = (ancestors + overlap(own, starts[:, None] + 1) == width).all(axis=0)
+        visible_prefix_tokens = (message_start != state_start) * count_overlapping_tokens(
+            state_start, state_end
+        )
+        visible_prefix_tokens += (
+            (query_start != message_start) & (query_start >= state_end)
+        ) * count_overlapping_tokens(query_start, query_end)
+        potentially_visible_blocks = (
+            visible_prefix_tokens + count_overlapping_tokens(message_start, segment_ends[:, None])
+            > 0
+        ).any(axis=0)
+        fully_visible_blocks = (
+            visible_prefix_tokens
+            + count_overlapping_tokens(message_start, segment_starts[:, None] + 1)
+            == block_size
+        ).all(axis=0)
         for mask, counts, indices in (
-            (full, full_counts, full_ids),
-            (visible & ~full, partial_counts, partial_ids),
+            (fully_visible_blocks, full_counts, full_ids),
+            (potentially_visible_blocks & ~fully_visible_blocks, partial_counts, partial_ids),
         ):
             selected = np.flatnonzero(mask)
             counts[row] = len(selected)
