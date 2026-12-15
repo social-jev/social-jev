@@ -10,7 +10,7 @@ from vllm.v1.worker.gpu.model_states.default import (  # ty: ignore[unresolved-i
 )
 
 from ..attention import ATTENTION_LAYOUTS
-from .attention import build_flex_batch_attention_layout
+from .attention import BATCH_ATTENTION_LAYOUTS
 
 
 @dataclass
@@ -53,7 +53,9 @@ class StateSplitModelState(DefaultModelState):
     def __init__(self, vllm_config, model, encoder_cache, device):
         super().__init__(vllm_config, model, encoder_cache, device)
         self.request_layouts = {}
-        self.build_batch_attention_layout = build_flex_batch_attention_layout
+        self.build_batch_attention_layout = BATCH_ATTENTION_LAYOUTS[
+            self.model_config.hf_config.state_split_attention_backend
+        ]
         self.scheduled_input = None
 
     def add_request(self, req_index, new_req_data):

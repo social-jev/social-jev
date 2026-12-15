@@ -189,3 +189,28 @@ class StateSplitBackend(FlexAttentionBackend):
     @staticmethod
     def get_impl_cls():
         return StateSplitAttention
+
+
+def build_fa4_batch_attention_layout(layouts, lengths, device):
+    from .kernels.flash_attention_4 import attend  # noqa: PLC0415 -- optional GPU kernel.
+
+    bounds = batch_bounds(layouts, lengths)
+    counts = (np.asarray(lengths) + BLOCK_SIZE - 1) // BLOCK_SIZE
+    blocks = [
+        np.concatenate([np.frombuffer(layout["tiles"][i], np.int32) for layout in layouts])[None]
+        for i in range(4)
+    ]
+    blocks.extend([cumulative_lengths(counts), cumulative_lengths(counts**2)])
+    metadata = {
+        "cu_seqlens": torch.from_numpy(cumulative_lengths(lengths)).to(device),
+        "max_seqlen": max(lengths),
+        "block_tables": [torch.from_numpy(array).to(device) for array in blocks],
+        "boundaries": [torch.from_numpy(column.copy()).to(device) for column in bounds.T],
+    }
+    return metadata, attend
+
+
+BATCH_ATTENTION_LAYOUTS = {
+    "flex": build_flex_batch_attention_layout,
+    "fa4": build_fa4_batch_attention_layout,
+}

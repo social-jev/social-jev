@@ -19,7 +19,7 @@ compute = [
     "uvicorn",
     "httpx",
 ]
-vllm = ["vllm==0.33.0", "httpx"]
+vllm = ["vllm==0.33.0", "httpx", "nvidia-cutlass-dsl; sys_platform == 'linux'"]
 optim = ["async-gepa", "instructor>=1.17"]
 train = ["huggingface-hub", "torchtitan==0.3.0; sys_platform == 'linux'"]
 
@@ -144,6 +144,9 @@ on_dependency_change = "rerun"
 
 [tool.setuptools.package-data]
 social_jev = ["py.typed", "templates/*.jinja"]
+
+[tool.deptry.package_module_name_map]
+nvidia-cutlass-dsl = "cutlass"
 
 [tool.deptry]
 known_first_party = ["social_jev", "fineweb"]

@@ -6106,6 +6106,7 @@ train = [
 ]
 vllm = [
     { name = "httpx" },
+    { name = "nvidia-cutlass-dsl", marker = "sys_platform == 'linux'" },
     { name = "triton", version = "3.8.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.15' and sys_platform == 'linux'" },
     { name = "vllm" },
 ]
@@ -6148,6 +6149,7 @@ requires-dist = [
     { name = "instructor", marker = "extra == 'optim'", specifier = ">=1.17" },
     { name = "modal", marker = "extra == 'compute'", specifier = ">=1.6.3" },
     { name = "numpy" },
+    { name = "nvidia-cutlass-dsl", marker = "sys_platform == 'linux' and extra == 'vllm'" },
     { name = "pydantic", specifier = ">=2" },
     { name = "torch", specifier = ">=2.14,<2.15" },
     { name = "torchtitan", marker = "sys_platform == 'linux' and extra == 'train'", specifier = "==0.3.0" },
