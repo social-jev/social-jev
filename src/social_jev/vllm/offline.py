@@ -29,7 +29,7 @@ class VllmEngine:
     def __init__(self, model, *, splitting_strategy="option", **kwargs):
         self.splitting_strategy = splitting_strategy
         self.attention_backend = kwargs.get("attention_backend", "flex")
-        settings = engine_settings(**kwargs)
+        settings = engine_settings(splitting_strategy=splitting_strategy, **kwargs)
         settings["pooler_config"] = PoolerConfig(**settings["pooler_config"])
         self.pooling_params = PoolingParams(task="embed")
         self.request_ids = count()

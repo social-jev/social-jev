@@ -1,8 +1,16 @@
 """Prepare and execute attention for scheduled state-split requests."""
 
+from typing import override
+
 import numpy as np
 import torch
 from torch.nn.attention.flex_attention import BlockMask, flex_attention
+from vllm.v1.attention.backend import AttentionCGSupport  # ty: ignore[unresolved-import]
+from vllm.v1.attention.backends.flex_attention import (  # ty: ignore[unresolved-import]
+    FlexAttentionBackend,
+    FlexAttentionImpl,
+    FlexAttentionMetadataBuilder,
+)
 
 BLOCK_SIZE = 128
 
@@ -101,8 +109,8 @@ def batch_bounds(layouts, lengths):
 @torch.compile(fullgraph=True, dynamic=True)
 def state_attention(query, key, value, mask, scale):
     # PyTorch may choose its decoding kernel when the batch has fewer than 128 tokens.
-    # On H100 with PyTorch 2.14, that kernel took about 24 times as long as regular
-    # FlexAttention in our short state-split attention tests.
+    # We tested batches of 48 to 127 tokens on H100 with PyTorch 2.14 and CUDA graphs
+    # disabled. Decoding took 2 to 3 times as long as regular FlexAttention.
     options = {
         "FORCE_USE_FLEX_ATTENTION": True,
         "USE_TMA": True,
@@ -127,3 +135,57 @@ def flex_forward(q, k, v, mask, scale):
         .squeeze(0)
         .transpose(0, 1)
     )
+
+
+class StateSplitAttention(FlexAttentionImpl):
+    def do_kv_cache_update(self, layer, key, value, kv_cache, slot_mapping):
+        """Every request completes in a single forward."""
+        del layer, key, value, kv_cache, slot_mapping
+
+    @override
+    def forward(
+        self,
+        layer,
+        query,
+        key,
+        value,
+        kv_cache,
+        attn_metadata,
+        output,
+        output_scale=None,
+        output_block_scale=None,
+    ):
+        del layer, kv_cache, output_scale, output_block_scale
+        batch = attn_metadata
+        if batch is None:  # vLLM dummy profiling forward
+            return output.zero_()
+        n = attn_metadata.num_tokens
+        q = query[:n].view(n, self.num_heads, self.head_size)
+        k = key[:n].view(n, self.num_kv_heads, self.head_size)
+        v = value[:n].view_as(k)
+        result = batch.attention(q, k, v, batch.attention_layout, self.scale)
+        output[:n].view_as(q).copy_(result)
+        return output
+
+
+class StateSplitMetadataBuilder(FlexAttentionMetadataBuilder):
+    # Even batches of identical length can require different attention
+    # masks and lookup table sizes. Our attention implementation cannot
+    # safely replay a CUDA graph across these batches.
+    _cudagraph_support = AttentionCGSupport.NEVER
+
+
+class StateSplitBackend(FlexAttentionBackend):
+    """Reuse the Flex backend interface. StateSplitAttention calls the selected kernel."""
+
+    @staticmethod
+    def get_name():
+        return "CUSTOM"
+
+    @staticmethod
+    def get_builder_cls():
+        return StateSplitMetadataBuilder
+
+    @staticmethod
+    def get_impl_cls():
+        return StateSplitAttention

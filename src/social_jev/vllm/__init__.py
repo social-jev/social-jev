@@ -6,9 +6,10 @@ from ..attention import AttentionLayout
 from ..data import TokenizedSample
 
 
-def engine_settings(**kwargs) -> dict:
+def engine_settings(*, splitting_strategy="option", attention_backend="flex", **kwargs) -> dict:
     """Combine caller settings with the required classification integration."""
     settings = dict(kwargs)
+    state_split = splitting_strategy == "state"
     settings["hf_overrides"] = {
         **(settings.get("hf_overrides") or {}),
         "architectures": ["SocialJevPoolingModel"],
@@ -21,6 +22,16 @@ def engine_settings(**kwargs) -> dict:
         "seq_pooling_type": "LAST",
     }
     settings["runner"] = "pooling"
+    if state_split:
+        settings["hf_overrides"]["state_split_attention_backend"] = attention_backend
+        settings.update(
+            attention_config={
+                **(settings.get("attention_config") or {}),
+                "backend": "CUSTOM",
+            },
+            enable_prefix_caching=False,
+            enable_chunked_prefill=False,
+        )
     return settings
 
 
