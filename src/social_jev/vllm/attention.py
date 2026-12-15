@@ -8,21 +8,39 @@ BLOCK_SIZE = 128
 
 
 def flex_mask(bounds, device):
-    """Classify full, partial, and skipped blocks on the CPU before the forward."""
+    """Build the FlexAttention mask for a batch of state-split prompts.
+
+    Skip blocks that no token can attend to. Compute fully visible blocks
+    directly. For the remaining blocks, check individual token pairs so
+    each option sees only its state, its query and its own tokens so far.
+    """
     length = len(bounds)
-    rows = np.arange(0, length, BLOCK_SIZE)
+    query_block_starts = np.arange(0, length, BLOCK_SIZE)
     starts = bounds[:, [0, 2, 4]]
     ends = np.minimum(
         np.column_stack((bounds[:, 1], bounds[:, 3], np.arange(1, length + 1))),
         np.arange(1, length + 1)[:, None],
     )
-    first, last = np.minimum.reduceat(starts, rows), np.maximum.reduceat(ends, rows)
-    common_first, common_last = np.maximum.reduceat(starts, rows), np.minimum.reduceat(ends, rows)
-    left = rows[None, :, None]
-    possible = ((left + BLOCK_SIZE > first[:, None]) & (left < last[:, None])).any(2)
-    full = ((left >= common_first[:, None]) & (left + BLOCK_SIZE <= common_last[:, None])).any(2)
+    earliest_start, latest_end = (
+        np.minimum.reduceat(starts, query_block_starts),
+        np.maximum.reduceat(ends, query_block_starts),
+    )
+    shared_start, shared_end = (
+        np.maximum.reduceat(starts, query_block_starts),
+        np.minimum.reduceat(ends, query_block_starts),
+    )
+    key_block_starts = query_block_starts[None, :, None]
+    potentially_visible_blocks = (
+        (key_block_starts + BLOCK_SIZE > earliest_start[:, None])
+        & (key_block_starts < latest_end[:, None])
+    ).any(2)
+    fully_visible_blocks = (
+        (key_block_starts >= shared_start[:, None])
+        & (key_block_starts + BLOCK_SIZE <= shared_end[:, None])
+    ).any(2)
 
-    def indices(selected):
+    def block_counts_and_indices(selected):
+        """List the selected key blocks for each query block and count them before padding."""
         counts = selected.sum(1, dtype=np.int32)
         row, column = np.nonzero(selected)
         slots = np.arange(len(row)) - np.repeat(np.cumsum(counts) - counts, counts)
@@ -35,8 +53,8 @@ def flex_mask(bounds, device):
 
     visibility = torch.from_numpy(bounds).to(device)
 
-    def visible(_batch, _head, query, key):
-        state_start, state_end, query_start, query_end, own = visibility[
+    def can_attend(_batch, _head, query, key):
+        state_start, state_end, query_start, query_end, message_start = visibility[
             query.clamp(max=length - 1)
         ].unbind(-1)
         return (
@@ -45,21 +63,24 @@ def flex_mask(bounds, device):
             & (
                 ((key >= state_start) & (key < state_end))
                 | ((key >= query_start) & (key < query_end))
-                | (key >= own)
+                | (key >= message_start)
             )
         )
 
+    partially_visible_blocks = potentially_visible_blocks & ~fully_visible_blocks
     return BlockMask.from_kv_blocks(
-        *indices(possible & ~full),
-        *indices(full),
+        *block_counts_and_indices(partially_visible_blocks),
+        *block_counts_and_indices(fully_visible_blocks),
         BLOCK_SIZE=BLOCK_SIZE,
-        mask_mod=visible,
+        mask_mod=can_attend,
         seq_lengths=(length, length),
+        # The reverse lookup is only needed for gradient computation.
         compute_q_blocks=False,
     )
 
 
 def cumulative_lengths(lengths):
+    """Convert lengths to offsets, e.g. [3, 5, 2] becomes [0, 3, 8, 10]."""
     return np.asarray([0, *np.cumsum(lengths)], dtype=np.int32)
 
 
@@ -69,6 +90,11 @@ def build_flex_batch_attention_layout(layouts, lengths, device):
 
 
 def batch_bounds(layouts, lengths):
+    """Express each prompt's attention boundaries relative to the batch.
+
+    Each prompt numbers its tokens from zero. Add the prompt's starting
+    offset so its boundaries match the token order scheduled by vLLM.
+    """
     return np.concatenate(
         [
             np.frombuffer(layout["bounds"], np.int32).reshape(-1, 5) + offset
@@ -79,9 +105,10 @@ def batch_bounds(layouts, lengths):
 
 @torch.compile(fullgraph=True, dynamic=True)
 def state_attention(query, key, value, mask, scale):
-    options = {"FORCE_USE_FLEX_ATTENTION": True}
-    if value.is_cuda and torch.cuda.get_device_capability(value.device)[0] == 9:  # noqa: PLR2004 -- Hopper.
-        options["USE_TMA"] = True
+    options = {
+        "FORCE_USE_FLEX_ATTENTION": True,
+        "USE_TMA": True,
+    }
     value = value.transpose(1, 2).contiguous().transpose(1, 2)
     return flex_attention(  # ty: ignore[no-matching-overload] -- backend-specific options.
         query,
