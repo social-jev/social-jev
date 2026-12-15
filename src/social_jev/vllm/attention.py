@@ -16,28 +16,29 @@ def flex_mask(bounds, device):
     """
     length = len(bounds)
     query_block_starts = np.arange(0, length, BLOCK_SIZE)
-    starts = bounds[:, [0, 2, 4]]
-    ends = np.minimum(
-        np.column_stack((bounds[:, 1], bounds[:, 3], np.arange(1, length + 1))),
-        np.arange(1, length + 1)[:, None],
+
+    def visible_spans(tokens):
+        """Return the state, query and message ranges, each capped at the current token."""
+        rows = bounds[tokens]
+        starts = rows[:, ::2]
+        ends = np.minimum(np.column_stack((rows[:, 1::2], tokens + 1)), tokens[:, None] + 1)
+        return starts.T, ends.T
+
+    # The start and end of each range only move forward as we append messages
+    # and prompts. The first and last tokens give us the extremes of each block.
+    earliest_start, shared_end = visible_spans(query_block_starts)
+    shared_start, latest_end = visible_spans(
+        np.minimum(query_block_starts + BLOCK_SIZE, length) - 1
     )
-    earliest_start, latest_end = (
-        np.minimum.reduceat(starts, query_block_starts),
-        np.maximum.reduceat(ends, query_block_starts),
-    )
-    shared_start, shared_end = (
-        np.maximum.reduceat(starts, query_block_starts),
-        np.minimum.reduceat(ends, query_block_starts),
-    )
-    key_block_starts = query_block_starts[None, :, None]
+    key_block_starts = query_block_starts[None, None, :]
     potentially_visible_blocks = (
-        (key_block_starts + BLOCK_SIZE > earliest_start[:, None])
-        & (key_block_starts < latest_end[:, None])
-    ).any(2)
+        (key_block_starts + BLOCK_SIZE > earliest_start[:, :, None])
+        & (key_block_starts < latest_end[:, :, None])
+    ).any(0)
     fully_visible_blocks = (
-        (key_block_starts >= shared_start[:, None])
-        & (key_block_starts + BLOCK_SIZE <= shared_end[:, None])
-    ).any(2)
+        (key_block_starts >= shared_start[:, :, None])
+        & (key_block_starts + BLOCK_SIZE <= shared_end[:, :, None])
+    ).any(0)
 
     def block_counts_and_indices(selected):
         """List the selected key blocks for each query block and count them before padding."""
@@ -55,13 +56,10 @@ def flex_mask(bounds, device):
 
     def can_attend(_batch, _head, query, key):
         state_start, state_end, query_start, query_end, message_start = visibility[query].unbind(-1)
-        return (
-            (key <= query)
-            & (
-                ((key >= state_start) & (key < state_end))
-                | ((key >= query_start) & (key < query_end))
-                | (key >= message_start)
-            )
+        return (key <= query) & (
+            ((key >= state_start) & (key < state_end))
+            | ((key >= query_start) & (key < query_end))
+            | (key >= message_start)
         )
 
     partially_visible_blocks = potentially_visible_blocks & ~fully_visible_blocks

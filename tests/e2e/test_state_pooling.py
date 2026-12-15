@@ -79,6 +79,35 @@ def test_flex_option_isolation_at_block_boundaries(length):
     assert torch.equal(actual, expected)
 
 
+@pytest.mark.usefixtures("state_worker")
+def test_flex_block_tables_preserve_visibility_across_prompts():
+    attention = importlib.import_module("social_jev.vllm.attention")
+    # One block crosses a query boundary and another crosses the prompt boundary.
+    layouts = [
+        flex_attention_layout(
+            [149, 158, 316, 339, 348, 370, 404],
+            ["state", "query", "option", "option", "query", "option", "option"],
+        ),
+        flex_attention_layout([199, 208, 213, 218], ["state", "query", "option", "option"]),
+    ]
+    lengths = [405, 219]
+    mask, _ = attention.build_flex_batch_attention_layout(layouts, lengths, "cpu")
+    tokens = torch.arange(sum(lengths))
+    expected = mask.mask_mod(0, 0, tokens[:, None], tokens[None, :])
+
+    # Flex skips absent blocks and bypasses the token check for full blocks.
+    actual = torch.zeros_like(expected)
+    size = attention.BLOCK_SIZE
+    for row, start in enumerate(range(0, sum(lengths), size)):
+        rows = slice(start, start + size)
+        for col in mask.kv_indices[0, 0, row, : mask.kv_num_blocks[0, 0, row]]:
+            keys = slice(col * size, (col + 1) * size)
+            actual[rows, keys] = expected[rows, keys]
+        for col in mask.full_kv_indices[0, 0, row, : mask.full_kv_num_blocks[0, 0, row]]:
+            actual[rows, col * size : (col + 1) * size] = True
+    assert torch.equal(actual, expected)
+
+
 @pytest.mark.parametrize("state_split", [False, True])
 def test_model_selects_batch_preparation(state_worker, state_split):
     config = SimpleNamespace(backbone_config=SimpleNamespace(hidden_size=1))
