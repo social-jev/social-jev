@@ -210,7 +210,57 @@ def build_fa4_batch_attention_layout(layouts, lengths, device):
     return metadata, attend
 
 
+def build_fa3_batch_attention_layout(layouts, lengths, device):
+    from .kernels.flash_attention_3 import attend  # noqa: PLC0415 -- optional GPU kernel.
+
+    def tensor(array):
+        return torch.from_numpy(array).to(device)
+
+    def cumulative(parts):
+        return cumulative_lengths(np.concatenate([np.diff(part) for part in parts]))
+
+    message_cu_seqlens = cumulative(
+        [np.frombuffer(layout["message_cu_seqlens"], np.int32) for layout in layouts]
+    )
+    metadata = {
+        "message_cu_seqlens": tensor(message_cu_seqlens),
+        "max_message_seqlen": int(np.diff(message_cu_seqlens).max()),
+    }
+    offsets = cumulative_lengths(lengths)[:-1]
+    for name in ("state", "query"):
+        groups = [[np.frombuffer(col, np.int32) for col in layout[name]] for layout in layouts]
+        queries, query_lengths, keys, key_lengths, mappings = zip(*groups, strict=True)
+        cu_seqlens_q, cu_seqlens_k = cumulative(query_lengths), cumulative(key_lengths)
+        query_offsets = cumulative_lengths([len(q) for q in queries])[:-1]
+        metadata[name] = {
+            "query_indices": tensor(
+                np.concatenate(
+                    [q.astype(np.int64) + off for q, off in zip(queries, offsets, strict=True)]
+                )
+            ),
+            "key_indices": tensor(
+                np.concatenate(
+                    [k.astype(np.int64) + off for k, off in zip(keys, offsets, strict=True)]
+                )
+            ),
+            "cu_seqlens_q": tensor(cu_seqlens_q),
+            "cu_seqlens_k": tensor(cu_seqlens_k),
+            "max_seqlen_q": int(np.diff(cu_seqlens_q).max(initial=0)),
+            "max_seqlen_k": int(np.diff(cu_seqlens_k).max(initial=0)),
+            "output_indices": tensor(
+                np.concatenate(
+                    [
+                        np.where(m >= 0, m + off, -1)
+                        for m, off in zip(mappings, query_offsets, strict=True)
+                    ]
+                )
+            ),
+        }
+    return metadata, attend
+
+
 BATCH_ATTENTION_LAYOUTS = {
+    "fa3": build_fa3_batch_attention_layout,
     "flex": build_flex_batch_attention_layout,
     "fa4": build_fa4_batch_attention_layout,
 }
