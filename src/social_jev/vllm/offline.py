@@ -12,7 +12,7 @@ from vllm.config import PoolerConfig  # ty: ignore[unresolved-import]
 from vllm.v1.engine.async_llm import AsyncLLM  # ty: ignore[unresolved-import]
 
 from ..data import TokenizedSample
-from . import engine_settings
+from . import engine_settings, state_pooling_params
 
 
 class VllmEngine:
@@ -28,6 +28,7 @@ class VllmEngine:
 
     def __init__(self, model, *, splitting_strategy="option", **kwargs):
         self.splitting_strategy = splitting_strategy
+        self.attention_backend = kwargs.get("attention_backend", "flex")
         settings = engine_settings(**kwargs)
         settings["pooler_config"] = PoolerConfig(**settings["pooler_config"])
         self.pooling_params = PoolingParams(task="embed")
@@ -48,13 +49,7 @@ class VllmEngine:
     async def submit_prompt(self, sample: TokenizedSample) -> list[float]:
         params = self.pooling_params
         if self.splitting_strategy == "state":
-            params = PoolingParams(
-                task="embed",
-                extra_kwargs={
-                    "position_ids": sample.position_ids.tobytes(),
-                    "option_positions": [end for query in sample.option_positions for end in query],
-                },
-            )
+            params = state_pooling_params(sample, self.attention_backend)
         assert self.engine is not None
         output = None
         async for result in self.engine.encode(

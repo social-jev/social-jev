@@ -16,7 +16,7 @@ import numpy as np
 import torch
 from torch.nn.utils.rnn import pad_sequence
 
-from .attention import message_spans
+from .attention import AttentionLayout, message_spans
 from .types import OptionLabels, QueryLabel, QueryResult, Request
 
 if TYPE_CHECKING:
@@ -97,6 +97,8 @@ class TokenizedSample:
 
     query_ids: list[int] = field(default_factory=list)
     """Original query positions aligned with query messages."""
+
+    attention_layout: AttentionLayout | None = None
 
     @classmethod
     def from_sample(
@@ -660,9 +662,15 @@ class Processor:
         []
     """
 
-    def __init__(self, tokenizer: PreTrainedTokenizerBase):
+    def __init__(
+        self,
+        tokenizer: PreTrainedTokenizerBase,
+        *,
+        splitting_strategy: Literal["option", "state"] = "option",
+    ):
         """Store immutable preparation settings; each encode builds its own chain."""
         self.tokenizer = tokenizer
+        self.splitting_strategy = splitting_strategy
 
     @staticmethod
     def template() -> str:
@@ -674,7 +682,7 @@ class Processor:
         items = [requests] if isinstance(requests, Request) else requests
         formatted = FormatStep(items)
         tokenized = TokenizeStep(formatted, self.tokenizer, batch_size=64, cache_messages=True)
-        split = SplitStep(tokenized)
+        split = SplitStep(tokenized, split_on=self.splitting_strategy)
         return Encoded(list(iter(split.next, None)), items)
 
     @staticmethod

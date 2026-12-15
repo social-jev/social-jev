@@ -1,5 +1,6 @@
 """Align state-split requests with the batch scheduled by vLLM."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
@@ -8,6 +9,8 @@ from vllm.v1.worker.gpu.model_states.default import (  # ty: ignore[unresolved-i
     DefaultModelState,
 )
 
+from .attention import build_flex_batch_attention_layout
+
 
 @dataclass
 class StateSplitMetadata:
@@ -15,9 +18,12 @@ class StateSplitMetadata:
 
     option_positions: torch.Tensor
     option_counts: list[int]
+    num_tokens: int
+    attention_layout: object
+    attention: Callable
 
     @classmethod
-    def from_requests(cls, request_layouts, batch, device):
+    def from_requests(cls, request_layouts, batch, device, build_batch_attention_layout):
         prompts = [request_layouts[request_id] for request_id in batch.req_ids]
         offsets = np.asarray(batch.query_start_loc_np[: len(prompts) + 1])
         lengths = np.diff(offsets)
@@ -33,7 +39,11 @@ class StateSplitMetadata:
         ends = [prompt["option_positions"] for prompt in prompts]
         counts = list(map(len, ends))
         rows = np.repeat(offsets[:-1], counts) + np.concatenate(ends)
-        return cls(torch.from_numpy(rows).to(device), counts)
+        layouts = [prompt["attention_layout"] for prompt in prompts]
+        attention_layout, attention = build_batch_attention_layout(layouts, lengths, device)
+        return cls(
+            torch.from_numpy(rows).to(device), counts, int(offsets[-1]), attention_layout, attention
+        )
 
 
 class StateSplitModelState(DefaultModelState):
@@ -42,6 +52,7 @@ class StateSplitModelState(DefaultModelState):
     def __init__(self, vllm_config, model, encoder_cache, device):
         super().__init__(vllm_config, model, encoder_cache, device)
         self.request_layouts = {}
+        self.build_batch_attention_layout = build_flex_batch_attention_layout
 
     def add_request(self, req_index, new_req_data):
         super().add_request(req_index, new_req_data)
@@ -56,5 +67,5 @@ class StateSplitModelState(DefaultModelState):
         # vLLM calls this hook only for real forwards, before prepare_attn.
         super().preprocess_state(input_batch, *args, **kwargs)
         self.model.pooler.state_split_metadata = StateSplitMetadata.from_requests(
-            self.request_layouts, input_batch, self.device
+            self.request_layouts, input_batch, self.device, self.build_batch_attention_layout
         )
