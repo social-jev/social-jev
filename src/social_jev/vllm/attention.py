@@ -105,6 +105,9 @@ def batch_bounds(layouts, lengths):
 
 @torch.compile(fullgraph=True, dynamic=True)
 def state_attention(query, key, value, mask, scale):
+    # PyTorch may choose its decoding kernel when the batch has fewer than 128 tokens.
+    # On H100 with PyTorch 2.14, that kernel took about 24 times as long as regular
+    # FlexAttention in our short state-split attention tests.
     options = {
         "FORCE_USE_FLEX_ATTENTION": True,
         "USE_TMA": True,
