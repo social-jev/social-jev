@@ -54,12 +54,9 @@ def flex_mask(bounds, device):
     visibility = torch.from_numpy(bounds).to(device)
 
     def can_attend(_batch, _head, query, key):
-        state_start, state_end, query_start, query_end, message_start = visibility[
-            query.clamp(max=length - 1)
-        ].unbind(-1)
+        state_start, state_end, query_start, query_end, message_start = visibility[query].unbind(-1)
         return (
-            (query < length)
-            & (key <= query)
+            (key <= query)
             & (
                 ((key >= state_start) & (key < state_end))
                 | ((key >= query_start) & (key < query_end))

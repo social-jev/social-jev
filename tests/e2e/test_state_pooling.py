@@ -61,6 +61,24 @@ def state_worker(monkeypatch):
     sys.modules.pop("social_jev.vllm.attention", None)
 
 
+@pytest.mark.usefixtures("state_worker")
+@pytest.mark.parametrize("length", [127, 128, 129, 255, 256, 257])
+def test_flex_option_isolation_at_block_boundaries(length):
+    attention = importlib.import_module("social_jev.vllm.attention")
+    layout = flex_attention_layout(
+        [length - 22, length - 11, length - 6, length - 1],
+        ["state", "query", "option", "option"],
+    )
+    mask, _ = attention.build_flex_batch_attention_layout([layout], [length], "cpu")
+    tokens = torch.arange(length)
+    actual = mask.mask_mod(0, 0, tokens[:, None], tokens[None, :])
+
+    # The second option sees the shared prefix and its own tokens so far.
+    expected = torch.ones(length, length, dtype=torch.bool).tril()
+    expected[-5:, -10:-5] = False
+    assert torch.equal(actual, expected)
+
+
 @pytest.mark.parametrize("state_split", [False, True])
 def test_model_selects_batch_preparation(state_worker, state_split):
     config = SimpleNamespace(backbone_config=SimpleNamespace(hidden_size=1))
