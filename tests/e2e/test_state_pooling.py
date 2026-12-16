@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from enum import Enum
 from itertools import count, pairwise
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -507,33 +508,57 @@ def test_scheduled_visibility_matches_existing_attention_mask(backend, state_wor
 @pytest.mark.parametrize(
     ("available", "expected"), [({3, 4}, "fa4"), ({3}, "fa3"), (set(), "flex")]
 )
+@pytest.mark.filterwarnings("error")
 def test_auto_attention_selection(monkeypatch, available, expected):
     monkeypatch.setitem(
         sys.modules,
         "vllm.vllm_flash_attn.flash_attn_interface",
         SimpleNamespace(is_fa_version_supported=available.__contains__),
     )
-    if expected == "fa4":
-        assert resolve_attention_backend("auto") == expected
-    else:
-        with pytest.warns(
-            UserWarning, match="Using FA3" if expected == "fa3" else "Using FlexAttention"
-        ):
-            assert resolve_attention_backend("auto") == expected
+    assert resolve_attention_backend("auto") == expected
     assert resolve_attention_backend("flex") == "flex"
     if 4 not in available:
         with pytest.raises(ValueError, match="fa4"):
             resolve_attention_backend("fa4")
 
 
+@pytest.mark.filterwarnings("error")
 def test_missing_flash_attention(monkeypatch):
     monkeypatch.setitem(sys.modules, "vllm.vllm_flash_attn.flash_attn_interface", None)
     assert resolve_attention_backend("flex") == "flex"
-    with pytest.warns(UserWarning, match="Using FlexAttention"):
-        assert resolve_attention_backend("auto") == "flex"
+    assert resolve_attention_backend("auto") == "flex"
     for backend in ("fa3", "fa4"):
         with pytest.raises(ImportError):
             resolve_attention_backend(backend)
+
+
+@pytest.mark.parametrize("backend", ["fa3", "fa4"])
+def test_unavailable_attention_fails_before_loading(monkeypatch, backend):
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.vllm_flash_attn.flash_attn_interface",
+        SimpleNamespace(is_fa_version_supported=lambda _version: False),
+    )
+    config = Mock()
+    tokenizer = Mock()
+    monkeypatch.setattr("social_jev.model.SocialJevConfig.from_pretrained", config)
+    monkeypatch.setattr("social_jev.model.AutoTokenizer.from_pretrained", tokenizer)
+    with pytest.raises(ValueError, match=backend):
+        SocialJev.from_pretrained("checkpoint", backend="vllm", attention_backend=backend)
+    config.assert_not_called()
+    tokenizer.assert_not_called()
+
+
+@pytest.mark.parametrize("serve", [False, True])
+def test_engine_receives_resolved_settings(monkeypatch, checkpoint, serve):
+    engine = Mock()
+    monkeypatch.setitem(sys.modules, "social_jev.vllm.offline", SimpleNamespace(VllmEngine=engine))
+    monkeypatch.setattr("social_jev.vllm.server.Server", engine)
+    SocialJev.from_pretrained(checkpoint, backend="vllm", attention_backend="flex", serve=serve)
+    settings = engine.call_args.kwargs
+    assert settings["attention_config"] == {"backend": "FLEX_ATTENTION"}
+    assert settings["runner"] == "pooling"
+    assert settings["pooler_config"]["seq_pooling_type"] == "LAST"
 
 
 @pytest.mark.parametrize("backend", ["fa4", "fa3", "flex"])
