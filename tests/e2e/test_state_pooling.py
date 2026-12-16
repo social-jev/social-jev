@@ -618,5 +618,7 @@ def test_attention_config_for_local_and_server_inference(strategy, backend):
 
 
 def test_invalid_server_attention_setting():
-    with pytest.raises(TypeError, match=r"attention_config.*set.*Replace.*JSON-compatible"):
+    with pytest.raises(
+        TypeError, match=r"attention_config.*Replace the unsupported set.*JSON-compatible"
+    ):
         cli_arguments({"attention_config": {"backend_per_kind": {"FLASH_ATTN"}}})
