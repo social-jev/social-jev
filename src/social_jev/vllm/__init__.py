@@ -53,6 +53,13 @@ def engine_settings(*, splitting_strategy="option", attention_backend="auto", **
     attention = settings.get("attention_config") or {}
     if is_dataclass(attention):
         attention = asdict(attention)
+    if attention.get("backend_per_kind"):
+        message = (
+            "attention_config.backend_per_kind overrides the attention backend "
+            "selected by SocialJev. Remove backend_per_kind and select the "
+            "attention implementation with attention_backend."
+        )
+        raise ValueError(message)
     settings["runner"] = "pooling"
     if state_split:
         settings["hf_overrides"]["state_split_attention_backend"] = attention_backend
