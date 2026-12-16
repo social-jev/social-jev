@@ -16,7 +16,6 @@ from http import HTTPStatus
 import httpx
 
 from ..data import TokenizedSample
-from . import engine_settings
 
 
 def serialize_enum(setting: str, value: object) -> str:
@@ -54,11 +53,12 @@ class Server:
         model: Self-contained scalar checkpoint to serve.
 
     Examples:
-        >>> server = Server(model)  # doctest: +SKIP
+        >>> from social_jev.vllm import engine_settings
+        >>> server = Server(model, **engine_settings())  # doctest: +SKIP
         >>> server.stop()  # doctest: +SKIP
     """
 
-    def __init__(self, model, **kwargs):
+    def __init__(self, model, **settings):
         if importlib.util.find_spec("vllm") is None:
             message = 'Install the optional backend with uv pip install "social-jev[vllm]" on Linux'
             raise ImportError(message)
@@ -69,7 +69,6 @@ class Server:
             FlexibleArgumentParser,
         )
 
-        settings = engine_settings(**kwargs)
         settings["served_model_name"] = "social-jev"
         arguments = [str(model), *cli_arguments(settings)]
         parsed = make_arg_parser(FlexibleArgumentParser()).parse_args(arguments)

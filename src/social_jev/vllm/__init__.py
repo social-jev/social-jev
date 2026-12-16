@@ -1,13 +1,12 @@
 """Optional vLLM execution settings shared by offline and online inference."""
 
-import warnings
 from dataclasses import asdict, is_dataclass
 
 from ..attention import AttentionLayout
 from ..data import TokenizedSample
 
 
-def resolve_attention_backend(attention_backend):  # noqa: C901 -- keep fallback order and warnings together.
+def resolve_attention_backend(attention_backend):  # noqa: C901 -- keep backend selection in one place.
     """Choose the first supported kernel in the order FA4, FA3, Flex."""
     if attention_backend == "flex":
         return "flex"
@@ -17,23 +16,21 @@ def resolve_attention_backend(attention_backend):  # noqa: C901 -- keep fallback
             is_fa_version_supported,
         )
     except ImportError:
-        if attention_backend != "auto":
-            raise
-        warnings.warn("Could not import FlashAttention. Using FlexAttention.", stacklevel=2)
-        return "flex"
+        if attention_backend == "auto":
+            return "flex"
+        raise
+
+    for backend, version in (("fa4", 4), ("fa3", 3)):
+        if attention_backend in ("auto", backend) and is_fa_version_supported(version):
+            return backend
 
     if attention_backend == "auto":
-        if is_fa_version_supported(4):
-            return "fa4"
-        if is_fa_version_supported(3):
-            warnings.warn("FA4 is unavailable. Using FA3.", stacklevel=2)
-            return "fa3"
-        warnings.warn("FA4 and FA3 are unavailable. Using FlexAttention.", stacklevel=2)
         return "flex"
 
-    if attention_backend in ("fa4", "fa3") and is_fa_version_supported(int(attention_backend[-1])):
-        return attention_backend
-    message = f"Unsupported attention_backend {attention_backend!r} on this device"
+    message = (
+        f"Attention backend {attention_backend!r} is unavailable. "
+        "Set attention_backend='auto' to select an available backend."
+    )
     raise ValueError(message)
 
 
