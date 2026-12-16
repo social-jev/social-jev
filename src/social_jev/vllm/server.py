@@ -23,9 +23,9 @@ def serialize_enum(setting: str, value: object) -> str:
     if isinstance(value, Enum):
         return value.name
     message = (
-        f"Cannot start the vLLM server because {setting} contains a value of type "
-        f"{type(value).__name__}. Replace it with a JSON-compatible value, "
-        "such as a string, number, list or dictionary."
+        f"Cannot serialize {setting} for the vLLM server. "
+        f"Replace the unsupported {type(value).__name__} with a "
+        "JSON-compatible value."
     )
     raise TypeError(message)
 
