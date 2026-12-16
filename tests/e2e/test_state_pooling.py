@@ -599,26 +599,37 @@ def test_attention_config_for_local_and_server_inference(strategy, backend):
         backend_per_kind: dict[str, Backend]
         backend: Backend = Backend.FLASH_ATTN
 
-    overrides = {"full_attention": Backend.FLASH_ATTN}
-    config = AttentionConfig(overrides)
-    mapping = {"backend_per_kind": overrides, "backend": Backend.FLASH_ATTN}
+    config = AttentionConfig({})
+    mapping = {"backend_per_kind": {}, "backend": Backend.FLASH_ATTN}
     for supplied in (config, mapping):
         settings = engine_settings(
             splitting_strategy=strategy, attention_backend="flex", attention_config=supplied
         )
-        assert settings["attention_config"] == {"backend": backend, "backend_per_kind": overrides}
+        expected = {"backend": backend, "backend_per_kind": {}}
+        assert settings["attention_config"] == expected
         args = cli_arguments(settings)
-        assert json.loads(args[args.index("--attention-config") + 1]) == {
-            "backend": backend,
-            "backend_per_kind": {"full_attention": "FLASH_ATTN"},
-        }
+        assert json.loads(args[args.index("--attention-config") + 1]) == expected
     assert config.backend is Backend.FLASH_ATTN
     assert mapping["backend"] is Backend.FLASH_ATTN
-    assert overrides["full_attention"] is Backend.FLASH_ATTN
+
+    overrides = {"full_attention": Backend.FLASH_ATTN}
+    for supplied in (AttentionConfig(overrides), {"backend_per_kind": overrides}):
+        with pytest.raises(ValueError, match=r"Remove backend_per_kind.*attention_backend"):
+            engine_settings(
+                splitting_strategy=strategy, attention_backend="flex", attention_config=supplied
+            )
+
+
+def test_server_serializes_attention_backend_by_name():
+    class Backend(Enum):
+        FLASH_ATTN = "module.Class"
+
+    args = cli_arguments({"attention_config": {"backend": Backend.FLASH_ATTN}})
+    assert json.loads(args[1]) == {"backend": "FLASH_ATTN"}
 
 
 def test_invalid_server_attention_setting():
     with pytest.raises(
         TypeError, match=r"attention_config.*Replace the unsupported set.*JSON-compatible"
     ):
-        cli_arguments({"attention_config": {"backend_per_kind": {"FLASH_ATTN"}}})
+        cli_arguments({"attention_config": {"backend": {"FLASH_ATTN"}}})
