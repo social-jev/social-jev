@@ -662,3 +662,16 @@ def test_flex_settings(state_worker, architecture, shape):
         if architecture == (9, 0)
         else {}
     )
+
+
+def test_state_batch_invariance_fails_before_loading(monkeypatch, state_worker):
+    assert not state_worker.attention.StateSplitBackend.supports_batch_invariance()
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    config = Mock()
+    monkeypatch.setattr("social_jev.model.SocialJevConfig.from_pretrained", config)
+    with pytest.raises(ValueError, match="splitting_strategy='option'"):
+        SocialJev.from_pretrained("checkpoint", backend="vllm", splitting_strategy="state")
+    config.assert_not_called()
+    assert (
+        engine_settings(attention_backend="flex")["attention_config"]["backend"] == "FLEX_ATTENTION"
+    )

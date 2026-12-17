@@ -206,6 +206,10 @@ class StateSplitMetadataBuilder(FlexAttentionMetadataBuilder):
 class StateSplitBackend(FlexAttentionBackend):
     """Reuse the Flex backend interface. StateSplitAttention calls the selected kernel."""
 
+    @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        return False
+
     @staticmethod
     def get_name():
         return "CUSTOM"
