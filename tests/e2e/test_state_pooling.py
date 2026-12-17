@@ -148,6 +148,7 @@ def test_model_selects_batch_preparation(state_worker, state_split):
 
 @pytest.mark.parametrize("backend", ATTENTION_LAYOUTS)
 def test_state_warmup(state_worker, backend, monkeypatch):
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 0))
     if backend != "flex":
         monkeypatch.setitem(
             sys.modules,
@@ -426,11 +427,16 @@ def test_state_flex_kernel_uses_grouped_mask_on_cpu(state_worker):
         torch.testing.assert_close(output[end], scores @ value[allowed, 0])
 
 
-@pytest.mark.parametrize("backend", ["flex", "fa3", "fa4"])
-def test_scheduled_visibility_matches_existing_attention_mask(backend, state_worker, monkeypatch):  # noqa: C901 -- reconstruct visible pairs for each kernel.
+@pytest.mark.parametrize(
+    ("backend", "architecture", "height"),
+    [("flex", 9, None), ("fa3", 9, None), ("fa4", 9, 128), ("fa4", 10, 256), ("fa4", 11, 256)],
+)
+def test_scheduled_visibility_matches_existing_attention_mask(  # noqa: C901 -- reconstruct visible pairs for each kernel.
+    backend, architecture, height, state_worker, monkeypatch
+):
 
-    # Only the optional CUDA kernel import is substituted. Exercise actual CPU
-    # preparation and scheduled-batch assembly, including a non-aligned second state.
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (architecture, 0))
+    # The second state starts in the middle of a block.
     for name in ("fa3", "fa4"):
         monkeypatch.setitem(
             sys.modules,
@@ -483,7 +489,9 @@ def test_scheduled_visibility_matches_existing_attention_mask(backend, state_wor
     else:
         actual = torch.zeros_like(expected)
         partial_counts, partial, full_counts, full, row_offsets, tile_offsets = meta["block_tables"]
-        state, state_end, question, question_end, own = meta["boundaries"]
+        assert meta["block_shape"] == (height, 128)
+        state = torch.repeat_interleave(torch.tensor(offsets[:-1]), torch.tensor(np.diff(offsets)))
+        state_end, question, question_end, own = (x + state for x in meta["boundaries"])
         keys = torch.arange(n)[None]
         visible = (keys <= torch.arange(n)[:, None]) & (
             ((keys >= state[:, None]) & (keys < state_end[:, None]))
@@ -493,12 +501,12 @@ def test_scheduled_visibility_matches_existing_attention_mask(backend, state_wor
         for i, (start, end) in enumerate(pairwise(offsets)):
             blocks = int(row_offsets[i + 1] - row_offsets[i])
             for row in range(blocks):
-                rows = slice(start + 128 * row, min(start + 128 * (row + 1), end))
+                rows = slice(start + height * row, min(start + height * (row + 1), end))
                 for counts, table, complete in (
                     (partial_counts, partial, False),
                     (full_counts, full, True),
                 ):
-                    position = int(tile_offsets[i]) + row * blocks
+                    position = int(tile_offsets[i]) + row * ((end - start + 127) // 128)
                     for col in table[0, position : position + counts[0, row_offsets[i] + row]]:
                         cols = slice(start + 128 * int(col), min(start + 128 * (int(col) + 1), end))
                         actual[rows, cols] = True if complete else visible[rows, cols]

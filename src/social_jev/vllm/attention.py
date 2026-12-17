@@ -194,18 +194,24 @@ class StateSplitBackend(FlexAttentionBackend):
 def build_fa4_batch_attention_layout(layouts, lengths, device):
     from .kernels.flash_attention_4 import attend  # noqa: PLC0415 -- optional GPU kernel.
 
-    bounds = batch_bounds(layouts, lengths)
-    counts = (np.asarray(lengths) + BLOCK_SIZE - 1) // BLOCK_SIZE
+    query_size, key_size = layouts[0]["block_shape"]
+    lengths = np.asarray(lengths)
+    query_counts = (lengths + query_size - 1) // query_size
+    key_counts = (lengths + key_size - 1) // key_size
+    bounds = np.frombuffer(b"".join(layout["bounds"] for layout in layouts), np.int32).reshape(
+        -1, 4
+    )
     blocks = [
         np.concatenate([np.frombuffer(layout["tiles"][i], np.int32) for layout in layouts])[None]
         for i in range(4)
     ]
-    blocks.extend([cumulative_lengths(counts), cumulative_lengths(counts**2)])
+    blocks.extend([cumulative_lengths(query_counts), cumulative_lengths(query_counts * key_counts)])
     metadata = {
         "cu_seqlens": torch.from_numpy(cumulative_lengths(lengths)).to(device),
-        "max_seqlen": max(lengths),
+        "max_seqlen": int(max(lengths)),
+        "block_shape": (query_size, key_size),
         "block_tables": [torch.from_numpy(array).to(device) for array in blocks],
-        "boundaries": [torch.from_numpy(column.copy()).to(device) for column in bounds.T],
+        "boundaries": torch.from_numpy(bounds.T.copy()).to(device).unbind(0),
     }
     return metadata, attend
 
