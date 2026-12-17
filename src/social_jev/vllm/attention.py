@@ -1,5 +1,6 @@
 """Prepare and execute attention for scheduled state-split requests."""
 
+from functools import cache
 from typing import override
 
 import numpy as np
@@ -12,10 +13,54 @@ from vllm.v1.attention.backends.flex_attention import (  # ty: ignore[unresolved
     FlexAttentionMetadataBuilder,
 )
 
-BLOCK_SIZE = 128
+
+def flex_attention_settings(architecture):
+    # We measured A100, L40S, H100 and B200. Devices with the same compute
+    # capability, such as H200 and RTX 4090, share these settings but were not tested.
+    if architecture == (9, 0):
+        return (64, 64), {"BLOCK_M": 64, "BLOCK_N": 64, "num_stages": 2, "num_warps": 4}
+    if architecture == (10, 0):
+        return (64, 64), {}
+    if architecture in {(8, 0), (8, 9)}:
+        return (128, 64), {}
+    return (128, 128), {}
 
 
-def flex_mask(bounds, device):
+@cache
+def flex_settings_for_device(device):
+    architecture = (
+        torch.cuda.get_device_capability(device) if torch.device(device).type == "cuda" else None
+    )
+    block_shape, options = flex_attention_settings(architecture)
+    # PyTorch may choose its decoding kernel when the batch has fewer than 128 tokens.
+    # We tested batches of 48 to 127 tokens on H100 with PyTorch 2.14 and CUDA graphs
+    # disabled. Decoding took 2 to 3 times as long as regular FlexAttention.
+    options = {
+        "FORCE_USE_FLEX_ATTENTION": True,
+        "USE_TMA": True,
+        **options,
+    }
+
+    @torch.compile(fullgraph=True, dynamic=True)
+    def flex_forward(q, k, v, mask, scale):
+        query = q.transpose(0, 1)[None]
+        key = k.transpose(0, 1)[None]
+        value = v.contiguous().transpose(0, 1)[None]
+        result = flex_attention(  # ty: ignore[no-matching-overload] -- backend-specific options.
+            query,
+            key,
+            value,
+            block_mask=mask,
+            scale=scale,
+            enable_gqa=query.shape[1] != key.shape[1],
+            kernel_options=options,
+        )
+        return result.squeeze(0).transpose(0, 1)
+
+    return block_shape, flex_forward
+
+
+def flex_mask(bounds, device, block_shape):
     """Build the FlexAttention mask for a batch of state-split prompts.
 
     Skip blocks that no token can attend to. Compute fully visible blocks
@@ -23,7 +68,9 @@ def flex_mask(bounds, device):
     each option sees only its state, its query and its own tokens so far.
     """
     length = len(bounds)
-    query_block_starts = np.arange(0, length, BLOCK_SIZE)
+    query_size, key_size = block_shape
+    query_block_starts = np.arange(0, length, query_size, dtype=np.int32)
+    key_count = (length + key_size - 1) // key_size
 
     def visible_spans(tokens):
         """Return the state, query and message ranges, each capped at the current token."""
@@ -36,25 +83,37 @@ def flex_mask(bounds, device):
     # and prompts. The first and last tokens give us the extremes of each block.
     earliest_start, shared_end = visible_spans(query_block_starts)
     shared_start, latest_end = visible_spans(
-        np.minimum(query_block_starts + BLOCK_SIZE, length) - 1
+        np.minimum(query_block_starts + query_size, length) - 1
     )
-    key_block_starts = query_block_starts[None, None, :]
-    potentially_visible_blocks = (
-        (key_block_starts + BLOCK_SIZE > earliest_start[:, :, None])
-        & (key_block_starts < latest_end[:, :, None])
-    ).any(0)
-    fully_visible_blocks = (
-        (key_block_starts >= shared_start[:, :, None])
-        & (key_block_starts + BLOCK_SIZE <= shared_end[:, :, None])
-    ).any(0)
 
-    def block_counts_and_indices(selected):
-        """List the selected key blocks for each query block and count them before padding."""
-        counts = selected.sum(1, dtype=np.int32)
-        row, column = np.nonzero(selected)
-        slots = np.arange(len(row)) - np.repeat(np.cumsum(counts) - counts, counts)
-        table = np.zeros(selected.shape, dtype=np.int32)
-        table[row, slots] = column
+    def block_indices(starts, ends):
+        """List blocks in the state, query and message spans without counting overlaps twice."""
+        first = starts // key_size
+        stop = ends // key_size
+        first[1] = np.maximum(first[1], stop[0])
+        first[2] = np.maximum(first[2], np.maximum(stop[0], stop[1]))
+        widths = np.maximum(stop - first, 0).T
+        rows, spans = np.nonzero(widths)
+        lengths = widths[rows, spans]
+        # Each span starts at its own key block. Subtracting the preceding
+        # lengths restarts the count at zero for each span.
+        offsets = lengths.cumsum() - lengths
+        columns = np.arange(lengths.sum()) - np.repeat(offsets - first[spans, rows], lengths)
+        return np.repeat(rows, lengths), columns
+
+    # Rounding outwards includes blocks that contain even one visible key.
+    # Rounding inwards leaves only blocks that every token can see in full.
+    partial = np.zeros((len(query_block_starts), key_count), dtype=bool)
+    partial[block_indices(earliest_start, latest_end + key_size - 1)] = True
+    full = block_indices(shared_start + key_size - 1, shared_end)
+    partial[full] = False
+
+    def block_counts_and_indices(rows, columns):
+        """Pack each row's key block indices into the first slots of its table."""
+        counts = np.bincount(rows, minlength=len(query_block_starts)).astype(np.int32)
+        table = np.zeros(partial.shape, dtype=np.int32)
+        slots = np.arange(len(rows)) - np.repeat(counts.cumsum() - counts, counts)
+        table[rows, slots] = columns
         return (
             torch.from_numpy(counts[None, None]).to(device),
             torch.from_numpy(table[None, None]).to(device),
@@ -70,11 +129,10 @@ def flex_mask(bounds, device):
             | (key >= message_start)
         )
 
-    partially_visible_blocks = potentially_visible_blocks & ~fully_visible_blocks
     return BlockMask.from_kv_blocks(
-        *block_counts_and_indices(partially_visible_blocks),
-        *block_counts_and_indices(fully_visible_blocks),
-        BLOCK_SIZE=BLOCK_SIZE,
+        *block_counts_and_indices(*np.nonzero(partial)),
+        *block_counts_and_indices(*full),
+        BLOCK_SIZE=block_shape,
         mask_mod=can_attend,
         seq_lengths=(length, length),
         # The reverse lookup is only needed for gradient computation.
@@ -89,7 +147,8 @@ def cumulative_lengths(lengths):
 
 def build_flex_batch_attention_layout(layouts, lengths, device):
     bounds = batch_bounds(layouts, lengths)
-    return flex_mask(bounds, device), flex_forward
+    block_shape, forward = flex_settings_for_device(device)
+    return flex_mask(bounds, device, block_shape), forward
 
 
 def batch_bounds(layouts, lengths):
@@ -103,37 +162,6 @@ def batch_bounds(layouts, lengths):
             np.frombuffer(layout["bounds"], np.int32).reshape(-1, 5) + offset
             for offset, layout in zip(cumulative_lengths(lengths)[:-1], layouts, strict=True)
         ]
-    )
-
-
-@torch.compile(fullgraph=True, dynamic=True)
-def state_attention(query, key, value, mask, scale):
-    # PyTorch may choose its decoding kernel when the batch has fewer than 128 tokens.
-    # We tested batches of 48 to 127 tokens on H100 with PyTorch 2.14 and CUDA graphs
-    # disabled. Decoding took 2 to 3 times as long as regular FlexAttention.
-    options = {
-        "FORCE_USE_FLEX_ATTENTION": True,
-        "USE_TMA": True,
-    }
-    value = value.transpose(1, 2).contiguous().transpose(1, 2)
-    return flex_attention(  # ty: ignore[no-matching-overload] -- backend-specific options.
-        query,
-        key,
-        value,
-        block_mask=mask,
-        scale=scale,
-        enable_gqa=query.shape[1] != key.shape[1],
-        kernel_options=options,
-    )
-
-
-def flex_forward(q, k, v, mask, scale):
-    return (
-        state_attention(
-            q.transpose(0, 1)[None], k.transpose(0, 1)[None], v.transpose(0, 1)[None], mask, scale
-        )
-        .squeeze(0)
-        .transpose(0, 1)
     )
 
 

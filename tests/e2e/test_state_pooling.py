@@ -95,7 +95,8 @@ def test_flex_option_isolation_at_block_boundaries(length):
 
 
 @pytest.mark.usefixtures("state_worker")
-def test_flex_block_tables_preserve_visibility_across_prompts():
+@pytest.mark.parametrize("shape", [(64, 64), (128, 64), (128, 128)])
+def test_flex_block_tables_preserve_visibility_across_prompts(shape):
     attention = importlib.import_module("social_jev.vllm.attention")
     # One block crosses a query boundary and another crosses the prompt boundary.
     layouts = [
@@ -106,20 +107,20 @@ def test_flex_block_tables_preserve_visibility_across_prompts():
         flex_attention_layout([199, 208, 213, 218], ["state", "query", "option", "option"]),
     ]
     lengths = [405, 219]
-    mask, _ = attention.build_flex_batch_attention_layout(layouts, lengths, "cpu")
+    mask = attention.flex_mask(attention.batch_bounds(layouts, lengths), "cpu", shape)
     tokens = torch.arange(sum(lengths))
     expected = mask.mask_mod(0, 0, tokens[:, None], tokens[None, :])
 
     # Flex skips absent blocks and bypasses the token check for full blocks.
     actual = torch.zeros_like(expected)
-    size = attention.BLOCK_SIZE
+    size, key_size = mask.BLOCK_SIZE
     for row, start in enumerate(range(0, sum(lengths), size)):
         rows = slice(start, start + size)
         for col in mask.kv_indices[0, 0, row, : mask.kv_num_blocks[0, 0, row]]:
-            keys = slice(col * size, (col + 1) * size)
+            keys = slice(col * key_size, (col + 1) * key_size)
             actual[rows, keys] = expected[rows, keys]
         for col in mask.full_kv_indices[0, 0, row, : mask.full_kv_num_blocks[0, 0, row]]:
-            actual[rows, col * size : (col + 1) * size] = True
+            actual[rows, col * key_size : (col + 1) * key_size] = True
     assert torch.equal(actual, expected)
 
 
@@ -641,3 +642,23 @@ def test_invalid_server_attention_setting():
         TypeError, match=r"attention_config.*Replace the unsupported set.*JSON-compatible"
     ):
         cli_arguments({"attention_config": {"backend": {"FLASH_ATTN"}}})
+
+
+@pytest.mark.parametrize(
+    ("architecture", "shape"),
+    [
+        ((8, 0), (128, 64)),
+        ((8, 9), (128, 64)),
+        ((9, 0), (64, 64)),
+        ((10, 0), (64, 64)),
+        ((12, 0), (128, 128)),
+    ],
+)
+def test_flex_settings(state_worker, architecture, shape):
+    block_shape, options = state_worker.attention.flex_attention_settings(architecture)
+    assert block_shape == shape
+    assert options == (
+        {"BLOCK_M": 64, "BLOCK_N": 64, "num_stages": 2, "num_warps": 4}
+        if architecture == (9, 0)
+        else {}
+    )
