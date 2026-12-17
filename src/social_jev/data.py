@@ -12,9 +12,11 @@ from math import isclose
 from random import Random
 from typing import TYPE_CHECKING, Literal
 
+import numpy as np
 import torch
 from torch.nn.utils.rnn import pad_sequence
 
+from .attention import AttentionLayout, message_spans
 from .types import OptionLabels, QueryLabel, QueryResult, Request
 
 if TYPE_CHECKING:
@@ -96,6 +98,8 @@ class TokenizedSample:
     query_ids: list[int] = field(default_factory=list)
     """Original query positions aligned with query messages."""
 
+    attention_layout: AttentionLayout | None = None
+
     @classmethod
     def from_sample(
         cls, sample: Sample, tokenizer: PreTrainedTokenizerBase, *, ids: list[int] | None = None
@@ -120,6 +124,40 @@ class TokenizedSample:
             [sample.metadata] * roles.count("query"),
             sample.query_ids,
         )
+
+    @property
+    def position_ids(self) -> np.ndarray:
+        """Logical positions of the real tokens in this sample."""
+        sequence = np.empty(self.message_boundaries[-1] + 1, dtype=np.int32)
+        state_length = query_length = longest_example = 0
+        for start, end, role in message_spans(self.message_boundaries, self.roles):
+            length = end - start
+            if role == "state":
+                state_length = length
+                query_length = longest_example = 0
+                offset = 0
+            elif role == "query":
+                query_length = length
+                longest_example = 0
+                offset = state_length
+            elif role == "example":
+                offset = state_length + query_length
+                longest_example = max(longest_example, length)
+            else:  # option
+                offset = state_length + query_length + longest_example
+            sequence[start:end] = np.arange(offset, offset + length, dtype=np.int32)
+        return sequence
+
+    @property
+    def option_positions(self) -> list[list[int]]:
+        """Final token index of each option, grouped by query."""
+        by_query = []
+        for role, end in zip(self.roles, self.message_boundaries, strict=True):
+            if role == "query":
+                by_query.append([])
+            elif role == "option":
+                by_query[-1].append(end)
+        return by_query
 
     def __len__(self) -> int:
         """Return the number of tokens."""
@@ -157,10 +195,14 @@ class TokenizedSample:
             query_ids=self.query_ids + other.query_ids,
         )
 
-    def split(  # noqa: C901 -- two explicit split modes, sharing message slicing.
-        self, *, on: Literal["option", "query"] = "option", maximum: int | None = None
+    def split(  # noqa: C901 -- keep the split modes together.
+        self, *, on: Literal["option", "query", "state"] = "option", maximum: int | None = None
     ) -> Iterator[TokenizedSample]:
-        """Yield candidates, or groups of complete queries that fit the limit."""
+        """Yield a whole passage, individual options, or length-limited query groups."""
+        if on == "state":
+            yield self
+            return
+
         state = self[:1]
         if on == "option":
             query = None
@@ -219,6 +261,7 @@ class TrainingBatch:
     """Packed sequences for training, validation and online evaluation, with optional labels."""
 
     input_ids: torch.Tensor
+    position_ids: torch.Tensor
     message_boundaries: list[list[int]]
     roles: list[list[str]]
     metadata: list[dict[str, str]]
@@ -233,13 +276,14 @@ class TrainingBatch:
         """Stack packed rows and align option coordinates, labels, and metadata."""
         groups: list[list[int]] = []
         positions = []
+        position_rows = np.zeros((len(samples), len(samples[0])), dtype=np.int64)
         for row, sample in enumerate(samples):
-            for end, role in zip(sample.message_boundaries, sample.roles, strict=True):
-                if role == "query":
-                    groups.append([])
-                elif role == "option":
-                    groups[-1].append(len(positions))
-                    positions.append((row, end))
+            ids = sample.position_ids
+            position_rows[row, : len(ids)] = ids
+            for ends in sample.option_positions:
+                first = len(positions)
+                positions.extend((row, end) for end in ends)
+                groups.append(list(range(first, len(positions))))
 
         labels = None
         if samples[0].labels is not None:
@@ -259,6 +303,7 @@ class TrainingBatch:
 
         return cls(
             input_ids=torch.tensor([sample.ids for sample in samples]),
+            position_ids=torch.from_numpy(position_rows),
             message_boundaries=[sample.message_boundaries for sample in samples],
             roles=[sample.roles for sample in samples],
             metadata=[values for sample in samples for values in sample.metadata],
@@ -282,6 +327,7 @@ class TrainingBatch:
         return replace(
             self,
             input_ids=self.input_ids.to(device),
+            position_ids=self.position_ids.to(device),
             option_indices=self.option_indices.to(device),
             option_positions=self.option_positions.to(device),
             labels=None if self.labels is None else self.labels.to(device),
@@ -292,8 +338,8 @@ class TrainingBatch:
 class Encoded:
     """Candidate inputs and their document/question output grouping."""
 
-    inputs: list[list[int]]
-    """Unpadded candidate sequences in document, question, and option order."""
+    inputs: list[TokenizedSample]
+    """Unpadded prompts in submission order, one per option or state."""
     requests: list[Request]
     """Original requests used to reconstruct nested results."""
 
@@ -495,13 +541,13 @@ class TokenizeStep(Step[TokenizedSample]):
 
 
 class SplitStep(Step[TokenizedSample]):
-    """Pull individual option sequences or length-limited groups of queries."""
+    """Pull whole passages, individual option sequences, or length-limited query groups."""
 
     def __init__(
         self,
         parent: Step[TokenizedSample],
         *,
-        split_on: Literal["option", "query"] = "option",
+        split_on: Literal["option", "query", "state"] = "option",
         seq_len: int | None = None,
     ):
         self.parent = parent
@@ -522,9 +568,13 @@ class SplitStep(Step[TokenizedSample]):
             if self.seq_len is None or len(sample) <= self.seq_len:
                 return sample
             if not self.warned:
+                reason = (
+                    "Skipped a passage because it exceeds seq_len."
+                    if self.split_on == "state"
+                    else "Skipped a query because its state, query, and options exceed seq_len."
+                )
                 warnings.warn(
-                    "Skipped a query because its state, query, and options exceed seq_len. "
-                    "Increase seq_len to include longer examples.",
+                    f"{reason} Increase seq_len to include longer examples.",
                     stacklevel=2,
                 )
                 self.warned = True
@@ -612,9 +662,15 @@ class Processor:
         []
     """
 
-    def __init__(self, tokenizer: PreTrainedTokenizerBase):
+    def __init__(
+        self,
+        tokenizer: PreTrainedTokenizerBase,
+        *,
+        splitting_strategy: Literal["option", "state"] = "option",
+    ):
         """Store immutable preparation settings; each encode builds its own chain."""
         self.tokenizer = tokenizer
+        self.splitting_strategy = splitting_strategy
 
     @staticmethod
     def template() -> str:
@@ -626,11 +682,8 @@ class Processor:
         items = [requests] if isinstance(requests, Request) else requests
         formatted = FormatStep(items)
         tokenized = TokenizeStep(formatted, self.tokenizer, batch_size=64, cache_messages=True)
-        split = SplitStep(tokenized)
-        inputs = []
-        while (sample := split.next()) is not None:
-            inputs.append(sample.ids)
-        return Encoded(inputs, items)
+        split = SplitStep(tokenized, split_on=self.splitting_strategy)
+        return Encoded(list(iter(split.next, None)), items)
 
     @staticmethod
     def decode(scores: list[float], encoded: Encoded) -> list[list[QueryResult]]:

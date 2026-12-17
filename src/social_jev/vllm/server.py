@@ -9,11 +9,25 @@ import subprocess
 import sys
 import threading
 import time
+from enum import Enum
+from functools import partial
 from http import HTTPStatus
 
 import httpx
 
-from . import engine_settings
+from ..data import TokenizedSample
+
+
+def serialize_enum(setting: str, value: object) -> str:
+    """vLLM looks up attention backends by enum name when parsing server arguments."""
+    if isinstance(value, Enum):
+        return value.name
+    message = (
+        f"Cannot serialize {setting} for the vLLM server. "
+        f"Replace the unsupported {type(value).__name__} with a "
+        "JSON-compatible value."
+    )
+    raise TypeError(message)
 
 
 def cli_arguments(settings: dict) -> list[str]:
@@ -24,7 +38,7 @@ def cli_arguments(settings: dict) -> list[str]:
         if isinstance(value, bool):
             arguments.append(flag if value else "--no-" + name.replace("_", "-"))
         elif isinstance(value, dict):
-            arguments.extend([flag, json.dumps(value)])
+            arguments.extend([flag, json.dumps(value, default=partial(serialize_enum, name))])
         elif isinstance(value, (list, tuple)):
             arguments.extend([flag, *map(str, value)])
         elif value is not None:
@@ -39,22 +53,22 @@ class Server:
         model: Self-contained scalar checkpoint to serve.
 
     Examples:
-        >>> server = Server(model)  # doctest: +SKIP
+        >>> from social_jev.vllm import engine_settings
+        >>> server = Server(model, **engine_settings())  # doctest: +SKIP
         >>> server.stop()  # doctest: +SKIP
     """
 
-    def __init__(self, model, **kwargs):
+    def __init__(self, model, **settings):
         if importlib.util.find_spec("vllm") is None:
             message = 'Install the optional backend with uv pip install "social-jev[vllm]" on Linux'
             raise ImportError(message)
-        from vllm.entrypoints.launchers.cli_args import (  # noqa: PLC0415  # ty: ignore[unresolved-import]
+        from vllm.entrypoints.common.cli_args import (  # noqa: PLC0415  # ty: ignore[unresolved-import]
             make_arg_parser,
         )
         from vllm.utils.argparse_utils import (  # noqa: PLC0415  # ty: ignore[unresolved-import]
             FlexibleArgumentParser,
         )
 
-        settings = engine_settings(**kwargs)
         settings["served_model_name"] = "social-jev"
         arguments = [str(model), *cli_arguments(settings)]
         parsed = make_arg_parser(FlexibleArgumentParser()).parse_args(arguments)
@@ -102,21 +116,21 @@ class Server:
         """Create the HTTP client on the loop that owns its connections."""
         self.client = httpx.AsyncClient(base_url=self.url, timeout=None)
 
-    async def submit_as_query_option_sequences(self, inputs: list[list[int]]) -> list[float]:
+    async def submit_as_query_option_sequences(self, inputs: list[TokenizedSample]) -> list[float]:
         assert self.client is not None
         response = await self.client.post(
             "/pooling",
             json={
                 "model": "social-jev",
                 "task": "embed",
-                "input": inputs,
+                "input": [sample.ids for sample in inputs],
             },
         )
         response.raise_for_status()
         entries = sorted(response.json()["data"], key=lambda entry: entry["index"])
         return [entry["data"][0] for entry in entries]
 
-    def process(self, inputs: list[list[int]]) -> list[float]:
+    def process(self, inputs: list[TokenizedSample]) -> list[float]:
         """Process token sequences synchronously and return scalar scores in input order."""
         if not inputs:
             return []
@@ -124,7 +138,7 @@ class Server:
             self.submit_as_query_option_sequences(inputs), self.loop
         ).result()
 
-    async def aprocess(self, inputs: list[list[int]]) -> list[float]:
+    async def aprocess(self, inputs: list[TokenizedSample]) -> list[float]:
         """Process token sequences asynchronously and return scalar scores in input order."""
         if not inputs:
             return []

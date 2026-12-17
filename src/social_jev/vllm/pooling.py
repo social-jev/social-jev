@@ -12,8 +12,12 @@ from vllm.model_executor.models.adapters import (  # ty: ignore[unresolved-impor
 from vllm.model_executor.models.qwen3 import (  # ty: ignore[unresolved-import]
     Qwen3ForCausalLM,
 )
+from vllm.v1.worker.gpu.model_states.default import (  # ty: ignore[unresolved-import]
+    DefaultModelState,
+)
 
 from ..model import DecisionHead
+from .batching import StateSplitModelState
 
 
 class ScalarPooler(Pooler):
@@ -29,6 +33,7 @@ class ScalarPooler(Pooler):
     def __init__(self, config):
         """Create the replicated scalar head on the worker's allocation device."""
         super().__init__()
+        self.state_split_metadata = None
         self.decision_head = DecisionHead(config.backbone_config.hidden_size)
 
     def get_supported_tasks(self):
@@ -37,11 +42,16 @@ class ScalarPooler(Pooler):
 
     def forward(self, hidden_states, pooling_metadata):
         """Select the final token and return raw logits without normalization."""
-        cursor = pooling_metadata.get_pooling_cursor()
-        hidden = hidden_states[cursor.last_token_indices_gpu]
+        batch = self.state_split_metadata
+        self.state_split_metadata = None
+        if batch is None:
+            indices = pooling_metadata.get_pooling_cursor().last_token_indices_gpu
+        else:
+            indices = batch.option_positions
+        hidden = hidden_states[indices]
         dtype = next(self.decision_head.parameters()).dtype
-        logits = self.decision_head(hidden.to(dtype)).float().unsqueeze(-1)
-        return list(logits.unbind())
+        scores = self.decision_head(hidden.to(dtype)).float()
+        return list(scores.split(1 if batch is None else batch.option_counts))
 
 
 class PoolingModel(as_embedding_model(Qwen3ForCausalLM)):
@@ -59,11 +69,21 @@ class PoolingModel(as_embedding_model(Qwen3ForCausalLM)):
     def __init__(self, *, vllm_config, prefix=""):
         """Replace the embedding wrapper's default pooler with scalar scoring."""
         config = vllm_config.model_config.hf_config
+        state_split = getattr(config, "state_split_attention_backend", None) is not None
+        if state_split and not vllm_config.use_v2_model_runner:
+            message = "State splitting requires the vLLM V2 model runner."
+            raise ValueError(message)
+
         backbone_view = vllm_config.with_hf_config(
             config.backbone_config, architectures=["Qwen3ForCausalLM"]
         )
         super().__init__(vllm_config=backbone_view, prefix=prefix)
         self.pooler = ScalarPooler(config)
+        self.state_split = state_split
+
+    def get_model_state_cls(self):
+        """Select batch preparation once when vLLM initializes the model."""
+        return StateSplitModelState if self.state_split else DefaultModelState
 
     def load_weights(self, weights):
         """Route backbone weights to native loading and head weights to the pooler."""

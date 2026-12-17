@@ -18,7 +18,7 @@ from transformers import (
     Qwen3Model,
 )
 
-from .attention import AttentionMask, Positions
+from .attention import AttentionMask
 from .data import InferenceBatch, Processor, TrainingBatch
 from .evaluation import evaluate
 from .metrics import accuracy
@@ -176,7 +176,7 @@ class SocialJevModel(PreTrainedModel):
         input_ids = batch.input_ids
         if isinstance(batch, TrainingBatch):
             attention_mask = {"full_attention": AttentionMask(batch).value}
-            position_ids = Positions(batch).value
+            position_ids = batch.position_ids
             option_positions = batch.option_positions
             option_indices = batch.option_indices
         else:
@@ -253,7 +253,16 @@ class SocialJev:
         return self.local_processor
 
     @classmethod
-    def from_pretrained(cls, model, *, backend=None, serve=False, **kwargs):
+    def from_pretrained(  # noqa: C901 -- resolve the model and backend together.
+        cls,
+        model,
+        *,
+        backend=None,
+        serve=False,
+        splitting_strategy="option",
+        attention_backend="auto",
+        **kwargs,
+    ):
         """Load a checkpoint and configure its inference backend.
 
         Args:
@@ -262,6 +271,13 @@ class SocialJev:
                 Transformers.
             serve: Launch a managed vLLM HTTP server. Requires backend="vllm".
                 Otherwise, inference runs through the local backend.
+            splitting_strategy: With "option" (default), vLLM receives one prompt per
+                option. With "state", it processes all queries and options for a state
+                together. State splitting may improve throughput for states with
+                multiple queries or queries with many options.
+            attention_backend: With "auto" (default), vLLM uses the first available
+                backend in the order FA4, FA3, FlexAttention. Explicitly requesting
+                an unavailable backend raises an exception.
             **kwargs: Arguments forwarded to the selected backend's model loader.
                 Transformers accepts options such as device_map and dtype.
                 vLLM accepts options such as tensor_parallel_size,
@@ -292,6 +308,23 @@ class SocialJev:
         if backend not in {"transformers", "vllm"} or (serve and backend != "vllm"):
             message = "Choose transformers offline, vllm offline, or vllm with serve=True"
             raise ValueError(message)
+        if splitting_strategy not in ("option", "state"):
+            message = f"Unsupported splitting_strategy {splitting_strategy!r}"
+            raise ValueError(message)
+        if backend == "transformers" and (
+            splitting_strategy != "option" or attention_backend != "auto"
+        ):
+            message = "Use backend='vllm' to configure vLLM splitting and attention."
+            raise ValueError(message)
+        if serve and splitting_strategy == "state":
+            message = "State splitting requires local vLLM until HTTP supports message boundaries."
+            raise ValueError(message)
+        if backend == "vllm":
+            from .vllm import engine_settings  # noqa: PLC0415
+
+            kwargs = engine_settings(
+                splitting_strategy=splitting_strategy, attention_backend=attention_backend, **kwargs
+            )
         if isinstance(model, Path):
             model = model.expanduser().resolve()
         else:
@@ -319,8 +352,10 @@ class SocialJev:
             else:
                 from .vllm.offline import VllmEngine  # noqa: PLC0415
 
-                engine = VllmEngine(model, **kwargs)
-        processor = Processor(cast("PreTrainedTokenizerBase", tokenizer))
+                engine = VllmEngine(model, splitting_strategy=splitting_strategy, **kwargs)
+        processor = Processor(
+            cast("PreTrainedTokenizerBase", tokenizer), splitting_strategy=splitting_strategy
+        )
         return cls(processor, engine, serve=serve)
 
     @classmethod

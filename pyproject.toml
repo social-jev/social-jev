@@ -6,7 +6,7 @@ license = "MIT"
 license-files = ["LICENSE"]
 readme = "README.md"
 requires-python = ">=3.12"
-dependencies = ["torch>=2.14,<2.15", "transformers>=5.18,<6", "pydantic>=2", "datasets>=4.1.1"]
+dependencies = ["numpy", "torch>=2.14,<2.15", "transformers>=5.18,<6", "pydantic>=2", "datasets>=4.1.1"]
 
 [project.optional-dependencies]
 # later Vast SDK releases pin Pillow incompatibly with vLLM
@@ -19,7 +19,7 @@ compute = [
     "uvicorn",
     "httpx",
 ]
-vllm = ["vllm==0.33.0", "httpx"]
+vllm = ["vllm==0.33.0", "httpx", "triton; sys_platform == 'linux'", "nvidia-cutlass-dsl; sys_platform == 'linux'"]
 optim = ["async-gepa", "instructor>=1.17"]
 train = ["huggingface-hub", "torchtitan==0.3.0; sys_platform == 'linux'"]
 
@@ -144,6 +144,9 @@ on_dependency_change = "rerun"
 
 [tool.setuptools.package-data]
 social_jev = ["py.typed", "templates/*.jinja"]
+
+[tool.deptry.package_module_name_map]
+nvidia-cutlass-dsl = "cutlass"
 
 [tool.deptry]
 known_first_party = ["social_jev", "fineweb"]

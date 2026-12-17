@@ -32,7 +32,7 @@ class OptionTokenModel(torch.nn.Module):
         return self.scale.device
 
     def process(self, inputs):
-        return [float(tokens[-2] * self.scale) for tokens in inputs]
+        return [float(sample.ids[-2] * self.scale) for sample in inputs]
 
     def forward(self, batch):
         rows, ends = batch.option_positions.unbind(-1)

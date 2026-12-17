@@ -15,6 +15,7 @@ from social_jev.transformers import TransformersEngine
 def test_local_queries_share_engine_and_keep_results_with_their_call(  # noqa: C901 -- Exercise one complete local engine lifecycle.
     checkpoint, monkeypatch
 ):
+    monkeypatch.setattr("social_jev.vllm.resolve_attention_backend", lambda _: "flex")
     monkeypatch.delenv("VLLM_WORKER_MULTIPROC_METHOD", raising=False)
     reference = SocialJev.from_pretrained(checkpoint)
     items = [
@@ -22,6 +23,7 @@ def test_local_queries_share_engine_and_keep_results_with_their_call(  # noqa: C
         Request(state="S S", queries=[Query(text="R", options=["C", "B", "A"])]),
     ]
     expected = [reference.query(item) for item in items]
+    samples = {tuple(sample.ids): sample for sample in reference.processor.encode(items).inputs}
     reference.stop()
     seen = set()
     active = set()
@@ -45,11 +47,14 @@ def test_local_queries_share_engine_and_keep_results_with_their_call(  # noqa: C
             active.add(request_id)
             try:
                 assert params.task == "embed"
+                assert params is model.engine.pooling_params
+                assert not hasattr(params, "extra_kwargs")
                 if self.hold:
                     await asyncio.sleep(60)
                 await asyncio.sleep(0.01)
                 overlap.append(len(active))
-                score = self.model.process([prompt["prompt_token_ids"]])[0]
+                sample = samples[tuple(prompt["prompt_token_ids"])]
+                score = self.model.process([sample])[0]
                 yield SimpleNamespace(
                     finished=True, outputs=SimpleNamespace(data=torch.tensor(score))
                 )

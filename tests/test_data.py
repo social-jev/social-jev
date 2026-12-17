@@ -5,7 +5,7 @@ import pytest
 import torch
 from torch.nn.attention.flex_attention import create_mask
 
-from social_jev.attention import AttentionMask, Positions
+from social_jev.attention import AttentionMask
 from social_jev.data import (
     CollateStep,
     PackAndPadStep,
@@ -114,6 +114,35 @@ def test_option_split_keeps_query_and_option_order():
     assert all(row.roles == ["state", "query", "option"] for row in rows)
 
 
+def test_four_options_restart_positions_and_have_distinct_endpoints():
+    # A, B, C, and D contain one, two, three, and four tokens respectively.
+    passage = tokenized([2, 1, 1, 2, 3, 4], ["state", "query", *(["option"] * 4)])
+    assert passage.position_ids.dtype.name == "int32"
+    assert passage.position_ids.tolist() == [0, 1, 2, 3, 3, 4, 3, 4, 5, 3, 4, 5, 6]
+    assert passage.option_positions == [[3, 5, 8, 12]]
+
+
+def test_state_split_yields_the_whole_passage_once():
+    passage = tokenized(
+        [2, 1, 1, 1, 1, 1, 1],
+        ["state", "query", "option", "option", "query", "option", "option"],
+    )
+    split = SplitStep(Source([passage]), split_on="state")
+    assert split.next() is passage
+    assert split.next() is None
+
+
+def test_overlength_state_split_warns_once_and_continues():
+    roles = ["state", "query", "option", "option"]
+    long = tokenized([2, 1, 1, 1], roles)
+    fitting = tokenized([1, 1, 1, 1], roles)
+    split = SplitStep(Source([long, long, fitting]), split_on="state", seq_len=4)
+    with pytest.warns(UserWarning, match="Skipped a passage") as warnings:
+        assert split.next() is fitting
+    assert len(warnings) == 1
+    assert split.next() is None
+
+
 def test_overlength_queries_warn_once_and_preserve_following_queries():
     original = tokenized(
         [2, 4, 1, 4, 1, 1, 1],
@@ -168,7 +197,8 @@ def test_collation_aligns_labels_and_positions_including_partial_batch():
     assert batch.query_ids == [0, 0]
     torch.testing.assert_close(batch.labels, torch.tensor([[0.2, 0.3, 0.5], [0, 1, 0]]))
     assert batch.option_indices.tolist() == [[0, 1, 2], [3, 4, -1]]
-    assert Positions(batch).value.tolist() == [[0, 1, 2, 3, 3, 3], [0, 1, 2, 3, 3, 0]]
+    assert batch.position_ids.dtype == torch.long
+    assert batch.position_ids.tolist() == [[0, 1, 2, 3, 3, 3], [0, 1, 2, 3, 3, 0]]
     assert torch.equal(batch.input_ids[1, -1], torch.tensor(99))
     assert batches.next() is None
 
@@ -195,4 +225,5 @@ def test_packed_attention_preserves_examples_and_isolates_options_and_samples():
     for row, columns in enumerate(visible):
         expected[row, columns] = True
     torch.testing.assert_close(mask[0, 0], expected)
-    assert Positions(batch).value.tolist() == [[0, 1, 2, 2, 3, 3, 0, 1, 2, 0]]
+    assert batch.position_ids.dtype == torch.long
+    assert batch.position_ids.tolist() == [[0, 1, 2, 2, 3, 3, 0, 1, 2, 0]]
