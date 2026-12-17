@@ -49,10 +49,18 @@ def engine_settings(*, splitting_strategy="option", attention_backend="auto", **
             "Use splitting_strategy='option' or set VLLM_BATCH_INVARIANT=0 before starting vLLM."
         )
         raise ValueError(message)
+    hf_overrides = kwargs.get("hf_overrides") or {}
+    if "state_split_attention_backend" in hf_overrides:
+        message = (
+            "SocialJev manages state_split_attention_backend internally. "
+            "Remove it from hf_overrides and configure splitting_strategy "
+            "and attention_backend directly in SocialJev.from_pretrained()."
+        )
+        raise ValueError(message)
     attention_backend = resolve_attention_backend(attention_backend)
     settings = dict(kwargs)
     settings["hf_overrides"] = {
-        **(settings.get("hf_overrides") or {}),
+        **hf_overrides,
         "architectures": ["SocialJevPoolingModel"],
     }
     pooler = config_dict(settings.get("pooler_config"))

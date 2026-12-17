@@ -675,3 +675,13 @@ def test_state_batch_invariance_fails_before_loading(monkeypatch, state_worker):
     assert (
         engine_settings(attention_backend="flex")["attention_config"]["backend"] == "FLEX_ATTENTION"
     )
+
+
+@pytest.mark.parametrize("strategy", ["option", "state"])
+def test_state_split_backend_is_reserved(strategy):
+    with pytest.raises(ValueError, match=r"Remove it from hf_overrides.*splitting_strategy"):
+        engine_settings(
+            splitting_strategy=strategy,
+            attention_backend="flex",
+            hf_overrides={"state_split_attention_backend": "flex"},
+        )
