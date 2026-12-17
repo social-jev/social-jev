@@ -6,7 +6,6 @@
 
 """Disjoint ancestor/self attention using installed FA3, without repeated ancestor KV."""
 
-import torch
 import triton  # ty: ignore[unresolved-import]
 import triton.language as tl  # ty: ignore[unresolved-import]
 from vllm.v1.attention.backends.fa_utils import (  # ty: ignore[unresolved-import]
@@ -26,7 +25,8 @@ def merge_kernel(  # noqa: PLR0913, PLR0917 -- Triton kernel tensor inputs and s
     state_output_indices,
     query_output_indices,
     output,
-    num_tokens,
+    update_indices,
+    num_updates,
     head_dim: tl.constexpr,
     message_stride,
     state_stride,
@@ -37,24 +37,25 @@ def merge_kernel(  # noqa: PLR0913, PLR0917 -- Triton kernel tensor inputs and s
     query_lse_stride,
     block_size: tl.constexpr,
 ):
-    row = tl.program_id(0) * 16 + tl.arange(0, 16)
+    update = tl.program_id(0) * 16 + tl.arange(0, 16)
+    row = tl.load(update_indices + update, update < num_updates, other=-1)
     head = tl.program_id(1)
     d = tl.arange(0, block_size)
-    state_idx = tl.load(state_output_indices + row, row < num_tokens, other=-1)
-    query_idx = tl.load(query_output_indices + row, row < num_tokens, other=-1)
+    state_idx = tl.load(state_output_indices + row, row >= 0, other=-1)
+    query_idx = tl.load(query_output_indices + row, row >= 0, other=-1)
     message_lse = tl.load(
         message_lse_ptr + head * message_lse_stride[0] + row * message_lse_stride[1],
-        row < num_tokens,
+        row >= 0,
         other=0,
     )
     state_lse = tl.load(
         state_lse_ptr + head * state_lse_stride[0] + state_idx * state_lse_stride[1],
-        (row < num_tokens) & (state_idx >= 0),
+        (row >= 0) & (state_idx >= 0),
         other=-float("inf"),
     )
     query_lse = tl.load(
         query_lse_ptr + head * query_lse_stride[0] + query_idx * query_lse_stride[1],
-        (row < num_tokens) & (query_idx >= 0),
+        (row >= 0) & (query_idx >= 0),
         other=-float("inf"),
     )
     # FA3 normalizes attention separately within each group of tokens.
@@ -69,7 +70,7 @@ def merge_kernel(  # noqa: PLR0913, PLR0917 -- Triton kernel tensor inputs and s
         + row[:, None] * message_stride[0]
         + head * message_stride[1]
         + d[None, :] * message_stride[2],
-        (row[:, None] < num_tokens) & (d[None, :] < head_dim),
+        (row[:, None] >= 0) & (d[None, :] < head_dim),
         other=0,
     ).to(tl.float32)
     state_values = tl.load(
@@ -77,7 +78,7 @@ def merge_kernel(  # noqa: PLR0913, PLR0917 -- Triton kernel tensor inputs and s
         + state_idx[:, None] * state_stride[0]
         + head * state_stride[1]
         + d[None, :] * state_stride[2],
-        (row[:, None] < num_tokens) & (state_idx[:, None] >= 0) & (d[None, :] < head_dim),
+        (row[:, None] >= 0) & (state_idx[:, None] >= 0) & (d[None, :] < head_dim),
         other=0,
     ).to(tl.float32)
     query_values = tl.load(
@@ -85,7 +86,7 @@ def merge_kernel(  # noqa: PLR0913, PLR0917 -- Triton kernel tensor inputs and s
         + query_idx[:, None] * query_stride[0]
         + head * query_stride[1]
         + d[None, :] * query_stride[2],
-        (row[:, None] < num_tokens) & (query_idx[:, None] >= 0) & (d[None, :] < head_dim),
+        (row[:, None] >= 0) & (query_idx[:, None] >= 0) & (d[None, :] < head_dim),
         other=0,
     ).to(tl.float32)
     result = (
@@ -99,7 +100,7 @@ def merge_kernel(  # noqa: PLR0913, PLR0917 -- Triton kernel tensor inputs and s
         + head * output_stride[1]
         + d[None, :] * output_stride[2],
         result,
-        (row[:, None] < num_tokens) & (d[None, :] < head_dim),
+        (row[:, None] >= 0) & (d[None, :] < head_dim),
     )
 
 
@@ -134,11 +135,12 @@ def attend(q, k, v, metadata, scale=None):
     outputs = []
     for name in ("state", "query"):
         group = metadata[name]
+        keys = group["key_indices"]
         outputs.append(
             flash(
                 q.index_select(0, group["query_indices"]),
-                k.index_select(0, group["key_indices"]),
-                v.index_select(0, group["key_indices"]),
+                k if keys is None else k.index_select(0, keys),
+                v if keys is None else v.index_select(0, keys),
                 group["cu_seqlens_q"],
                 group["cu_seqlens_k"],
                 group["max_seqlen_q"],
@@ -147,12 +149,16 @@ def attend(q, k, v, metadata, scale=None):
             )
         )
     (state_output, state_lse), (query_output, query_lse) = outputs
-    out = torch.empty_like(q)
-    n, h, d = q.shape
+    # State tokens already have their final outputs. Only query and option
+    # rows need to combine attention from more than one group.
+    out = message_output
+    update_indices = metadata["state"]["query_indices"]
+    num_updates = update_indices.numel()
+    _, h, d = q.shape
     # With Triton 3.8, ty misreads the signatures of cdiv and next_power_of_2.
     # It also checks num_warps against the kernel parameters, although Triton
     # consumes that option when it launches the kernel.
-    merge_kernel[(triton.cdiv(n, 16), h)](  # ty: ignore[invalid-argument-type]
+    merge_kernel[(triton.cdiv(num_updates, 16), h)](  # ty: ignore[invalid-argument-type]
         message_output,
         message_lse,
         state_output,
@@ -162,7 +168,8 @@ def attend(q, k, v, metadata, scale=None):
         metadata["state"]["output_indices"],
         metadata["query"]["output_indices"],
         out,
-        n,
+        update_indices,
+        num_updates,
         d,
         message_output.stride(),
         state_output.stride(),

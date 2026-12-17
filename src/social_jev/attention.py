@@ -77,90 +77,104 @@ def flex_attention_layout(boundaries, roles):
     return {"bounds": visibility_bounds(boundaries, roles).tobytes()}
 
 
-def fa3_attention_layout(boundaries, roles):  # noqa: C901 -- index disjoint state and query spans.
+def fa3_attention_layout(boundaries, roles):
     """Index the three disjoint attention calculations: own message, state and query."""
     layout = {}
-    groups = {"state": [], "query": []}
+    query_regions = []
     query_start = query_end = 0
     for start, end, role in message_spans(boundaries, roles):
         if role == "query":
             if query_end and query_end < start:
-                groups["query"].append((query_end, start, query_start, query_end))
+                query_regions.append((query_end, start, query_start, query_end))
             query_start, query_end = start, end
     length = boundaries[-1] + 1
     state_end = boundaries[0] + 1
     if query_end and query_end < length:
-        groups["query"].append((query_end, length, query_start, query_end))
-    if state_end < length:
-        groups["state"].append((state_end, length, 0, state_end))
+        query_regions.append((query_end, length, query_start, query_end))
+    # The state occupies the first part of the original key and value tensors.
+    # The remaining keys stay in place with zero queries assigned to them.
+    suffix = np.arange(state_end, length, dtype=np.int32)
+    state_rows = np.full(length, -1, np.int32)
+    state_rows[state_end:] = np.arange(len(suffix), dtype=np.int32)
+    layout["state"] = [
+        suffix.tobytes(),
+        np.asarray([0, len(suffix), len(suffix)], np.int32).tobytes(),
+        np.asarray([0, state_end, length], np.int32).tobytes(),
+        state_rows.tobytes(),
+    ]
     layout["message_cu_seqlens"] = np.asarray(
         [0, *(end + 1 for end in boundaries)], np.int32
     ).tobytes()
-    for name, regions in groups.items():
-        indices = []
-        for col in (0, 2):
-            segments = [np.arange(r[col], r[col + 1], dtype=np.int32) for r in regions]
-            indices.append(np.concatenate(segments) if segments else np.empty(0, np.int32))
-            indices.append(np.asarray([0, *np.cumsum([len(seg) for seg in segments])], np.int32))
-        mapping = np.full(length, -1, np.int32)
-        mapping[indices[0]] = np.arange(len(indices[0]), dtype=np.int32)
-        layout[name] = [array.tobytes() for array in (*indices, mapping)]
+    indices = []
+    for col in (0, 2):
+        segments = [np.arange(r[col], r[col + 1], dtype=np.int32) for r in query_regions]
+        indices.append(np.concatenate(segments) if segments else np.empty(0, np.int32))
+        indices.append(np.asarray([0, *np.cumsum([len(seg) for seg in segments])], np.int32))
+    mapping = np.full(length, -1, np.int32)
+    mapping[indices[0]] = np.arange(len(indices[0]), dtype=np.int32)
+    layout["query"] = [array.tobytes() for array in (*indices, mapping)]
     return layout
+
+
+FA4_KEY_BLOCK_SIZE = 128
+
+
+def fa4_block_shape(architecture):
+    # We tested H100 and B200. B300 and Thor follow the same two-stage
+    # query block rule as B200 in the FlashAttention bundled with vLLM 0.33.
+    return (256 if architecture[0] in (10, 11) else 128, FA4_KEY_BLOCK_SIZE)
 
 
 def fa4_attention_layout(boundaries, roles):
-    """Classify 128-token FA4 blocks as full, partial or invisible on CPU."""
-    layout = {}
     bounds = visibility_bounds(boundaries, roles)
-    layout["bounds"] = bounds.tobytes()
-    layout["tiles"] = attention_tiles(bounds)
-    return layout
+    block_shape = fa4_block_shape(torch.cuda.get_device_capability())
+    # FA4 numbers keys from zero within each state. Only the other four
+    # boundaries are needed to decide which keys each token can see.
+    return {
+        "bounds": bounds[:, 1:].tobytes(),
+        "block_shape": block_shape,
+        "tiles": attention_tiles(bounds, block_shape),
+    }
 
 
-def attention_tiles(bounds, block_size=128):
-    num_tokens = len(bounds)
-    num_blocks = (num_tokens + block_size - 1) // block_size
-    key_block_starts = np.arange(num_blocks) * block_size
-    key_block_ends = key_block_starts + block_size
-    partial_counts, full_counts = np.zeros((2, num_blocks), np.int32)
-    partial_ids, full_ids = np.zeros((2, num_blocks, num_blocks), np.int32)
-    for row, block_start in enumerate(range(0, num_tokens, block_size)):
-        block_end = min(block_start + block_size, num_tokens)
-        message_starts = bounds[block_start:block_end, 4]
-        segment_starts = np.r_[
-            block_start, block_start + 1 + np.flatnonzero(message_starts[1:] != message_starts[:-1])
-        ]
-        segment_ends = np.r_[segment_starts[1:], block_end]
-        state_start, state_end, query_start, query_end, message_start = bounds[segment_starts].T[
-            :, :, None
-        ]
+def attention_tiles(bounds, block_shape):
+    """Classify key blocks for every row of FA4 blocks in one state."""
+    query_size, key_size = block_shape
+    query_starts = np.arange(0, len(bounds), query_size)
+    key_starts = np.arange(0, len(bounds), key_size)
 
-        def count_overlapping_tokens(a, b):
-            return np.maximum(0, np.minimum(key_block_ends, b) - np.maximum(key_block_starts, a))
+    # Each segment belongs to one message and one row of blocks. Within
+    # a segment, each successive token can see one more key.
+    new_segment = np.empty(len(bounds), dtype=bool)
+    new_segment[1:] = bounds[1:, 4] != bounds[:-1, 4]
+    new_segment[::query_size] = True
+    first = np.flatnonzero(new_segment)
+    ends = np.r_[first[1:], len(bounds)]
+    first_segments = np.searchsorted(first, query_starts)
+    state_start, state_end, query_start, query_end, message_start = bounds[first].T[:, :, None]
 
-        visible_prefix_tokens = (message_start != state_start) * count_overlapping_tokens(
-            state_start, state_end
-        )
-        visible_prefix_tokens += (
-            (query_start != message_start) & (query_start >= state_end)
-        ) * count_overlapping_tokens(query_start, query_end)
-        potentially_visible_blocks = (
-            visible_prefix_tokens + count_overlapping_tokens(message_start, segment_ends[:, None])
-            > 0
-        ).any(axis=0)
-        fully_visible_blocks = (
-            visible_prefix_tokens
-            + count_overlapping_tokens(message_start, segment_starts[:, None] + 1)
-            == block_size
-        ).all(axis=0)
-        for mask, counts, indices in (
-            (fully_visible_blocks, full_counts, full_ids),
-            (potentially_visible_blocks & ~fully_visible_blocks, partial_counts, partial_ids),
-        ):
-            selected = np.flatnonzero(mask)
-            counts[row] = len(selected)
-            indices[row, : len(selected)] = selected
-    return [a.tobytes() for a in (partial_counts, partial_ids, full_counts, full_ids)]
+    def overlap(start, end):
+        """Count keys inside both a visible span and each key block."""
+        return np.maximum(0, np.minimum(key_starts + key_size, end) - np.maximum(key_starts, start))
+
+    shared = overlap(state_start, np.minimum(state_end, message_start))
+    shared += overlap(query_start, np.minimum(query_end, message_start))
+    # The last token determines whether any key is visible. A block can
+    # bypass the mask only if the first token of every segment sees every key.
+    visible = np.logical_or.reduceat(
+        shared + overlap(message_start, ends[:, None]) > 0, first_segments, axis=0
+    )
+    fully_visible = np.logical_and.reduceat(
+        shared + overlap(message_start, first[:, None] + 1) == key_size, first_segments, axis=0
+    )
+
+    def block_table(selected):
+        counts = selected.sum(axis=1, dtype=np.int32)
+        indices = np.zeros(selected.shape, np.int32)
+        indices[np.arange(len(key_starts)) < counts[:, None]] = np.nonzero(selected)[1]
+        return counts.tobytes(), indices.tobytes()
+
+    return [*block_table(visible & ~fully_visible), *block_table(fully_visible)]
 
 
 ATTENTION_LAYOUTS = {

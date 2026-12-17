@@ -1,5 +1,6 @@
 """Optional vLLM execution settings shared by offline and online inference."""
 
+import os
 from dataclasses import asdict, is_dataclass
 
 from ..attention import AttentionLayout
@@ -34,25 +35,32 @@ def resolve_attention_backend(attention_backend):  # noqa: C901 -- keep backend 
     raise ValueError(message)
 
 
+def config_dict(config):
+    """vLLM accepts both dataclass instances and dictionaries for its settings."""
+    return asdict(config) if is_dataclass(config) else dict(config or {})
+
+
 def engine_settings(*, splitting_strategy="option", attention_backend="auto", **kwargs) -> dict:
     """Combine caller settings with the required classification integration."""
+    state_split = splitting_strategy == "state"
+    if state_split and int(os.getenv("VLLM_BATCH_INVARIANT", "0")):
+        message = (
+            "State splitting does not yet guarantee batch-invariant results. "
+            "Use splitting_strategy='option' or set VLLM_BATCH_INVARIANT=0 before starting vLLM."
+        )
+        raise ValueError(message)
     attention_backend = resolve_attention_backend(attention_backend)
     settings = dict(kwargs)
-    state_split = splitting_strategy == "state"
     settings["hf_overrides"] = {
         **(settings.get("hf_overrides") or {}),
         "architectures": ["SocialJevPoolingModel"],
     }
-    pooler = settings.get("pooler_config") or {}
-    if is_dataclass(pooler):
-        pooler = asdict(pooler)
+    pooler = config_dict(settings.get("pooler_config"))
     settings["pooler_config"] = {
         **pooler,
         "seq_pooling_type": "LAST",
     }
-    attention = settings.get("attention_config") or {}
-    if is_dataclass(attention):
-        attention = asdict(attention)
+    attention = config_dict(settings.get("attention_config"))
     if attention.get("backend_per_kind"):
         message = (
             "attention_config.backend_per_kind overrides the attention backend "
@@ -72,11 +80,10 @@ def engine_settings(*, splitting_strategy="option", attention_backend="auto", **
             enable_chunked_prefill=False,
         )
     else:
-        config = dict(attention)
-        config["backend"] = "FLEX_ATTENTION" if attention_backend == "flex" else "FLASH_ATTN"
+        attention["backend"] = "FLEX_ATTENTION" if attention_backend == "flex" else "FLASH_ATTN"
         if attention_backend != "flex":
-            config["flash_attn_version"] = int(attention_backend[-1])
-        settings["attention_config"] = config
+            attention["flash_attn_version"] = int(attention_backend[-1])
+        settings["attention_config"] = attention
     return settings
 
 

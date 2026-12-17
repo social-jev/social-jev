@@ -95,7 +95,8 @@ def test_flex_option_isolation_at_block_boundaries(length):
 
 
 @pytest.mark.usefixtures("state_worker")
-def test_flex_block_tables_preserve_visibility_across_prompts():
+@pytest.mark.parametrize("shape", [(64, 64), (128, 64), (128, 128)])
+def test_flex_block_tables_preserve_visibility_across_prompts(shape):
     attention = importlib.import_module("social_jev.vllm.attention")
     # One block crosses a query boundary and another crosses the prompt boundary.
     layouts = [
@@ -106,20 +107,20 @@ def test_flex_block_tables_preserve_visibility_across_prompts():
         flex_attention_layout([199, 208, 213, 218], ["state", "query", "option", "option"]),
     ]
     lengths = [405, 219]
-    mask, _ = attention.build_flex_batch_attention_layout(layouts, lengths, "cpu")
+    mask = attention.flex_mask(attention.batch_bounds(layouts, lengths), "cpu", shape)
     tokens = torch.arange(sum(lengths))
     expected = mask.mask_mod(0, 0, tokens[:, None], tokens[None, :])
 
     # Flex skips absent blocks and bypasses the token check for full blocks.
     actual = torch.zeros_like(expected)
-    size = attention.BLOCK_SIZE
+    size, key_size = mask.BLOCK_SIZE
     for row, start in enumerate(range(0, sum(lengths), size)):
         rows = slice(start, start + size)
         for col in mask.kv_indices[0, 0, row, : mask.kv_num_blocks[0, 0, row]]:
-            keys = slice(col * size, (col + 1) * size)
+            keys = slice(col * key_size, (col + 1) * key_size)
             actual[rows, keys] = expected[rows, keys]
         for col in mask.full_kv_indices[0, 0, row, : mask.full_kv_num_blocks[0, 0, row]]:
-            actual[rows, col * size : (col + 1) * size] = True
+            actual[rows, col * key_size : (col + 1) * key_size] = True
     assert torch.equal(actual, expected)
 
 
@@ -148,6 +149,7 @@ def test_model_selects_batch_preparation(state_worker, state_split):
 
 @pytest.mark.parametrize("backend", ATTENTION_LAYOUTS)
 def test_state_warmup(state_worker, backend, monkeypatch):
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 0))
     if backend != "flex":
         monkeypatch.setitem(
             sys.modules,
@@ -426,11 +428,16 @@ def test_state_flex_kernel_uses_grouped_mask_on_cpu(state_worker):
         torch.testing.assert_close(output[end], scores @ value[allowed, 0])
 
 
-@pytest.mark.parametrize("backend", ["flex", "fa3", "fa4"])
-def test_scheduled_visibility_matches_existing_attention_mask(backend, state_worker, monkeypatch):  # noqa: C901 -- reconstruct visible pairs for each kernel.
+@pytest.mark.parametrize(
+    ("backend", "architecture", "height"),
+    [("flex", 9, None), ("fa3", 9, None), ("fa4", 9, 128), ("fa4", 10, 256), ("fa4", 11, 256)],
+)
+def test_scheduled_visibility_matches_existing_attention_mask(  # noqa: C901 -- reconstruct visible pairs for each kernel.
+    backend, architecture, height, state_worker, monkeypatch
+):
 
-    # Only the optional CUDA kernel import is substituted. Exercise actual CPU
-    # preparation and scheduled-batch assembly, including a non-aligned second state.
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (architecture, 0))
+    # The second state starts in the middle of a block.
     for name in ("fa3", "fa4"):
         monkeypatch.setitem(
             sys.modules,
@@ -470,20 +477,22 @@ def test_scheduled_visibility_matches_existing_attention_mask(backend, state_wor
             actual[start:end, start:end] = torch.ones(
                 end - start, end - start, dtype=torch.bool
             ).tril()
+        assert meta["state"]["key_indices"] is None
         for name in ("state", "query"):
             group = meta[name]
+            keys = torch.arange(n) if name == "state" else group["key_indices"]
             for i in range(len(group["cu_seqlens_q"]) - 1):
                 rows = group["query_indices"][
                     group["cu_seqlens_q"][i] : group["cu_seqlens_q"][i + 1]
                 ]
-                columns = group["key_indices"][
-                    group["cu_seqlens_k"][i] : group["cu_seqlens_k"][i + 1]
-                ]
+                columns = keys[group["cu_seqlens_k"][i] : group["cu_seqlens_k"][i + 1]]
                 actual[rows[:, None], columns] = True
     else:
         actual = torch.zeros_like(expected)
         partial_counts, partial, full_counts, full, row_offsets, tile_offsets = meta["block_tables"]
-        state, state_end, question, question_end, own = meta["boundaries"]
+        assert meta["block_shape"] == (height, 128)
+        state = torch.repeat_interleave(torch.tensor(offsets[:-1]), torch.tensor(np.diff(offsets)))
+        state_end, question, question_end, own = (x + state for x in meta["boundaries"])
         keys = torch.arange(n)[None]
         visible = (keys <= torch.arange(n)[:, None]) & (
             ((keys >= state[:, None]) & (keys < state_end[:, None]))
@@ -493,12 +502,12 @@ def test_scheduled_visibility_matches_existing_attention_mask(backend, state_wor
         for i, (start, end) in enumerate(pairwise(offsets)):
             blocks = int(row_offsets[i + 1] - row_offsets[i])
             for row in range(blocks):
-                rows = slice(start + 128 * row, min(start + 128 * (row + 1), end))
+                rows = slice(start + height * row, min(start + height * (row + 1), end))
                 for counts, table, complete in (
                     (partial_counts, partial, False),
                     (full_counts, full, True),
                 ):
-                    position = int(tile_offsets[i]) + row * blocks
+                    position = int(tile_offsets[i]) + row * ((end - start + 127) // 128)
                     for col in table[0, position : position + counts[0, row_offsets[i] + row]]:
                         cols = slice(start + 128 * int(col), min(start + 128 * (int(col) + 1), end))
                         actual[rows, cols] = True if complete else visible[rows, cols]
@@ -633,3 +642,36 @@ def test_invalid_server_attention_setting():
         TypeError, match=r"attention_config.*Replace the unsupported set.*JSON-compatible"
     ):
         cli_arguments({"attention_config": {"backend": {"FLASH_ATTN"}}})
+
+
+@pytest.mark.parametrize(
+    ("architecture", "shape"),
+    [
+        ((8, 0), (128, 64)),
+        ((8, 9), (128, 64)),
+        ((9, 0), (64, 64)),
+        ((10, 0), (64, 64)),
+        ((12, 0), (128, 128)),
+    ],
+)
+def test_flex_settings(state_worker, architecture, shape):
+    block_shape, options = state_worker.attention.flex_attention_settings(architecture)
+    assert block_shape == shape
+    assert options == (
+        {"BLOCK_M": 64, "BLOCK_N": 64, "num_stages": 2, "num_warps": 4}
+        if architecture == (9, 0)
+        else {}
+    )
+
+
+def test_state_batch_invariance_fails_before_loading(monkeypatch, state_worker):
+    assert not state_worker.attention.StateSplitBackend.supports_batch_invariance()
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    config = Mock()
+    monkeypatch.setattr("social_jev.model.SocialJevConfig.from_pretrained", config)
+    with pytest.raises(ValueError, match="splitting_strategy='option'"):
+        SocialJev.from_pretrained("checkpoint", backend="vllm", splitting_strategy="state")
+    config.assert_not_called()
+    assert (
+        engine_settings(attention_backend="flex")["attention_config"]["backend"] == "FLEX_ATTENTION"
+    )

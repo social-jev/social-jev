@@ -156,6 +156,8 @@ def test_async_requests_keep_loop_responsive_and_stop_owned_server(  # noqa: C90
 
 @pytest.mark.parametrize("backend", ["flex", "fa3", "fa4"])
 def test_http_and_local_state_inputs_match(monkeypatch, backend):
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 0))
+
     class IOProcessor:
         def __init__(self, config, renderer):
             self.vllm_config = config
@@ -200,6 +202,8 @@ def test_http_and_local_state_inputs_match(monkeypatch, backend):
         params = plugin.merge_pooling_params()
         assert params.task == "embed"
         assert params.extra_kwargs == state_pooling_params(sample, backend).extra_kwargs
+        if backend == "fa4":
+            assert params.extra_kwargs["attention_layout"]["block_shape"] == (256, 128)
         ids = prompt["prompt_token_ids"]
         scores = torch.tensor([ids[i] for i in params.extra_kwargs["option_positions"]])
         result = SimpleNamespace(outputs=SimpleNamespace(data=scores))
