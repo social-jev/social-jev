@@ -316,9 +316,6 @@ class SocialJev:
         ):
             message = "Use backend='vllm' to configure vLLM splitting and attention."
             raise ValueError(message)
-        if serve and splitting_strategy == "state":
-            message = "State splitting requires local vLLM until HTTP supports message boundaries."
-            raise ValueError(message)
         if backend == "vllm":
             from .vllm import engine_settings  # noqa: PLC0415
 
@@ -348,7 +345,7 @@ class SocialJev:
             if serve:
                 from .vllm.server import Server  # noqa: PLC0415
 
-                engine = Server(model, **kwargs)
+                engine = Server(model, splitting_strategy=splitting_strategy, **kwargs)
             else:
                 from .vllm.offline import VllmEngine  # noqa: PLC0415
 

@@ -129,10 +129,11 @@ def test_reference_distinguishes_every_option(reference_scores):
 
 
 @requires_gpu
+@pytest.mark.parametrize("serve", [False, True], ids=["offline", "managed-http"])
 @pytest.mark.parametrize("attention_backend", ["flex", "fa3", "fa4"])
 @pytest.mark.parametrize("splitting_strategy", ["option", "state"])
 def test_inference_scores_and_option_independence(
-    scoring_checkpoint, reference_scores, attention_backend, splitting_strategy
+    scoring_checkpoint, reference_scores, attention_backend, splitting_strategy, serve
 ):
     if attention_backend != "flex":
         flash = pytest.importorskip(
@@ -144,6 +145,7 @@ def test_inference_scores_and_option_independence(
     model = SocialJev.from_pretrained(
         scoring_checkpoint,
         backend="vllm",
+        serve=serve,
         attention_backend=attention_backend,
         splitting_strategy=splitting_strategy,
         max_model_len=256,

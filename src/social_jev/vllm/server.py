@@ -58,7 +58,8 @@ class Server:
         >>> server.stop()  # doctest: +SKIP
     """
 
-    def __init__(self, model, **settings):
+    def __init__(self, model, *, splitting_strategy="option", **settings):
+        self.splitting_strategy = splitting_strategy
         if importlib.util.find_spec("vllm") is None:
             message = 'Install the optional backend with uv pip install "social-jev[vllm]" on Linux'
             raise ImportError(message)
@@ -69,6 +70,8 @@ class Server:
             FlexibleArgumentParser,
         )
 
+        if self.splitting_strategy == "state":
+            settings["io_processor_plugin"] = "social_jev"
         settings["served_model_name"] = "social-jev"
         arguments = [str(model), *cli_arguments(settings)]
         parsed = make_arg_parser(FlexibleArgumentParser()).parse_args(arguments)
@@ -116,7 +119,32 @@ class Server:
         """Create the HTTP client on the loop that owns its connections."""
         self.client = httpx.AsyncClient(base_url=self.url, timeout=None)
 
-    async def submit_as_query_option_sequences(self, inputs: list[TokenizedSample]) -> list[float]:
+    async def submit_state(self, sample: TokenizedSample) -> list[float]:
+        assert self.client is not None
+        response = await self.client.post(
+            "/pooling",
+            json={
+                "model": "social-jev",
+                "task": "plugin",
+                "data": {
+                    "ids": sample.ids,
+                    "message_boundaries": sample.message_boundaries,
+                    "roles": sample.roles,
+                },
+            },
+        )
+        response.raise_for_status()
+        return response.json()["data"]
+
+    async def submit_prompts(self, inputs: list[TokenizedSample]) -> list[float]:
+        # vLLM shares pooling parameters across all prompts in an HTTP request.
+        # Since each state requires its own attention layout and option positions,
+        # submit states separately and concurrently so vLLM can still batch them.
+        if self.splitting_strategy == "state":
+            async with asyncio.TaskGroup() as group:
+                tasks = [group.create_task(self.submit_state(sample)) for sample in inputs]
+            return [score for task in tasks for score in task.result()]
+
         assert self.client is not None
         response = await self.client.post(
             "/pooling",
@@ -134,17 +162,13 @@ class Server:
         """Process token sequences synchronously and return scalar scores in input order."""
         if not inputs:
             return []
-        return asyncio.run_coroutine_threadsafe(
-            self.submit_as_query_option_sequences(inputs), self.loop
-        ).result()
+        return asyncio.run_coroutine_threadsafe(self.submit_prompts(inputs), self.loop).result()
 
     async def aprocess(self, inputs: list[TokenizedSample]) -> list[float]:
         """Process token sequences asynchronously and return scalar scores in input order."""
         if not inputs:
             return []
-        future = asyncio.run_coroutine_threadsafe(
-            self.submit_as_query_option_sequences(inputs), self.loop
-        )
+        future = asyncio.run_coroutine_threadsafe(self.submit_prompts(inputs), self.loop)
         return await asyncio.wrap_future(future)
 
     def stop(self):
