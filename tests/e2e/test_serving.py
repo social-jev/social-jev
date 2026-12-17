@@ -26,6 +26,8 @@ def test_async_requests_keep_loop_responsive_and_stop_owned_server(  # noqa: C90
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
 
+    monkeypatch.setattr("social_jev.vllm.resolve_attention_backend", lambda _: "flex")
+
     # Substitute only the optional vLLM parser; exercise the real client and child process.
     def make_arg_parser(parser):
         parser.add_argument("model")
@@ -35,7 +37,7 @@ def test_async_requests_keep_loop_responsive_and_stop_owned_server(  # noqa: C90
 
     monkeypatch.setitem(
         sys.modules,
-        "vllm.entrypoints.launchers.cli_args",
+        "vllm.entrypoints.common.cli_args",
         SimpleNamespace(make_arg_parser=make_arg_parser),
     )
     monkeypatch.setitem(

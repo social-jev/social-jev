@@ -9,12 +9,25 @@ import subprocess
 import sys
 import threading
 import time
+from enum import Enum
+from functools import partial
 from http import HTTPStatus
 
 import httpx
 
 from ..data import TokenizedSample
-from . import engine_settings
+
+
+def serialize_enum(setting: str, value: object) -> str:
+    """vLLM looks up attention backends by enum name when parsing server arguments."""
+    if isinstance(value, Enum):
+        return value.name
+    message = (
+        f"Cannot serialize {setting} for the vLLM server. "
+        f"Replace the unsupported {type(value).__name__} with a "
+        "JSON-compatible value."
+    )
+    raise TypeError(message)
 
 
 def cli_arguments(settings: dict) -> list[str]:
@@ -25,7 +38,7 @@ def cli_arguments(settings: dict) -> list[str]:
         if isinstance(value, bool):
             arguments.append(flag if value else "--no-" + name.replace("_", "-"))
         elif isinstance(value, dict):
-            arguments.extend([flag, json.dumps(value)])
+            arguments.extend([flag, json.dumps(value, default=partial(serialize_enum, name))])
         elif isinstance(value, (list, tuple)):
             arguments.extend([flag, *map(str, value)])
         elif value is not None:
@@ -40,22 +53,22 @@ class Server:
         model: Self-contained scalar checkpoint to serve.
 
     Examples:
-        >>> server = Server(model)  # doctest: +SKIP
+        >>> from social_jev.vllm import engine_settings
+        >>> server = Server(model, **engine_settings())  # doctest: +SKIP
         >>> server.stop()  # doctest: +SKIP
     """
 
-    def __init__(self, model, **kwargs):
+    def __init__(self, model, **settings):
         if importlib.util.find_spec("vllm") is None:
             message = 'Install the optional backend with uv pip install "social-jev[vllm]" on Linux'
             raise ImportError(message)
-        from vllm.entrypoints.launchers.cli_args import (  # noqa: PLC0415  # ty: ignore[unresolved-import]
+        from vllm.entrypoints.common.cli_args import (  # noqa: PLC0415  # ty: ignore[unresolved-import]
             make_arg_parser,
         )
         from vllm.utils.argparse_utils import (  # noqa: PLC0415  # ty: ignore[unresolved-import]
             FlexibleArgumentParser,
         )
 
-        settings = engine_settings(**kwargs)
         settings["served_model_name"] = "social-jev"
         arguments = [str(model), *cli_arguments(settings)]
         parsed = make_arg_parser(FlexibleArgumentParser()).parse_args(arguments)

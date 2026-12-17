@@ -18,23 +18,21 @@ def visibility(batch, _head, query, key, _seqlen, aux):
     query_position = start + q_idx
     if query_position >= end:
         query_position = end - 1
-    key_position = start + k_idx
     state_end = aux[1][query_position]
     query_start = aux[2][query_position]
     query_end = aux[3][query_position]
     message_start = aux[4][query_position]
-    allowed = (
-        ((key_position >= aux[5][query_position]) & (key_position < state_end))
-        | ((key_position >= query_start) & (key_position < query_end))
-        | ((key_position >= message_start) & (key_position <= start + q_idx))
+    allowed = (k_idx <= q_idx) & (
+        (k_idx < state_end)
+        | ((k_idx >= query_start) & (k_idx < query_end))
+        | (k_idx >= message_start)
     )
-    allowed = allowed & (key_position <= start + q_idx)
     return utils.scalar_to_ssa(allowed, cutlass.Boolean)
 
 
 def attend(q, k, v, metadata, scale=None):
-    sparse = BlockSparseTensorsTorch(*metadata["block_tables"], block_size=(128, 128))
-    aux = [metadata["cu_seqlens"]] + [metadata["boundaries"][j] for j in [1, 2, 3, 4, 0]]
+    sparse = BlockSparseTensorsTorch(*metadata["block_tables"], block_size=metadata["block_shape"])
+    aux = [metadata["cu_seqlens"], *metadata["boundaries"]]
     result = flash_attn_varlen_func(
         q,
         k,

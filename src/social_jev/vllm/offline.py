@@ -12,7 +12,7 @@ from vllm.config import PoolerConfig  # ty: ignore[unresolved-import]
 from vllm.v1.engine.async_llm import AsyncLLM  # ty: ignore[unresolved-import]
 
 from ..data import TokenizedSample
-from . import engine_settings, state_pooling_params
+from . import state_pooling_params
 
 
 class VllmEngine:
@@ -22,14 +22,14 @@ class VllmEngine:
         model: Self-contained scalar checkpoint.
 
     Examples:
-        >>> engine = VllmEngine(model)  # doctest: +SKIP
+        >>> from social_jev.vllm import engine_settings
+        >>> engine = VllmEngine(model, **engine_settings())  # doctest: +SKIP
         >>> engine.stop()  # doctest: +SKIP
     """
 
-    def __init__(self, model, *, splitting_strategy="option", **kwargs):
+    def __init__(self, model, *, splitting_strategy="option", **settings):
         self.splitting_strategy = splitting_strategy
-        self.attention_backend = kwargs.get("attention_backend", "flex")
-        settings = engine_settings(splitting_strategy=splitting_strategy, **kwargs)
+        self.attention_backend = settings["hf_overrides"].get("state_split_attention_backend")
         settings["pooler_config"] = PoolerConfig(**settings["pooler_config"])
         self.pooling_params = PoolingParams(task="embed")
         self.request_ids = count()
