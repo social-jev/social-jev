@@ -476,15 +476,15 @@ def test_scheduled_visibility_matches_existing_attention_mask(  # noqa: C901 -- 
             actual[start:end, start:end] = torch.ones(
                 end - start, end - start, dtype=torch.bool
             ).tril()
+        assert meta["state"]["key_indices"] is None
         for name in ("state", "query"):
             group = meta[name]
+            keys = torch.arange(n) if name == "state" else group["key_indices"]
             for i in range(len(group["cu_seqlens_q"]) - 1):
                 rows = group["query_indices"][
                     group["cu_seqlens_q"][i] : group["cu_seqlens_q"][i + 1]
                 ]
-                columns = group["key_indices"][
-                    group["cu_seqlens_k"][i] : group["cu_seqlens_k"][i + 1]
-                ]
+                columns = keys[group["cu_seqlens_k"][i] : group["cu_seqlens_k"][i + 1]]
                 actual[rows[:, None], columns] = True
     else:
         actual = torch.zeros_like(expected)

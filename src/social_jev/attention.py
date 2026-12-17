@@ -77,34 +77,42 @@ def flex_attention_layout(boundaries, roles):
     return {"bounds": visibility_bounds(boundaries, roles).tobytes()}
 
 
-def fa3_attention_layout(boundaries, roles):  # noqa: C901 -- index disjoint state and query spans.
+def fa3_attention_layout(boundaries, roles):
     """Index the three disjoint attention calculations: own message, state and query."""
     layout = {}
-    groups = {"state": [], "query": []}
+    query_regions = []
     query_start = query_end = 0
     for start, end, role in message_spans(boundaries, roles):
         if role == "query":
             if query_end and query_end < start:
-                groups["query"].append((query_end, start, query_start, query_end))
+                query_regions.append((query_end, start, query_start, query_end))
             query_start, query_end = start, end
     length = boundaries[-1] + 1
     state_end = boundaries[0] + 1
     if query_end and query_end < length:
-        groups["query"].append((query_end, length, query_start, query_end))
-    if state_end < length:
-        groups["state"].append((state_end, length, 0, state_end))
+        query_regions.append((query_end, length, query_start, query_end))
+    # The state occupies the first part of the original key and value tensors.
+    # The remaining keys stay in place with zero queries assigned to them.
+    suffix = np.arange(state_end, length, dtype=np.int32)
+    state_rows = np.full(length, -1, np.int32)
+    state_rows[state_end:] = np.arange(len(suffix), dtype=np.int32)
+    layout["state"] = [
+        suffix.tobytes(),
+        np.asarray([0, len(suffix), len(suffix)], np.int32).tobytes(),
+        np.asarray([0, state_end, length], np.int32).tobytes(),
+        state_rows.tobytes(),
+    ]
     layout["message_cu_seqlens"] = np.asarray(
         [0, *(end + 1 for end in boundaries)], np.int32
     ).tobytes()
-    for name, regions in groups.items():
-        indices = []
-        for col in (0, 2):
-            segments = [np.arange(r[col], r[col + 1], dtype=np.int32) for r in regions]
-            indices.append(np.concatenate(segments) if segments else np.empty(0, np.int32))
-            indices.append(np.asarray([0, *np.cumsum([len(seg) for seg in segments])], np.int32))
-        mapping = np.full(length, -1, np.int32)
-        mapping[indices[0]] = np.arange(len(indices[0]), dtype=np.int32)
-        layout[name] = [array.tobytes() for array in (*indices, mapping)]
+    indices = []
+    for col in (0, 2):
+        segments = [np.arange(r[col], r[col + 1], dtype=np.int32) for r in query_regions]
+        indices.append(np.concatenate(segments) if segments else np.empty(0, np.int32))
+        indices.append(np.asarray([0, *np.cumsum([len(seg) for seg in segments])], np.int32))
+    mapping = np.full(length, -1, np.int32)
+    mapping[indices[0]] = np.arange(len(indices[0]), dtype=np.int32)
+    layout["query"] = [array.tobytes() for array in (*indices, mapping)]
     return layout
 
 

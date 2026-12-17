@@ -235,7 +235,16 @@ def build_fa3_batch_attention_layout(layouts, lengths, device):
     offsets = cumulative_lengths(lengths)[:-1]
     for name in ("state", "query"):
         groups = [[np.frombuffer(col, np.int32) for col in layout[name]] for layout in layouts]
-        queries, query_lengths, keys, key_lengths, mappings = zip(*groups, strict=True)
+        key_indices = None
+        if name == "state":
+            queries, query_lengths, key_lengths, mappings = zip(*groups, strict=True)
+        else:
+            queries, query_lengths, keys, key_lengths, mappings = zip(*groups, strict=True)
+            key_indices = tensor(
+                np.concatenate(
+                    [k.astype(np.int64) + off for k, off in zip(keys, offsets, strict=True)]
+                )
+            )
         cu_seqlens_q, cu_seqlens_k = cumulative(query_lengths), cumulative(key_lengths)
         query_offsets = cumulative_lengths([len(q) for q in queries])[:-1]
         metadata[name] = {
@@ -244,11 +253,7 @@ def build_fa3_batch_attention_layout(layouts, lengths, device):
                     [q.astype(np.int64) + off for q, off in zip(queries, offsets, strict=True)]
                 )
             ),
-            "key_indices": tensor(
-                np.concatenate(
-                    [k.astype(np.int64) + off for k, off in zip(keys, offsets, strict=True)]
-                )
-            ),
+            "key_indices": key_indices,
             "cu_seqlens_q": tensor(cu_seqlens_q),
             "cu_seqlens_k": tensor(cu_seqlens_k),
             "max_seqlen_q": int(np.diff(cu_seqlens_q).max(initial=0)),
