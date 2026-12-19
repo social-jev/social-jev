@@ -10,7 +10,6 @@ from unittest.mock import Mock
 
 import aiohttp
 import cloudpickle
-import httpx
 import pytest
 import uvicorn
 from fastapi import FastAPI
@@ -232,8 +231,6 @@ def test_client_rejects_unencrypted_endpoint():
 
 def test_server_exits_after_stop_request(checkpoint):
     import multiprocessing  # noqa: PLC0415
-    import socket  # noqa: PLC0415
-    from time import monotonic, sleep  # noqa: PLC0415
 
     from social_jev.integrations.core import serve_endpoint  # noqa: PLC0415
 
@@ -246,23 +243,25 @@ def test_server_exits_after_stop_request(checkpoint):
         args=(factory, "token"),
         kwargs={"host": "127.0.0.1", "port": port},
     )
+
+    async def stop_when_ready():
+        client = HttpClient(f"http://127.0.0.1:{port}", headers={"X-Api-Key": "token"})
+        try:
+            async with asyncio.timeout(30):
+                while True:
+                    try:
+                        await client.request("GET", "ready")
+                        break
+                    except aiohttp.ClientConnectionError:
+                        assert process.is_alive()
+                        await asyncio.sleep(0.05)
+            await client.request("POST", "stop", expected_status=202)
+        finally:
+            await client.close()
+
     process.start()
     try:
-        with httpx.Client(
-            base_url=f"http://127.0.0.1:{port}", headers={"X-Api-Key": "token"}
-        ) as client:
-            deadline = monotonic() + 30
-            while True:
-                try:
-                    response = client.get("/ready")
-                    response.raise_for_status()
-                    break
-                except httpx.ConnectError:
-                    assert process.is_alive()
-                    assert monotonic() < deadline
-                    sleep(0.05)
-            response = client.post("/stop")
-            assert response.status_code == 202
+        asyncio.run(stop_when_ready())
         process.join(timeout=10)
         assert process.exitcode == 0
     finally:

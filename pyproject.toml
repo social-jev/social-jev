@@ -19,6 +19,7 @@ compute = [
     "uvicorn",
     "aiohttp>=3.14,<4",
     "orjson>=3.12,<4",
+    "msgspec>=0.21,<1",
 ]
 vllm = [
     "vllm==0.33.0",
@@ -39,14 +40,11 @@ social_jev = "social_jev.vllm.plugin:register"
 
 [dependency-groups]
 docs = ["mkdocs-material"]
-benchmark = [
+examples = [
     "httpx",
     "prometheus-client",
 ]
 dev = [
-    "msgspec",
-    "orjson",
-    { include-group = "benchmark" },
     "actionlint-py>=1.7.12.24",
     "deptry>=0.25.1",
     "mutmut>=3.7.0",
@@ -163,7 +161,4 @@ nvidia-cutlass-dsl = "cutlass"
 
 [tool.deptry]
 known_first_party = ["social_jev", "fineweb"]
-
-[tool.deptry.per_rule_ignores]
-# Benchmark reporting is not part of the package runtime.
-DEP004 = ["httpx", "prometheus_client"]
+non_dev_dependency_groups = ["examples"]
