@@ -17,9 +17,17 @@ compute = [
     "huggingface-hub>=2.1.1,<3",
     "fastapi",
     "uvicorn",
-    "httpx",
+    "aiohttp>=3.14,<4",
+    "orjson>=3.12,<4",
 ]
-vllm = ["vllm==0.33.0", "httpx", "triton; sys_platform == 'linux'", "nvidia-cutlass-dsl; sys_platform == 'linux'"]
+vllm = [
+    "vllm==0.33.0",
+    "aiohttp>=3.14,<4",
+    "orjson>=3.12,<4",
+    "msgspec>=0.21,<1",
+    "triton; sys_platform == 'linux'",
+    "nvidia-cutlass-dsl; sys_platform == 'linux'",
+]
 optim = ["async-gepa", "instructor>=1.17"]
 train = ["huggingface-hub", "torchtitan==0.3.0; sys_platform == 'linux'"]
 
@@ -36,6 +44,8 @@ benchmark = [
     "prometheus-client",
 ]
 dev = [
+    "msgspec",
+    "orjson",
     { include-group = "benchmark" },
     "actionlint-py>=1.7.12.24",
     "deptry>=0.25.1",
@@ -156,4 +166,4 @@ known_first_party = ["social_jev", "fineweb"]
 
 [tool.deptry.per_rule_ignores]
 # Benchmark reporting is not part of the package runtime.
-DEP004 = ["prometheus_client"]
+DEP004 = ["httpx", "prometheus_client"]
