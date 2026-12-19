@@ -6088,11 +6088,13 @@ dependencies = [
 
 [package.optional-dependencies]
 compute = [
+    { name = "aiohttp" },
     { name = "cloudpickle" },
     { name = "fastapi" },
-    { name = "httpx" },
     { name = "huggingface-hub" },
     { name = "modal" },
+    { name = "msgspec" },
+    { name = "orjson" },
     { name = "uvicorn" },
     { name = "vastai" },
 ]
@@ -6105,25 +6107,21 @@ train = [
     { name = "torchtitan", marker = "sys_platform == 'linux'" },
 ]
 vllm = [
-    { name = "httpx" },
+    { name = "aiohttp" },
+    { name = "msgspec" },
     { name = "nvidia-cutlass-dsl", marker = "sys_platform == 'linux'" },
+    { name = "orjson" },
     { name = "triton", version = "3.7.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.15' and sys_platform == 'linux'" },
     { name = "triton", version = "3.8.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.15' and sys_platform == 'linux'" },
     { name = "vllm" },
 ]
 
 [package.dev-dependencies]
-benchmark = [
-    { name = "httpx" },
-    { name = "prometheus-client" },
-]
 dev = [
     { name = "actionlint-py" },
     { name = "deptry" },
-    { name = "httpx" },
     { name = "mutmut" },
     { name = "prek" },
-    { name = "prometheus-client" },
     { name = "pytest" },
     { name = "pytest-cov" },
     { name = "pytest-randomly" },
@@ -6136,21 +6134,29 @@ dev = [
 docs = [
     { name = "mkdocs-material" },
 ]
+examples = [
+    { name = "httpx" },
+    { name = "prometheus-client" },
+]
 
 [package.metadata]
 requires-dist = [
+    { name = "aiohttp", marker = "extra == 'compute'", specifier = ">=3.14,<4" },
+    { name = "aiohttp", marker = "extra == 'vllm'", specifier = ">=3.14,<4" },
     { name = "async-gepa", marker = "extra == 'optim'" },
     { name = "cloudpickle", marker = "extra == 'compute'" },
     { name = "datasets", specifier = ">=4.1.1" },
     { name = "fastapi", marker = "extra == 'compute'" },
-    { name = "httpx", marker = "extra == 'compute'" },
-    { name = "httpx", marker = "extra == 'vllm'" },
     { name = "huggingface-hub", marker = "extra == 'compute'", specifier = ">=2.1.1,<3" },
     { name = "huggingface-hub", marker = "extra == 'train'" },
     { name = "instructor", marker = "extra == 'optim'", specifier = ">=1.17" },
     { name = "modal", marker = "extra == 'compute'", specifier = ">=1.6.3" },
+    { name = "msgspec", marker = "extra == 'compute'", specifier = ">=0.21,<1" },
+    { name = "msgspec", marker = "extra == 'vllm'", specifier = ">=0.21,<1" },
     { name = "numpy" },
     { name = "nvidia-cutlass-dsl", marker = "sys_platform == 'linux' and extra == 'vllm'" },
+    { name = "orjson", marker = "extra == 'compute'", specifier = ">=3.12,<4" },
+    { name = "orjson", marker = "extra == 'vllm'", specifier = ">=3.12,<4" },
     { name = "pydantic", specifier = ">=2" },
     { name = "torch", specifier = ">=2.14,<2.15" },
     { name = "torchtitan", marker = "sys_platform == 'linux' and extra == 'train'", specifier = "==0.3.0" },
@@ -6163,17 +6169,11 @@ requires-dist = [
 provides-extras = ["compute", "vllm", "optim", "train"]
 
 [package.metadata.requires-dev]
-benchmark = [
-    { name = "httpx" },
-    { name = "prometheus-client" },
-]
 dev = [
     { name = "actionlint-py", specifier = ">=1.7.12.24" },
     { name = "deptry", specifier = ">=0.25.1" },
-    { name = "httpx" },
     { name = "mutmut", specifier = ">=3.7.0" },
     { name = "prek", specifier = ">=0.5.2" },
-    { name = "prometheus-client" },
     { name = "pytest", specifier = ">=9.1.1" },
     { name = "pytest-cov", specifier = ">=7.1.0" },
     { name = "pytest-randomly", specifier = ">=5.0.0" },
@@ -6184,6 +6184,10 @@ dev = [
     { name = "zizmor", specifier = ">=1.30.1" },
 ]
 docs = [{ name = "mkdocs-material" }]
+examples = [
+    { name = "httpx" },
+    { name = "prometheus-client" },
+]
 
 [[package]]
 name = "spmd-types"
