@@ -99,6 +99,10 @@ def state_pooling_params(sample: TokenizedSample, attention_backend: str):
     """Prepare one complete passage for the local or HTTP engine."""
     from vllm import PoolingParams  # noqa: PLC0415  # ty: ignore[unresolved-import]
 
+    # We measured that sending the full attention layout over HTTP took
+    # longer than rebuilding it here from token IDs, message boundaries and
+    # roles. Both local and remote inference therefore build the layout here
+    # instead of in Processor.encode().
     sample.attention_layout = AttentionLayout(sample, attention_backend)
     return PoolingParams(
         task="embed",

@@ -13,9 +13,12 @@ from enum import Enum
 from functools import partial
 from http import HTTPStatus
 
-import httpx
+import aiohttp
+import msgspec
+import orjson
 
 from ..data import TokenizedSample
+from ..http import HttpClient
 
 
 def serialize_enum(setting: str, value: object) -> str:
@@ -58,7 +61,8 @@ class Server:
         >>> server.stop()  # doctest: +SKIP
     """
 
-    def __init__(self, model, **settings):
+    def __init__(self, model, *, splitting_strategy="option", **settings):
+        self.splitting_strategy = splitting_strategy
         if importlib.util.find_spec("vllm") is None:
             message = 'Install the optional backend with uv pip install "social-jev[vllm]" on Linux'
             raise ImportError(message)
@@ -69,6 +73,8 @@ class Server:
             FlexibleArgumentParser,
         )
 
+        if self.splitting_strategy == "state":
+            settings["io_processor_plugin"] = "social_jev"
         settings["served_model_name"] = "social-jev"
         arguments = [str(model), *cli_arguments(settings)]
         parsed = make_arg_parser(FlexibleArgumentParser()).parse_args(arguments)
@@ -90,68 +96,81 @@ class Server:
         self.loop = asyncio.new_event_loop()
         self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
         self.thread.start()
-        self.client = None
+        self.client = HttpClient(self.url)
         try:
             self.wait_ready()
-            asyncio.run_coroutine_threadsafe(self.connect(), self.loop).result()
         except BaseException:
             self.stop()
             raise
 
     def wait_ready(self):
         """Wait for model readiness while detecting startup failures."""
-        with httpx.Client(base_url=self.url, timeout=1) as probe:
-            while True:
-                if self.server_process.poll() is not None:
-                    message = "vLLM exited during startup; see its server logs"
-                    raise RuntimeError(message)
-                try:
-                    if probe.get("/health").status_code == HTTPStatus.OK:
-                        return
-                except httpx.TransportError:
-                    pass  # Connection refusal is expected while the model starts.
+        while True:
+            if self.server_process.poll() is not None:
+                message = "vLLM exited during startup; see its server logs"
+                raise RuntimeError(message)
+            try:
+                asyncio.run_coroutine_threadsafe(
+                    self.client.request("GET", "health", timeout=1, expected_status=HTTPStatus.OK),
+                    self.loop,
+                ).result()
+            except (aiohttp.ClientError, TimeoutError):
                 time.sleep(0.1)
+            else:
+                return
 
-    async def connect(self):
-        """Create the HTTP client on the loop that owns its connections."""
-        self.client = httpx.AsyncClient(base_url=self.url, timeout=None)
+    async def submit_state(self, sample: TokenizedSample) -> list[float]:
+        body = msgspec.json.encode(
+            {
+                "model": "social-jev",
+                "task": "plugin",
+                "data": {
+                    "ids": sample.ids,
+                    "message_boundaries": sample.message_boundaries,
+                    "roles": sample.roles,
+                },
+            }
+        )
+        response = await self.client.request("POST", "pooling", body=body)
+        return orjson.loads(response)["data"]
 
-    async def submit_as_query_option_sequences(self, inputs: list[TokenizedSample]) -> list[float]:
-        assert self.client is not None
-        response = await self.client.post(
-            "/pooling",
-            json={
+    async def submit_prompts(self, inputs: list[TokenizedSample]) -> list[float]:
+        # vLLM shares pooling parameters across all prompts in an HTTP request.
+        # Since each state requires its own attention layout and option positions,
+        # submit states separately and concurrently so vLLM can still batch them.
+        if self.splitting_strategy == "state":
+            async with asyncio.TaskGroup() as group:
+                tasks = [group.create_task(self.submit_state(sample)) for sample in inputs]
+            return [score for task in tasks for score in task.result()]
+
+        body = msgspec.json.encode(
+            {
                 "model": "social-jev",
                 "task": "embed",
                 "input": [sample.ids for sample in inputs],
-            },
+            }
         )
-        response.raise_for_status()
-        entries = sorted(response.json()["data"], key=lambda entry: entry["index"])
+        response = await self.client.request("POST", "pooling", body=body)
+        entries = sorted(orjson.loads(response)["data"], key=lambda entry: entry["index"])
         return [entry["data"][0] for entry in entries]
 
     def process(self, inputs: list[TokenizedSample]) -> list[float]:
         """Process token sequences synchronously and return scalar scores in input order."""
         if not inputs:
             return []
-        return asyncio.run_coroutine_threadsafe(
-            self.submit_as_query_option_sequences(inputs), self.loop
-        ).result()
+        return asyncio.run_coroutine_threadsafe(self.submit_prompts(inputs), self.loop).result()
 
     async def aprocess(self, inputs: list[TokenizedSample]) -> list[float]:
         """Process token sequences asynchronously and return scalar scores in input order."""
         if not inputs:
             return []
-        future = asyncio.run_coroutine_threadsafe(
-            self.submit_as_query_option_sequences(inputs), self.loop
-        )
+        future = asyncio.run_coroutine_threadsafe(self.submit_prompts(inputs), self.loop)
         return await asyncio.wrap_future(future)
 
     def stop(self):
         """Close HTTP connections and stop only the owned server and workers."""
         if self.loop.is_running():
-            if self.client is not None:
-                asyncio.run_coroutine_threadsafe(self.client.aclose(), self.loop).result()
+            asyncio.run_coroutine_threadsafe(self.client.close(), self.loop).result()
             self.loop.call_soon_threadsafe(self.loop.stop)
             self.thread.join()
             self.loop.close()

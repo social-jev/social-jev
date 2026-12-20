@@ -13,9 +13,14 @@ from pathlib import Path
 from secrets import compare_digest, token_urlsafe
 from time import monotonic, sleep
 from typing import TYPE_CHECKING, Protocol
+from urllib.parse import urlsplit
 
+import aiohttp
 import cloudpickle
+import orjson
+from pydantic import TypeAdapter
 
+from social_jev.http import HttpClient
 from social_jev.types import QueryResult, Request
 
 from .utils import delete_authentication_token
@@ -140,20 +145,20 @@ def execute_from_file(
 # --- Inference client --------------------------------------------------------
 
 
+REQUEST_LIST = TypeAdapter(list[Request])
+QUERY_RESULTS = TypeAdapter(list[list[QueryResult]])
+
+
 class RemoteInferenceClient:
     """A local client for a remotely hosted SocialJev model."""
 
     def __init__(self, endpoint: str, token: str):
-        import httpx  # noqa: PLC0415
-
         self.endpoint = endpoint.rstrip("/")
-        if httpx.URL(self.endpoint).scheme != "https":
+        if urlsplit(self.endpoint).scheme != "https":
             message = "Remote endpoints require HTTPS"
             raise ValueError(message)
         # HF Jobs consumes Authorization before forwarding requests.
-        self.client = httpx.AsyncClient(
-            base_url=self.endpoint, headers={"X-Api-Key": token}, timeout=None
-        )
+        self.client = HttpClient(self.endpoint, headers={"X-Api-Key": token}, trust_env=True)
         self.shutdown_requested = False
         # As with the vLLM client, one loop owns reusable HTTP connections even
         # when query() and aquery() are called from different caller loops.
@@ -163,11 +168,9 @@ class RemoteInferenceClient:
 
     async def submit_requests(self, requests):
         requests = [requests] if isinstance(requests, Request) else requests
-        response = await self.client.post(
-            "/query", json=[request.model_dump() for request in requests]
-        )
-        response.raise_for_status()
-        return [[QueryResult.model_validate(result) for result in row] for row in response.json()]
+        body = orjson.dumps(REQUEST_LIST.dump_python(requests))
+        response = await self.client.request("POST", "query", body=body)
+        return QUERY_RESULTS.validate_json(response)
 
     def query(self, requests):
         return asyncio.run_coroutine_threadsafe(self.submit_requests(requests), self.loop).result()
@@ -177,22 +180,21 @@ class RemoteInferenceClient:
         return await asyncio.wrap_future(future)
 
     def wait_until_ready(self, timeout: float = 1800) -> None:
-        import httpx  # noqa: PLC0415
-
         deadline = monotonic() + timeout
         while monotonic() < deadline:
             try:
                 response = asyncio.run_coroutine_threadsafe(
-                    self.client.get("/ready", timeout=10), self.loop
+                    self.client.request("GET", "ready", timeout=10), self.loop
                 ).result()
-            except httpx.TransportError:
+            except aiohttp.ClientResponseError as error:
+                if error.status not in {502, 503, 504}:
+                    raise
                 sleep(1)
                 continue
-            if response.status_code in {502, 503, 504}:
+            except (aiohttp.ClientConnectionError, TimeoutError):
                 sleep(1)
                 continue
-            response.raise_for_status()
-            if response.json()["ready"]:
+            if orjson.loads(response)["ready"]:
                 return
             break
         message = f"Endpoint did not become ready: {self.endpoint}; check the provider logs"
@@ -202,7 +204,7 @@ class RemoteInferenceClient:
         """Close local HTTP resources without stopping the remote deployment."""
         if self.loop.is_running():
             try:
-                asyncio.run_coroutine_threadsafe(self.client.aclose(), self.loop).result()
+                asyncio.run_coroutine_threadsafe(self.client.close(), self.loop).result()
             finally:
                 self.loop.call_soon_threadsafe(self.loop.stop)
                 self.thread.join()
@@ -212,10 +214,9 @@ class RemoteInferenceClient:
         """Request shutdown without claiming that the provider has finished stopping."""
         if self.shutdown_requested:
             return
-        response = asyncio.run_coroutine_threadsafe(
-            self.client.post("/stop", timeout=30), self.loop
+        asyncio.run_coroutine_threadsafe(
+            self.client.request("POST", "stop", timeout=30), self.loop
         ).result()
-        response.raise_for_status()
         self.shutdown_requested = True
         self.close()
         print("Shutdown requested.", flush=True)

@@ -6,13 +6,18 @@ import socket
 import subprocess
 import sys
 import threading
+from importlib.metadata import entry_points
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import torch
+from aiohttp import test_utils, web
 
 from social_jev import Processor, Query, Request, SocialJev
-from social_jev.vllm import server
+from social_jev.data import TokenizedSample
+from social_jev.http import HttpClient
+from social_jev.vllm import server, state_pooling_params
 
 
 @pytest.mark.parametrize("explicit_address", [False, True])
@@ -123,7 +128,7 @@ def test_async_requests_keep_loop_responsive_and_stop_owned_server(  # noqa: C90
         asyncio.run(concurrent())
         assert model.engine.server_process.poll() is not None
         assert not model.engine.thread.is_alive()
-        assert model.engine.client.is_closed
+        assert model.engine.client.session.closed
         command = commands[0]
         assert command[command.index("--tensor-parallel-size") + 1] == "4"
         assert command[command.index("--pipeline-parallel-size") + 1] == "2"
@@ -148,3 +153,74 @@ def test_async_requests_keep_loop_responsive_and_stop_owned_server(  # noqa: C90
         release.set()
         model.stop()
         offline.stop()
+
+
+@pytest.mark.parametrize("backend", ["flex", "fa3", "fa4"])
+def test_http_and_local_state_inputs_match(monkeypatch, backend):
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 0))
+
+    class IOProcessor:
+        def __init__(self, config, renderer):
+            self.vllm_config = config
+            self.renderer = renderer
+
+    monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(PoolingParams=SimpleNamespace))
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.plugins.io_processors.interface",
+        SimpleNamespace(IOProcessor=IOProcessor),
+    )
+    monkeypatch.delitem(sys.modules, "social_jev.vllm.plugin", raising=False)
+    registration = entry_points(group="vllm.io_processor_plugins", name="social_jev")["social_jev"]
+    module, name = registration.load()().rsplit(".", 1)
+    config = SimpleNamespace(
+        hf_config=SimpleNamespace(state_split_attention_backend=backend), max_model_len=256
+    )
+    plugin = getattr(importlib.import_module(module), name)(
+        SimpleNamespace(model_config=config), None
+    )
+    samples = [
+        TokenizedSample([10, 11, 12, 13], [0, 1, 2, 3], ["state", "query", "option", "option"]),
+        TokenizedSample(
+            [20, 21, 22, 23, 24, 25, 26],
+            [0, 1, 2, 3, 4, 5, 6],
+            ["state", "query", "option", "option", "query", "option", "option"],
+        ),
+    ]
+    with pytest.raises(ValueError, match="boundaries"):
+        plugin.parse_data(
+            {"ids": [1, 2, 3, 4], "roles": samples[0].roles, "message_boundaries": [0, 1, 5, 3]}
+        )
+
+    async def pooling(request):
+        assert request.url.path == "/pooling"
+        body = await request.json()
+        assert body["task"] == "plugin"
+        assert set(body["data"]) == {"ids", "message_boundaries", "roles"}
+        sample = plugin.parse_data(body["data"])
+        prompt = plugin.pre_process(sample)
+        await asyncio.sleep(0)
+        params = plugin.merge_pooling_params()
+        assert params.task == "embed"
+        assert params.extra_kwargs == state_pooling_params(sample, backend).extra_kwargs
+        if backend == "fa4":
+            assert params.extra_kwargs["attention_layout"]["block_shape"] == (256, 128)
+        ids = prompt["prompt_token_ids"]
+        scores = torch.tensor([ids[i] for i in params.extra_kwargs["option_positions"]])
+        result = SimpleNamespace(outputs=SimpleNamespace(data=scores))
+        return web.json_response({"data": plugin.post_process([result])})
+
+    async def run():
+        client = server.Server.__new__(server.Server)
+        client.splitting_strategy = "state"
+        app = web.Application()
+        app.router.add_post("/pooling", pooling)
+        async with test_utils.TestServer(app) as service:
+            client.client = HttpClient(str(service.make_url("/")))
+            try:
+                assert await client.submit_prompts(samples) == [12, 13, 22, 23, 25, 26]
+                assert all(s.attention_layout is None for s in samples)
+            finally:
+                await client.client.close()
+
+    asyncio.run(run())
