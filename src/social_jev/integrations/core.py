@@ -158,7 +158,7 @@ class RemoteInferenceClient:
             message = "Remote endpoints require HTTPS"
             raise ValueError(message)
         # HF Jobs consumes Authorization before forwarding requests.
-        self.client = HttpClient(self.endpoint, headers={"X-Api-Key": token})
+        self.client = HttpClient(self.endpoint, headers={"X-Api-Key": token}, trust_env=True)
         self.shutdown_requested = False
         # As with the vLLM client, one loop owns reusable HTTP connections even
         # when query() and aquery() are called from different caller loops.

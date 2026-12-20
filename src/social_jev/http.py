@@ -8,9 +8,12 @@ import aiohttp
 class HttpClient:
     """One connection pool per inference client, owned by its event loop."""
 
-    def __init__(self, endpoint: str, *, headers: dict[str, str] | None = None):
+    def __init__(
+        self, endpoint: str, *, headers: dict[str, str] | None = None, trust_env: bool = False
+    ):
         self.endpoint = endpoint.rstrip("/") + "/"
         self.headers = headers
+        self.trust_env = trust_env
         self.session: aiohttp.ClientSession | None = None
 
     async def request(
@@ -24,7 +27,9 @@ class HttpClient:
     ) -> bytes:
         # The first request runs on the loop that will reuse these connections.
         if self.session is None:
-            self.session = aiohttp.ClientSession(base_url=self.endpoint, headers=self.headers)
+            self.session = aiohttp.ClientSession(
+                base_url=self.endpoint, headers=self.headers, trust_env=self.trust_env
+            )
 
         async with self.session.request(
             method,

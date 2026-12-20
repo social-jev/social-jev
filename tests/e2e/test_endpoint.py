@@ -33,6 +33,7 @@ from social_jev.integrations.utils import (
 @pytest.fixture
 def serve_locally(monkeypatch):
     """Only the destination changes. The client sends real HTTP to the local app."""
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
     session = aiohttp.ClientSession
     servers = []
 
