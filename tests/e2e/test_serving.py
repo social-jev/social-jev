@@ -10,12 +10,13 @@ from importlib.metadata import entry_points
 from pathlib import Path
 from types import SimpleNamespace
 
-import httpx
 import pytest
 import torch
+from aiohttp import test_utils, web
 
 from social_jev import Processor, Query, Request, SocialJev
 from social_jev.data import TokenizedSample
+from social_jev.http import HttpClient
 from social_jev.vllm import server, state_pooling_params
 
 
@@ -127,7 +128,7 @@ def test_async_requests_keep_loop_responsive_and_stop_owned_server(  # noqa: C90
         asyncio.run(concurrent())
         assert model.engine.server_process.poll() is not None
         assert not model.engine.thread.is_alive()
-        assert model.engine.client.is_closed
+        assert model.engine.client.session.closed
         command = commands[0]
         assert command[command.index("--tensor-parallel-size") + 1] == "4"
         assert command[command.index("--pipeline-parallel-size") + 1] == "2"
@@ -193,7 +194,7 @@ def test_http_and_local_state_inputs_match(monkeypatch, backend):
 
     async def pooling(request):
         assert request.url.path == "/pooling"
-        body = json.loads(request.content)
+        body = await request.json()
         assert body["task"] == "plugin"
         assert set(body["data"]) == {"ids", "message_boundaries", "roles"}
         sample = plugin.parse_data(body["data"])
@@ -207,15 +208,19 @@ def test_http_and_local_state_inputs_match(monkeypatch, backend):
         ids = prompt["prompt_token_ids"]
         scores = torch.tensor([ids[i] for i in params.extra_kwargs["option_positions"]])
         result = SimpleNamespace(outputs=SimpleNamespace(data=scores))
-        return httpx.Response(200, json={"data": plugin.post_process([result])})
+        return web.json_response({"data": plugin.post_process([result])})
 
     async def run():
         client = server.Server.__new__(server.Server)
         client.splitting_strategy = "state"
-        async with httpx.AsyncClient(
-            transport=httpx.MockTransport(pooling), base_url="http://localhost"
-        ) as client.client:
-            assert await client.submit_prompts(samples) == [12, 13, 22, 23, 25, 26]
-            assert all(s.attention_layout is None for s in samples)
+        app = web.Application()
+        app.router.add_post("/pooling", pooling)
+        async with test_utils.TestServer(app) as service:
+            client.client = HttpClient(str(service.make_url("/")))
+            try:
+                assert await client.submit_prompts(samples) == [12, 13, 22, 23, 25, 26]
+                assert all(s.attention_layout is None for s in samples)
+            finally:
+                await client.client.close()
 
     asyncio.run(run())
