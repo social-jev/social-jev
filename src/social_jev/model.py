@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, cast
+from typing import TYPE_CHECKING, ClassVar, Literal, cast, overload
 
 import torch
 from torch import nn
@@ -24,7 +24,7 @@ from .metrics import accuracy
 from .types import OptimizationResult, Request
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import AsyncIterator, Callable, Coroutine, Iterable, Iterator
 
     from transformers import PreTrainedTokenizerBase
 
@@ -35,6 +35,10 @@ if TYPE_CHECKING:
 
 
 # --- Utilities ---------------------------------------------------------------
+
+
+async def collect_results(results: AsyncIterator[list[QueryResult]]) -> list[list[QueryResult]]:
+    return [result async for result in results]
 
 
 def is_dcp_checkpoint(source: str | Path) -> bool:
@@ -387,26 +391,54 @@ class SocialJev:
         """The remote server's HTTPS address, or None for a local model."""
         return getattr(self.engine, "endpoint", None)
 
-    def query(self, requests: Request | list[Request]) -> list[list[QueryResult]]:
-        """Submit requests synchronously; results follow request order, then query order."""
-        if self.local_processor is None:
-            requests = [requests] if isinstance(requests, Request) else requests
-            return list(self.engine.query(requests))
-        encoded = self.processor.encode(requests)
-        scores = self.engine.process(encoded.inputs)
-        return list(self.processor.decode(scores, encoded))
+    @overload
+    def query(
+        self, requests: Request | Iterable[Request], *, streaming: Literal[False] = False
+    ) -> list[list[QueryResult]]: ...
 
-    async def aquery(self, requests: Request | list[Request]) -> list[list[QueryResult]]:
-        """Submit requests asynchronously with vLLM or a remote inference endpoint."""
+    @overload
+    def query(
+        self, requests: Request | Iterable[Request], *, streaming: Literal[True]
+    ) -> Iterator[list[QueryResult]]: ...
+
+    def query(self, requests, *, streaming=False):
+        """Return all predictions or yield one result per request in input order."""
+        if isinstance(requests, Request):
+            requests = [requests]
         if self.local_processor is None:
-            requests = [requests] if isinstance(requests, Request) else requests
-            return [result async for result in self.engine.aquery(requests)]
-        if not hasattr(self.engine, "aprocess"):
-            message = "aquery requires backend='vllm'"
+            results = self.engine.query(requests)
+        else:
+            encoded = self.processor.encode(iter(requests))
+            scores = self.engine.process(encoded.inputs)
+            results = self.processor.decode(scores, encoded)
+
+        return results if streaming else list(results)
+
+    @overload
+    def aquery(
+        self, requests: Request | Iterable[Request], *, streaming: Literal[False] = False
+    ) -> Coroutine[object, object, list[list[QueryResult]]]: ...
+
+    @overload
+    def aquery(
+        self, requests: Request | Iterable[Request], *, streaming: Literal[True]
+    ) -> AsyncIterator[list[QueryResult]]: ...
+
+    def aquery(self, requests, *, streaming=False):
+        """An async iterator yields ordered predictions. Awaiting returns the full list."""
+        if self.local_processor is not None and not hasattr(self.engine, "aprocess"):
+            message = "aquery requires vLLM or a remote endpoint"
             raise RuntimeError(message)
-        encoded = self.processor.encode(requests)
-        scores = self.engine.aprocess(encoded.inputs)
-        return [result async for result in self.processor.adecode(scores, encoded)]
+        if isinstance(requests, Request):
+            requests = [requests]
+        if self.local_processor is None:
+            results = self.engine.aquery(requests)
+        else:
+            encoded = self.processor.encode(iter(requests))
+            scores = self.engine.aprocess(encoded.inputs)
+            results = self.processor.adecode(scores, encoded)
+
+        return results if streaming else collect_results(results)
 
     def evaluate(
         self,

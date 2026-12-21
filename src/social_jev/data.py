@@ -6,10 +6,11 @@ import asyncio
 import warnings
 from abc import ABC, abstractmethod
 from collections import OrderedDict, deque
+from collections.abc import Generator
 from contextlib import aclosing
 from dataclasses import dataclass, field, replace
 from importlib.resources import files
-from itertools import islice
+from itertools import chain, islice
 from math import isclose
 from random import Random
 from typing import TYPE_CHECKING, Literal
@@ -342,17 +343,23 @@ class Encoded:
 
     inputs: Iterator[TokenizedSample]
     """Unpadded prompts in submission order, one per option or state."""
-    requests: list[Request]
+    requests: list[Request] | deque[Request]
     """Original requests used to reconstruct nested results."""
 
     def results(self, scores: Iterable[float]) -> Iterator[list[QueryResult]]:
         """Normalize option scores and yield answers in request order."""
         remaining_scores = iter(scores)
         message = "Engine returned a different number of candidate scores"
-        for request in self.requests:
+        pending = self.requests if isinstance(self.requests, deque) else deque(self.requests)
+        # The first score lets lazy encoding record the corresponding request.
+        for first_score in remaining_scores:
+            if not pending:
+                raise ValueError(message)
+            request = pending.popleft()
+            request_scores = chain((first_score,), remaining_scores)
             answers = []
             for query in request.queries:
-                option_scores = list(islice(remaining_scores, len(query.options)))
+                option_scores = list(islice(request_scores, len(query.options)))
                 if len(option_scores) != len(query.options):
                     raise ValueError(message)
                 logits = torch.tensor(option_scores, dtype=torch.float32)
@@ -364,7 +371,7 @@ class Encoded:
                     )
                 )
             yield answers
-        if next(remaining_scores, None) is not None:
+        if pending:
             raise ValueError(message)
 
 
@@ -444,7 +451,7 @@ class FormatStep(Step[Sample]):
         True
     """
 
-    def __init__(self, requests: list[Request]):
+    def __init__(self, requests: Iterable[Request]):
         """Initialize this call's request cursor."""
         self.requests = iter(requests)
 
@@ -679,38 +686,51 @@ class Processor:
         """Read the bundled linear-head template used when exporting checkpoints."""
         return files("social_jev").joinpath("templates/messages.jinja").read_text()
 
-    def encode(self, requests: Request | list[Request]) -> Encoded:
+    def encode(self, requests: Request | Iterable[Request]) -> Encoded:
         """Prepare a single-use iterator over unpadded candidate sequences."""
-        items = [requests] if isinstance(requests, Request) else requests
-        formatted = FormatStep(items)
+        if isinstance(requests, Request):
+            requests = [requests]
+        pending_requests: deque[Request] = deque()
+
+        def record_requests():
+            for request in requests:
+                pending_requests.append(request)
+                yield request
+
+        formatted = FormatStep(requests if isinstance(requests, list) else record_requests())
         tokenized = TokenizeStep(formatted, self.tokenizer, batch_size=64, cache_messages=True)
         split = SplitStep(tokenized, split_on=self.splitting_strategy)
-        return Encoded(iter(split.next, None), items)
+        return Encoded(
+            iter(split.next, None), requests if isinstance(requests, list) else pending_requests
+        )
 
     @staticmethod
     def decode(scores: Iterable[float], encoded: Encoded) -> Iterator[list[QueryResult]]:
         """Yield results for each request as its scores become available."""
-        return encoded.results(scores)
+        try:
+            yield from encoded.results(scores)
+        finally:
+            if isinstance(scores, Generator):
+                scores.close()
 
     async def adecode(
         self, score_batches: AsyncGenerator[list[float]], encoded: Encoded
     ) -> AsyncGenerator[list[QueryResult]]:
-        """An option-split request can span several score batches."""
+        """A request can span several score batches under option splitting."""
         remaining_scores: deque[float] = deque()
-        requests = iter(encoded.requests)
-        request = next(requests, None)
+        requests = (
+            deque(encoded.requests) if isinstance(encoded.requests, list) else encoded.requests
+        )
 
         def decode_completed_requests(scores):
-            nonlocal request
             remaining_scores.extend(scores)
             completed_requests = []
             completed_scores = []
-            while request is not None and len(remaining_scores) >= (
-                required_scores := sum(len(query.options) for query in request.queries)
+            while requests and len(remaining_scores) >= (
+                required_scores := sum(len(query.options) for query in requests[0].queries)
             ):
-                completed_requests.append(request)
+                completed_requests.append(requests.popleft())
                 completed_scores.extend(remaining_scores.popleft() for _ in range(required_scores))
-                request = next(requests, None)
             return list(
                 self.decode(completed_scores, replace(encoded, requests=completed_requests))
             )
@@ -719,6 +739,6 @@ class Processor:
             async for scores in batches:
                 for result in await asyncio.to_thread(decode_completed_requests, scores):
                     yield result
-        if request is not None or remaining_scores:
+        if requests or remaining_scores:
             message = "Engine returned a different number of candidate scores"
             raise ValueError(message)

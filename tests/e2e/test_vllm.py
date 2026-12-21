@@ -112,8 +112,10 @@ def reference_scores(scoring_checkpoint):
     reference = SocialJev.from_pretrained(scoring_checkpoint)
     try:
         return [
-            reference.engine.process(
-                list(reference.processor.encode(scoring_passages(option)).inputs)
+            list(
+                reference.engine.process(
+                    reference.processor.encode(scoring_passages(option)).inputs
+                )
             )
             for option in ("A", "S S S")
         ]

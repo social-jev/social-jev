@@ -381,7 +381,7 @@ def test_scheduled_states_preserve_masks_positions_and_raw_scores(checkpoint, st
 
         assert [len(row) for row in scores] == [2, 5, 64]
         flat = torch.cat(scores).tolist()
-        assert flat == pytest.approx(baseline.engine.process(candidates), abs=1e-5)
+        assert flat == pytest.approx(list(baseline.engine.process(candidates)), abs=1e-5)
         if replacement == "A":
             original = flat
         else:

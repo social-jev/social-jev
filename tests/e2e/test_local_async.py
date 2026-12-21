@@ -54,7 +54,7 @@ def test_local_queries_share_engine_and_keep_results_with_their_call(  # noqa: C
                 await asyncio.sleep(0.01)
                 overlap.append(len(active))
                 sample = samples[tuple(prompt["prompt_token_ids"])]
-                score = self.model.process([sample])[0]
+                score = next(self.model.process([sample]))
                 yield SimpleNamespace(
                     finished=True, outputs=SimpleNamespace(data=torch.tensor(score))
                 )
@@ -84,6 +84,9 @@ def test_local_queries_share_engine_and_keep_results_with_their_call(  # noqa: C
     model = SocialJev.from_pretrained(checkpoint, backend="vllm", tensor_parallel_size=2)
 
     async def concurrent():
+        assert [result async for result in model.aquery(iter(items), streaming=True)] == expected[
+            0
+        ] + expected[1]
         actual = await asyncio.gather(
             model.aquery(items[0]),
             model.aquery(items[1]),
@@ -105,6 +108,7 @@ def test_local_queries_share_engine_and_keep_results_with_their_call(  # noqa: C
 
     try:
         assert model.query(items[0]) == expected[0]
+        assert list(model.query(iter(items), streaming=True)) == expected[0] + expected[1]
         assert model.query([]) == []
         assert model.engine.llm.args.tensor_parallel_size == 2
         asyncio.run(asyncio.wait_for(concurrent(), timeout=10))

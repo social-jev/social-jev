@@ -172,6 +172,9 @@ def test_async_requests_overlap_and_keep_their_order(serve_locally):
         results = await asyncio.gather(*(model.aquery(r) for r in requests))
         assert [result[0][0].choice for result in results] == ["0", "1", "2"]
         assert cast("AsyncModel", server.model).peak == 3
+        streamed = [result async for result in model.aquery(iter(requests), streaming=True)]
+        assert streamed == results[0] + results[1] + results[2]
+        assert list(model.query(iter(requests), streaming=True)) == streamed
         model.engine.close()
 
     asyncio.run(query_concurrently())

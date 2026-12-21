@@ -14,8 +14,8 @@ import pytest
 import torch
 from aiohttp import test_utils, web
 
-from social_jev import Query, Request, SocialJev
-from social_jev.data import TokenizedSample, TokenizeStep
+from social_jev import Processor, Query, Request, SocialJev
+from social_jev.data import Encoded, TokenizedSample, TokenizeStep
 from social_jev.http import HttpClient
 from social_jev.submission import SubmissionQueue
 from social_jev.vllm import server, state_pooling_params
@@ -467,5 +467,121 @@ def test_partial_posts_share_the_prompt_budget(monkeypatch):
             )
         assert max(active) == 3
         assert engine.submissions.outstanding_prompts == 0
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("strategy", ["option", "state"])
+def test_preparation_and_decoding_overlap_http(monkeypatch, strategy):  # noqa: C901 -- Coordinate both ends of one pipeline.
+    monkeypatch.setenv("SOCIAL_JEV_HTTP_BATCH_SIZE", "2")
+    client = submission_server(strategy)
+    first_post = threading.Event()
+    allow_last_response = asyncio.Event()
+    requests = [
+        Request(state="S", queries=[Query(text="Q", options=options)])
+        for options in (["A", "B"], ["A", "B", "C"], ["A", "B"])
+    ]
+    scores = [0, 1, 2, 1, 0, 0, 1]
+
+    def prompts():
+        for index in range(3 if strategy == "state" else 7):
+            if index == 2:
+                assert first_post.wait(timeout=5)
+            yield prompt_with_length(index)
+
+    async def submit(batch):
+        start = batch[0].ids[0]
+        if start == 0:
+            first_post.set()
+        else:
+            await allow_last_response.wait()
+        if strategy == "state":
+            return scores[:5] if start == 0 else scores[5:]
+        return scores[start : start + len(batch)]
+
+    async def run():
+        client.submit_options = client.submit_states = submit
+        encoded = Encoded(prompts(), requests)
+        async with asyncio.timeout(10):
+            client.loop = asyncio.get_running_loop()
+            results = Processor.__new__(Processor).adecode(client.aprocess(encoded.inputs), encoded)
+            first = await anext(results)
+            assert first[0].choice == "B"
+            allow_last_response.set()
+            assert [answers[0].choice async for answers in results] == ["A", "B"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("strategy", ["state", "option"])
+def test_streaming_from_one_shot_inputs(checkpoint, monkeypatch, strategy):
+    monkeypatch.setenv("SOCIAL_JEV_HTTP_BATCH_SIZE", "3")
+    monkeypatch.setenv("SOCIAL_JEV_HTTP_CONCURRENCY", "2")
+    client = submission_server(strategy)
+    client.start_event_loop()
+    processor = SocialJev.from_pretrained(checkpoint).processor
+    processor.splitting_strategy = strategy
+    model = SocialJev(processor, client)
+    request = Request(state="S", queries=[Query(text="Q", options=["A", "B"])])
+    consumed = []
+
+    def source():
+        for index in range(257):
+            consumed.append(index)
+            yield request
+
+    async def submit(batch):
+        return [0.0] * len(batch) * (2 if strategy == "state" else 1)
+
+    async def run():
+        results = model.aquery(source(), streaming=True)
+        first = await anext(results)
+        assert first[0].choice == "A"
+        assert len(consumed) < 257
+        assert [row async for row in results] == [first] * 256
+        assert await model.aquery(iter([request])) == [first]
+
+    client.submit_states = client.submit_options = submit
+    try:
+        results = model.query(source(), streaming=True)
+        assert not consumed
+        first = next(results)
+        assert len(consumed) < 257
+        assert list(results) == [first] * 256
+        assert model.query(iter([request])) == [first]
+        consumed.clear()
+        asyncio.run(run())
+    finally:
+        client.stop_event_loop()
+
+
+def test_cancel_stream_releases_http_capacity(checkpoint, monkeypatch):
+    monkeypatch.setenv("SOCIAL_JEV_HTTP_CONCURRENCY", "1")
+    client = submission_server("option")
+    processor = SocialJev.from_pretrained(checkpoint).processor
+    model = SocialJev(processor, client)
+    request = Request(state="S", queries=[Query(text="Q", options=["A", "B"])])
+    submission_started = asyncio.Event()
+    submission_stopped = asyncio.Event()
+
+    async def submit(_batch):
+        submission_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            submission_stopped.set()
+
+    async def run():
+        client.loop = asyncio.get_running_loop()
+        client.submit_options = submit
+        async with asyncio.timeout(5):
+            stream = model.aquery(request, streaming=True)
+            task = asyncio.ensure_future(anext(stream))
+            await submission_started.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            await submission_stopped.wait()
+            assert client.submissions.outstanding_tokens == 0
 
     asyncio.run(run())
