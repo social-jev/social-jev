@@ -338,23 +338,22 @@ class TrainingBatch:
 class Encoded:
     """Candidate inputs and their document/question output grouping."""
 
-    inputs: list[TokenizedSample]
+    inputs: Iterator[TokenizedSample]
     """Unpadded prompts in submission order, one per option or state."""
     requests: list[Request]
     """Original requests used to reconstruct nested results."""
 
-    def results(self, scores: list[float]) -> list[list[QueryResult]]:
-        """Normalize candidate logits within each question and restore document order."""
-        expected = sum(len(query.options) for item in self.requests for query in item.queries)
-        if len(scores) != expected:
-            message = "Engine returned a different number of candidate scores"
-            raise ValueError(message)
-        rows = iter(scores)
-        documents = []
+    def results(self, scores: Iterable[float]) -> Iterator[list[QueryResult]]:
+        """Normalize option scores and yield answers in request order."""
+        remaining_scores = iter(scores)
+        message = "Engine returned a different number of candidate scores"
         for request in self.requests:
             answers = []
             for query in request.queries:
-                logits = torch.tensor([next(rows) for _ in query.options], dtype=torch.float32)
+                option_scores = list(islice(remaining_scores, len(query.options)))
+                if len(option_scores) != len(query.options):
+                    raise ValueError(message)
+                logits = torch.tensor(option_scores, dtype=torch.float32)
                 probabilities = logits.softmax(0)
                 answers.append(
                     QueryResult(
@@ -362,8 +361,9 @@ class Encoded:
                         probabilities=dict(zip(query.options, probabilities.tolist(), strict=True)),
                     )
                 )
-            documents.append(answers)
-        return documents
+            yield answers
+        if next(remaining_scores, None) is not None:
+            raise ValueError(message)
 
 
 # --- Pipeline steps ----------------------------------------------------------
@@ -658,7 +658,7 @@ class Processor:
 
     Examples:
         >>> processor = Processor(tokenizer)  # doctest: +SKIP
-        >>> processor.decode([], processor.encode([]))  # doctest: +SKIP
+        >>> list(processor.decode([], processor.encode([])))  # doctest: +SKIP
         []
     """
 
@@ -678,14 +678,14 @@ class Processor:
         return files("social_jev").joinpath("templates/messages.jinja").read_text()
 
     def encode(self, requests: Request | list[Request]) -> Encoded:
-        """Run a fresh Step.next chain and collect unpadded candidate sequences."""
+        """Prepare a single-use iterator over unpadded candidate sequences."""
         items = [requests] if isinstance(requests, Request) else requests
         formatted = FormatStep(items)
         tokenized = TokenizeStep(formatted, self.tokenizer, batch_size=64, cache_messages=True)
         split = SplitStep(tokenized, split_on=self.splitting_strategy)
-        return Encoded(list(iter(split.next, None)), items)
+        return Encoded(iter(split.next, None), items)
 
     @staticmethod
-    def decode(scores: list[float], encoded: Encoded) -> list[list[QueryResult]]:
-        """Delegate nested result reconstruction to the encoded dataclass."""
+    def decode(scores: Iterable[float], encoded: Encoded) -> Iterator[list[QueryResult]]:
+        """Yield results for each request as its scores become available."""
         return encoded.results(scores)

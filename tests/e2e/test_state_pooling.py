@@ -313,7 +313,7 @@ def test_scheduled_states_preserve_masks_positions_and_raw_scores(checkpoint, st
         encoded = processor.encode(passages)
         # Request slots can be non-contiguous and differ from incoming request order.
         schedule = [1, 0, 2]
-        samples = encoded.inputs
+        samples = list(encoded.inputs)
         ids = [samples[i].ids for i in schedule]
         lengths = list(map(len, ids))
         n = sum(lengths)
@@ -361,7 +361,7 @@ def test_scheduled_states_preserve_masks_positions_and_raw_scores(checkpoint, st
                 row, layout.attention_layout.full_kv_indices[0, 0, row, :full_count].long()
             ] = True
         mask = (visible & present) | full_table[tile[:, None], tile[None, :]]
-        candidates = baseline.processor.encode([passages[i] for i in schedule]).inputs
+        candidates = list(baseline.processor.encode([passages[i] for i in schedule]).inputs)
         packed_ids = torch.tensor([token for sequence in ids for token in sequence])
         for end, expected in zip(layout.option_positions, candidates, strict=True):
             allowed = mask[0, 0, end]

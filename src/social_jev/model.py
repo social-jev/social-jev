@@ -393,8 +393,8 @@ class SocialJev:
         if self.local_processor is None:
             return self.engine.query(requests)
         encoded = self.processor.encode(requests)
-        scores = self.engine.process(encoded.inputs)
-        return self.processor.decode(scores, encoded)
+        scores = self.engine.process(list(encoded.inputs))
+        return list(self.processor.decode(scores, encoded))
 
     async def aquery(self, requests: Request | list[Request]) -> list[list[QueryResult]]:
         """Submit requests asynchronously with vLLM or a remote inference endpoint."""
@@ -403,9 +403,10 @@ class SocialJev:
         if not hasattr(self.engine, "aprocess"):
             message = "aquery requires backend='vllm'"
             raise RuntimeError(message)
-        encoded = await asyncio.to_thread(self.processor.encode, requests)
-        scores = await self.engine.aprocess(encoded.inputs)
-        return await asyncio.to_thread(self.processor.decode, scores, encoded)
+        encoded = self.processor.encode(requests)
+        inputs = await asyncio.to_thread(list, encoded.inputs)
+        scores = await self.engine.aprocess(inputs)
+        return await asyncio.to_thread(list, self.processor.decode(scores, encoded))
 
     def evaluate(
         self,
