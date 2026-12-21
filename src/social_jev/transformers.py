@@ -10,6 +10,8 @@ from .data import InferenceBatch, TokenizedSample
 from .model import SocialJevModel
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from transformers import PreTrainedTokenizerBase
 
 
@@ -31,8 +33,9 @@ class TransformersEngine:
         self.pad_id = self.tokenizer.pad_token_id
 
     @torch.inference_mode()
-    def process(self, inputs: list[TokenizedSample]) -> list[float]:
+    def process(self, inputs: Iterable[TokenizedSample]) -> list[float]:
         """Process token sequences synchronously and return scalar scores in input order."""
+        inputs = list(inputs)
         if not inputs:
             return []
         assert self.model is not None

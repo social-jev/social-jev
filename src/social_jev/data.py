@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import warnings
 from abc import ABC, abstractmethod
 from collections import OrderedDict, deque
+from contextlib import aclosing
 from dataclasses import dataclass, field, replace
 from importlib.resources import files
 from itertools import islice
@@ -20,7 +22,7 @@ from .attention import AttentionLayout, message_spans
 from .types import OptionLabels, QueryLabel, QueryResult, Request
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Iterator
+    from collections.abc import AsyncGenerator, Callable, Iterable, Iterator
 
     from transformers import PreTrainedTokenizerBase
 
@@ -689,3 +691,34 @@ class Processor:
     def decode(scores: Iterable[float], encoded: Encoded) -> Iterator[list[QueryResult]]:
         """Yield results for each request as its scores become available."""
         return encoded.results(scores)
+
+    async def adecode(
+        self, score_batches: AsyncGenerator[list[float]], encoded: Encoded
+    ) -> AsyncGenerator[list[QueryResult]]:
+        """An option-split request can span several score batches."""
+        remaining_scores: deque[float] = deque()
+        requests = iter(encoded.requests)
+        request = next(requests, None)
+
+        def decode_completed_requests(scores):
+            nonlocal request
+            remaining_scores.extend(scores)
+            completed_requests = []
+            completed_scores = []
+            while request is not None and len(remaining_scores) >= (
+                required_scores := sum(len(query.options) for query in request.queries)
+            ):
+                completed_requests.append(request)
+                completed_scores.extend(remaining_scores.popleft() for _ in range(required_scores))
+                request = next(requests, None)
+            return list(
+                self.decode(completed_scores, replace(encoded, requests=completed_requests))
+            )
+
+        async with aclosing(score_batches) as batches:
+            async for scores in batches:
+                for result in await asyncio.to_thread(decode_completed_requests, scores):
+                    yield result
+        if request is not None or remaining_scores:
+            message = "Engine returned a different number of candidate scores"
+            raise ValueError(message)

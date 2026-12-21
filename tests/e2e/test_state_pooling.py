@@ -250,16 +250,17 @@ def test_local_state_pooling_transport(monkeypatch):
             ]
             yield SimpleNamespace(finished=True, outputs=SimpleNamespace(data=torch.tensor(scores)))
 
-    engine = offline.VllmEngine.__new__(offline.VllmEngine)
+    engine = offline.LocalVLLM.__new__(offline.LocalVLLM)
     engine.request_ids = count()
-    engine.engine = Engine()
+    engine.llm = Engine()
     engine.splitting_strategy = "state"
     engine.pooling_params = SimpleNamespace(task="embed")
     prompts = [
         TokenizedSample([1, 2, 3, 4], [0, 1, 2, 3], ["state", "query", "option", "option"])
     ] * 2
     engine.attention_backend = "flex"
-    assert asyncio.run(engine.submit_prompts(prompts)) == [3, 4, 3, 4]
+    requests = next(engine.prepare_requests(prompts))
+    assert [asyncio.run(engine.submit(request)) for request, _, _ in requests] == [[3, 4], [3, 4]]
     assert submitted_params[0] is not submitted_params[1]
     assert not hasattr(engine.pooling_params, "extra_kwargs")
 
@@ -561,8 +562,8 @@ def test_unavailable_attention_fails_before_loading(monkeypatch, backend):
 @pytest.mark.parametrize("serve", [False, True])
 def test_engine_receives_resolved_settings(monkeypatch, checkpoint, serve):
     engine = Mock()
-    monkeypatch.setitem(sys.modules, "social_jev.vllm.offline", SimpleNamespace(VllmEngine=engine))
-    monkeypatch.setattr("social_jev.vllm.server.Server", engine)
+    monkeypatch.setitem(sys.modules, "social_jev.vllm.offline", SimpleNamespace(LocalVLLM=engine))
+    monkeypatch.setattr("social_jev.vllm.server.VLLMServer", engine)
     SocialJev.from_pretrained(checkpoint, backend="vllm", attention_backend="flex", serve=serve)
     settings = engine.call_args.kwargs
     assert settings["attention_config"] == {"backend": "FLEX_ATTENTION"}

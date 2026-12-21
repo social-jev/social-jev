@@ -91,7 +91,7 @@ def test_local_queries_share_engine_and_keep_results_with_their_call(  # noqa: C
         )
         assert actual == [expected[0], expected[1], expected[1]]
         assert await model.aquery([]) == []
-        model.engine.engine.hold = True
+        model.engine.llm.hold = True
         task = asyncio.create_task(model.aquery(items[0]))
         while not active:
             await asyncio.sleep(0.001)
@@ -100,13 +100,13 @@ def test_local_queries_share_engine_and_keep_results_with_their_call(  # noqa: C
             await task
         while not cancelled.is_set() or active:
             await asyncio.sleep(0.001)
-        model.engine.engine.hold = False
+        model.engine.llm.hold = False
         assert await model.aquery(items[1]) == expected[1]
 
     try:
         assert model.query(items[0]) == expected[0]
         assert model.query([]) == []
-        assert model.engine.engine.args.tensor_parallel_size == 2
+        assert model.engine.llm.args.tensor_parallel_size == 2
         asyncio.run(asyncio.wait_for(concurrent(), timeout=10))
         assert max(overlap) > 1
     finally:

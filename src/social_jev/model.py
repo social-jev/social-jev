@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import os
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, cast
@@ -231,18 +230,16 @@ class SocialJev:
         >>> model.stop()  # doctest: +SKIP
     """
 
-    def __init__(self, processor: Processor | None, engine, *, serve: bool = False):
+    def __init__(self, processor: Processor | None, engine):
         """A model assembled from its request processor and inference engine.
 
         Args:
             processor: Converts requests into model inputs and scores into answers.
                 None for a remote client, whose server does this work.
             engine: Local inference engine or remote inference client.
-            serve: Whether this instance uses a managed vLLM server.
         """
         self.local_processor = processor
         self.engine = engine
-        self.serve = serve
 
     @property
     def processor(self) -> Processor:
@@ -317,11 +314,13 @@ class SocialJev:
             message = "Use backend='vllm' to configure vLLM splitting and attention."
             raise ValueError(message)
         if backend == "vllm":
+            from .submission import SubmissionQueue  # noqa: PLC0415
             from .vllm import engine_settings  # noqa: PLC0415
 
             kwargs = engine_settings(
                 splitting_strategy=splitting_strategy, attention_backend=attention_backend, **kwargs
             )
+            kwargs["submissions"] = SubmissionQueue(http=serve)
         if isinstance(model, Path):
             model = model.expanduser().resolve()
         else:
@@ -343,17 +342,17 @@ class SocialJev:
             model = str(model)
             tokenizer = AutoTokenizer.from_pretrained(model, revision=kwargs.get("revision"))
             if serve:
-                from .vllm.server import Server  # noqa: PLC0415
+                from .vllm.server import VLLMServer  # noqa: PLC0415
 
-                engine = Server(model, splitting_strategy=splitting_strategy, **kwargs)
+                engine = VLLMServer(model, **kwargs)
             else:
-                from .vllm.offline import VllmEngine  # noqa: PLC0415
+                from .vllm.offline import LocalVLLM  # noqa: PLC0415
 
-                engine = VllmEngine(model, splitting_strategy=splitting_strategy, **kwargs)
+                engine = LocalVLLM(model, **kwargs)
         processor = Processor(
             cast("PreTrainedTokenizerBase", tokenizer), splitting_strategy=splitting_strategy
         )
-        return cls(processor, engine, serve=serve)
+        return cls(processor, engine)
 
     @classmethod
     def from_endpoint(cls, endpoint: str, *, token: str | None = None):
@@ -393,7 +392,7 @@ class SocialJev:
         if self.local_processor is None:
             return self.engine.query(requests)
         encoded = self.processor.encode(requests)
-        scores = self.engine.process(list(encoded.inputs))
+        scores = self.engine.process(encoded.inputs)
         return list(self.processor.decode(scores, encoded))
 
     async def aquery(self, requests: Request | list[Request]) -> list[list[QueryResult]]:
@@ -404,9 +403,8 @@ class SocialJev:
             message = "aquery requires backend='vllm'"
             raise RuntimeError(message)
         encoded = self.processor.encode(requests)
-        inputs = await asyncio.to_thread(list, encoded.inputs)
-        scores = await self.engine.aprocess(inputs)
-        return await asyncio.to_thread(list, self.processor.decode(scores, encoded))
+        scores = self.engine.aprocess(encoded.inputs)
+        return [result async for result in self.processor.adecode(scores, encoded)]
 
     def evaluate(
         self,

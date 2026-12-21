@@ -158,7 +158,7 @@ def test_inference_scores_and_option_independence(
             passages = scoring_passages(option)
             inputs = list(model.processor.encode(passages).inputs)
             assert len(inputs) == (2 if splitting_strategy == "state" else 8)
-            scores = model.engine.process(inputs)
+            scores = list(model.engine.process(inputs))
             assert scores == pytest.approx(expected, abs=SCORE_TOLERANCE)
             if option == "A":
                 original = scores

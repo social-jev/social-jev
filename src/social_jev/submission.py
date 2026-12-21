@@ -124,3 +124,36 @@ class SubmissionQueue:
             results.extend(completed.result())
             available_result_slots.release()
         return results
+
+    @staticmethod
+    def next_response(loop, responses):
+        async def receive():
+            return await anext(responses, None)
+
+        return asyncio.run_coroutine_threadsafe(receive(), loop)
+
+    @staticmethod
+    def close_responses(loop, responses):
+        async def close():
+            # Cancellation also closes a receive already running on the owning loop.
+            if not responses.ag_running:
+                await responses.aclose()
+
+        return asyncio.run_coroutine_threadsafe(close(), loop)
+
+    def results(self, loop, responses):
+        """One transfer between threads carries all consecutive available results."""
+        try:
+            while (batch := self.next_response(loop, responses).result()) is not None:
+                yield from batch
+        finally:
+            self.close_responses(loop, responses).result()
+
+    async def async_batches(self, loop, responses):
+        try:
+            while (
+                batch := await asyncio.wrap_future(self.next_response(loop, responses))
+            ) is not None:
+                yield batch
+        finally:
+            await asyncio.wrap_future(self.close_responses(loop, responses))

@@ -256,13 +256,13 @@ def test_http_and_local_state_inputs_match(monkeypatch, backend):
             client.client = HttpClient(str(service.make_url("/")))
             try:
                 expected_scores = [12, 13, 22, 23, 25, 26]
-                assert await client.submit_prompts(samples) == expected_scores
+                assert await submit_prompts(client, samples) == expected_scores
                 assert batch_sizes == [2]
                 batch_sizes.clear()
 
                 inputs = samples * 32 + samples[:1]
                 async with asyncio.timeout(5):
-                    scores = await client.submit_prompts(inputs)
+                    scores = await submit_prompts(client, inputs)
                 assert sorted(batch_sizes) == [1, 64]
                 assert scores == expected_scores * 32 + [12, 13]
                 assert all(s.attention_layout is None for s in samples)
@@ -272,8 +272,12 @@ def test_http_and_local_state_inputs_match(monkeypatch, backend):
     asyncio.run(run())
 
 
+async def submit_prompts(engine, prompts):
+    return [score async for scores in engine.process_prompts_in_order(prompts) for score in scores]
+
+
 def submission_server(strategy="option"):
-    client = server.Server.__new__(server.Server)
+    client = server.VLLMServer.__new__(server.VLLMServer)
     client.splitting_strategy = strategy
     client.submissions = SubmissionQueue(http=True)
     return client
@@ -315,7 +319,7 @@ def test_http_batches_refill_before_the_first_response(monkeypatch, strategy):
 
     client.client = SimpleNamespace(request=request)
     inputs = [prompt_with_length(i) for i in range(130)]
-    scores = asyncio.run(asyncio.wait_for(client.submit_prompts(inputs), timeout=5))
+    scores = asyncio.run(asyncio.wait_for(submit_prompts(client, inputs), timeout=5))
     assert batch_sizes == [64, 64, 2]
     scores_per_prompt = 2 if strategy == "state" else 1
     assert scores == [i for i in range(130) for _ in range(scores_per_prompt)]
@@ -334,7 +338,7 @@ def test_invalid_http_limits_fail_before_server_startup(monkeypatch, setting, va
     name = f"SOCIAL_JEV_{setting}"
     monkeypatch.setenv(name, value)
     with pytest.raises(ValueError, match=name):
-        server.Server("unused")
+        server.VLLMServer("unused")
 
 
 def test_http_batches_preserve_whole_prompts(monkeypatch):
@@ -369,7 +373,7 @@ def test_concurrent_calls_share_http_limits(monkeypatch, concurrency, budget):
 
     async def run():
         client.submit_options = submit
-        calls = [client.submit_prompts([prompt_with_length(i)]) for i in range(6)]
+        calls = [submit_prompts(client, [prompt_with_length(i)]) for i in range(6)]
         async with asyncio.timeout(5):
             return await asyncio.gather(*calls)
 
@@ -395,7 +399,7 @@ def test_http_capacity_released_after_interruption(monkeypatch, cancel):
     async def run():
         client.submit_options = submit
         inputs = [prompt_with_length(1, 5)]
-        task = asyncio.create_task(client.submit_prompts(inputs))
+        task = asyncio.create_task(submit_prompts(client, inputs))
         await started.wait()
         if cancel:
             task.cancel()
@@ -404,7 +408,7 @@ def test_http_capacity_released_after_interruption(monkeypatch, cancel):
         else:
             with pytest.RaisesGroup(ConnectionError):
                 await task
-        assert await client.submit_prompts(inputs) == [1]
+        assert await submit_prompts(client, inputs) == [1]
 
     asyncio.run(asyncio.wait_for(run(), timeout=5))
 
@@ -429,10 +433,10 @@ def test_cancelled_submission_stops_only_its_own_call(monkeypatch):
 
     async def run():
         engine.submit_options = submit
-        other_call = asyncio.create_task(engine.submit_prompts([prompt_with_length(2)]))
+        other_call = asyncio.create_task(submit_prompts(engine, [prompt_with_length(2)]))
         async with asyncio.timeout(5):
             with pytest.raises(asyncio.CancelledError):
-                await engine.submit_prompts([prompt_with_length(0), prompt_with_length(1)])
+                await submit_prompts(engine, [prompt_with_length(0), prompt_with_length(1)])
             finish_other_call.set()
             assert await other_call == [2]
             assert engine.submissions.outstanding_tokens == 0
@@ -459,7 +463,7 @@ def test_partial_posts_share_the_prompt_budget(monkeypatch):
         engine.submit_options = submit
         async with asyncio.timeout(5):
             await asyncio.gather(
-                engine.submit_prompts(prompts[:2]), engine.submit_prompts(prompts[2:3])
+                submit_prompts(engine, prompts[:2]), submit_prompts(engine, prompts[2:3])
             )
         assert max(active) == 3
         assert engine.submissions.outstanding_prompts == 0

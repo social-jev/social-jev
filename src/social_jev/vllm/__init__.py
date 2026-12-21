@@ -59,6 +59,7 @@ def engine_settings(*, splitting_strategy="option", attention_backend="auto", **
         raise ValueError(message)
     attention_backend = resolve_attention_backend(attention_backend)
     settings = dict(kwargs)
+    settings["splitting_strategy"] = splitting_strategy
     settings["hf_overrides"] = {
         **hf_overrides,
         "architectures": ["SocialJevPoolingModel"],
