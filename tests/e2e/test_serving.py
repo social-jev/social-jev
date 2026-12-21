@@ -156,8 +156,7 @@ def test_async_requests_keep_loop_responsive_and_stop_owned_server(  # noqa: C90
         offline.stop()
 
 
-@pytest.mark.parametrize("backend", ["flex", "fa3", "fa4"])
-def test_http_and_local_state_inputs_match(monkeypatch, backend):
+def load_pooling_plugin(monkeypatch, backend):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 0))
 
     class IOProcessor:
@@ -165,7 +164,11 @@ def test_http_and_local_state_inputs_match(monkeypatch, backend):
             self.vllm_config = config
             self.renderer = renderer
 
-    monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(PoolingParams=SimpleNamespace))
+    class PoolingParams(SimpleNamespace):
+        def verify(self, model_config):
+            self.verified_config = model_config
+
+    monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(PoolingParams=PoolingParams))
     monkeypatch.setitem(
         sys.modules,
         "vllm.plugins.io_processors.interface",
@@ -177,9 +180,32 @@ def test_http_and_local_state_inputs_match(monkeypatch, backend):
     config = SimpleNamespace(
         hf_config=SimpleNamespace(state_split_attention_backend=backend), max_model_len=256
     )
-    plugin = getattr(importlib.import_module(module), name)(
+    return getattr(importlib.import_module(module), name)(
         SimpleNamespace(model_config=config), None
     )
+
+
+def score_state_batch(plugin, states, prompts):
+    config = plugin.vllm_config.model_config
+    backend = plugin.backend
+    params = plugin.merge_pooling_params()
+    assert params.task == "embed"
+    params.verify(config)
+    results = []
+    for sample, prompt, state_params in zip(states, prompts, params, strict=True):
+        assert state_params.verified_config is config
+        assert state_params.extra_kwargs == state_pooling_params(sample, backend).extra_kwargs
+        if backend == "fa4":
+            assert state_params.extra_kwargs["attention_layout"]["block_shape"] == (256, 128)
+        ids = prompt["prompt_token_ids"]
+        scores = torch.tensor([ids[i] for i in state_params.extra_kwargs["option_positions"]])
+        results.append(SimpleNamespace(outputs=SimpleNamespace(data=scores)))
+    return plugin.post_process(results)
+
+
+@pytest.mark.parametrize("backend", ["flex", "fa3", "fa4"])
+def test_http_and_local_state_inputs_match(monkeypatch, backend):
+    plugin = load_pooling_plugin(monkeypatch, backend)
     samples = [
         TokenizedSample([10, 11, 12, 13], [0, 1, 2, 3], ["state", "query", "option", "option"]),
         TokenizedSample(
@@ -188,28 +214,38 @@ def test_http_and_local_state_inputs_match(monkeypatch, backend):
             ["state", "query", "option", "option", "query", "option", "option"],
         ),
     ]
+    valid_state = {
+        "ids": samples[0].ids,
+        "roles": samples[0].roles,
+        "message_boundaries": [0, 1, 2, 3],
+    }
     with pytest.raises(ValueError, match="boundaries"):
-        plugin.parse_data(
-            {"ids": [1, 2, 3, 4], "roles": samples[0].roles, "message_boundaries": [0, 1, 5, 3]}
-        )
+        plugin.parse_data([valid_state, {**valid_state, "message_boundaries": [0, 1, 5, 3]}])
+
+    batch_sizes = []
+    full_batch_ready = asyncio.Event()
+    last_batch_finished = asyncio.Event()
 
     async def pooling(request):
         assert request.url.path == "/pooling"
         body = await request.json()
         assert body["task"] == "plugin"
-        assert set(body["data"]) == {"ids", "message_boundaries", "roles"}
-        sample = plugin.parse_data(body["data"])
-        prompt = plugin.pre_process(sample)
-        await asyncio.sleep(0)
-        params = plugin.merge_pooling_params()
-        assert params.task == "embed"
-        assert params.extra_kwargs == state_pooling_params(sample, backend).extra_kwargs
-        if backend == "fa4":
-            assert params.extra_kwargs["attention_layout"]["block_shape"] == (256, 128)
-        ids = prompt["prompt_token_ids"]
-        scores = torch.tensor([ids[i] for i in params.extra_kwargs["option_positions"]])
-        result = SimpleNamespace(outputs=SimpleNamespace(data=scores))
-        return web.json_response({"data": plugin.post_process([result])})
+        assert all(set(state) == {"ids", "message_boundaries", "roles"} for state in body["data"])
+        states = plugin.parse_data(body["data"])
+        batch_sizes.append(len(states))
+
+        # The last state finishes first, between the two plugin calls for the full batch.
+        if len(states) == 1:
+            await full_batch_ready.wait()
+        prompts = plugin.pre_process(states)
+        if len(states) == 64:
+            full_batch_ready.set()
+            await last_batch_finished.wait()
+
+        response = web.json_response({"data": score_state_batch(plugin, states, prompts)})
+        if len(states) == 1:
+            last_batch_finished.set()
+        return response
 
     async def run():
         client = server.Server.__new__(server.Server)
@@ -219,7 +255,16 @@ def test_http_and_local_state_inputs_match(monkeypatch, backend):
         async with test_utils.TestServer(app) as service:
             client.client = HttpClient(str(service.make_url("/")))
             try:
-                assert await client.submit_prompts(samples) == [12, 13, 22, 23, 25, 26]
+                expected_scores = [12, 13, 22, 23, 25, 26]
+                assert await client.submit_prompts(samples) == expected_scores
+                assert batch_sizes == [2]
+                batch_sizes.clear()
+
+                inputs = samples * 32 + samples[:1]
+                async with asyncio.timeout(5):
+                    scores = await client.submit_prompts(inputs)
+                assert sorted(batch_sizes) == [1, 64]
+                assert scores == expected_scores * 32 + [12, 13]
                 assert all(s.attention_layout is None for s in samples)
             finally:
                 await client.client.close()
