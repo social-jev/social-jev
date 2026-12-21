@@ -16,8 +16,20 @@ def register_io_processor():
     return "social_jev.vllm.plugin.StateSplitIOProcessor"
 
 
+# vLLM checks the task and validates the whole HTTP request before
+# assigning one set of pooling parameters to each prompt.
+class StatePoolingParams(list):
+    """Pooling parameters for the states in one HTTP request."""
+
+    task = "embed"
+
+    def verify(self, model_config):
+        for params in self:
+            params.verify(model_config)
+
+
 class StateSplitIOProcessor(IOProcessor):
-    """Translate one HTTP state into the same inputs used by local inference."""
+    """Translate each HTTP state into the same inputs used by local inference."""
 
     def __init__(self, vllm_config, renderer):
         super().__init__(vllm_config, renderer)
@@ -31,6 +43,9 @@ class StateSplitIOProcessor(IOProcessor):
 
     @override
     def parse_data(self, data):
+        return [self.parse_state(state) for state in data]
+
+    def parse_state(self, data):
         ids, ends, roles = data["ids"], data["message_boundaries"], data["roles"]
         if (
             not 0 < len(ids) <= self.max_length
@@ -46,8 +61,11 @@ class StateSplitIOProcessor(IOProcessor):
 
     @override
     def pre_process(self, prompt, request_id=None, **kwargs):
-        self.pending.set(state_pooling_params(prompt, self.backend))
-        return {"prompt_token_ids": prompt.ids}
+        samples = prompt
+        self.pending.set(
+            StatePoolingParams(state_pooling_params(sample, self.backend) for sample in samples)
+        )
+        return [{"prompt_token_ids": sample.ids} for sample in samples]
 
     @override
     def merge_pooling_params(self, params=None):
@@ -57,8 +75,9 @@ class StateSplitIOProcessor(IOProcessor):
 
     @override
     def post_process(self, model_output, request_id=None, **kwargs):
-        [result] = model_output
-        return result.outputs.data.reshape(-1).tolist()
+        return [
+            score for result in model_output for score in result.outputs.data.reshape(-1).tolist()
+        ]
 
 
 def register():

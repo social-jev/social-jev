@@ -12,6 +12,7 @@ import time
 from enum import Enum
 from functools import partial
 from http import HTTPStatus
+from itertools import batched
 
 import aiohttp
 import msgspec
@@ -19,6 +20,8 @@ import orjson
 
 from ..data import TokenizedSample
 from ..http import HttpClient
+
+STATES_PER_REQUEST = 64
 
 
 def serialize_enum(setting: str, value: object) -> str:
@@ -119,28 +122,31 @@ class Server:
             else:
                 return
 
-    async def submit_state(self, sample: TokenizedSample) -> list[float]:
+    async def submit_states(self, samples: tuple[TokenizedSample, ...]) -> list[float]:
         body = msgspec.json.encode(
             {
                 "model": "social-jev",
                 "task": "plugin",
-                "data": {
-                    "ids": sample.ids,
-                    "message_boundaries": sample.message_boundaries,
-                    "roles": sample.roles,
-                },
+                "data": [
+                    {
+                        "ids": sample.ids,
+                        "message_boundaries": sample.message_boundaries,
+                        "roles": sample.roles,
+                    }
+                    for sample in samples
+                ],
             }
         )
         response = await self.client.request("POST", "pooling", body=body)
         return orjson.loads(response)["data"]
 
     async def submit_prompts(self, inputs: list[TokenizedSample]) -> list[float]:
-        # vLLM shares pooling parameters across all prompts in an HTTP request.
-        # Since each state requires its own attention layout and option positions,
-        # submit states separately and concurrently so vLLM can still batch them.
         if self.splitting_strategy == "state":
             async with asyncio.TaskGroup() as group:
-                tasks = [group.create_task(self.submit_state(sample)) for sample in inputs]
+                tasks = [
+                    group.create_task(self.submit_states(batch))
+                    for batch in batched(inputs, STATES_PER_REQUEST)
+                ]
             return [score for task in tasks for score in task.result()]
 
         body = msgspec.json.encode(
