@@ -1,5 +1,7 @@
 """Owned localhost vLLM serving with reusable asynchronous HTTP connections."""
 
+from __future__ import annotations
+
 import asyncio
 import importlib.util
 import json
@@ -9,19 +11,31 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import asynccontextmanager
 from enum import Enum
 from functools import partial
 from http import HTTPStatus
-from itertools import batched
+from itertools import chain, islice
+from typing import TYPE_CHECKING
 
 import aiohttp
 import msgspec
 import orjson
 
-from ..data import TokenizedSample
 from ..http import HttpClient
 
-STATES_PER_REQUEST = 64
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Iterable, Iterator
+
+    from ..data import TokenizedSample
+
+
+def positive_limit(name: str, default: int) -> int:
+    value = os.getenv(name, str(default))
+    if not value.isdecimal() or int(value) == 0:
+        message = f"Set {name} to a positive integer. Got {value!r}."
+        raise ValueError(message)
+    return int(value)
 
 
 def serialize_enum(setting: str, value: object) -> str:
@@ -66,6 +80,7 @@ class Server:
 
     def __init__(self, model, *, splitting_strategy="option", **settings):
         self.splitting_strategy = splitting_strategy
+        self.configure_submission()
         if importlib.util.find_spec("vllm") is None:
             message = 'Install the optional backend with uv pip install "social-jev[vllm]" on Linux'
             raise ImportError(message)
@@ -122,7 +137,73 @@ class Server:
             else:
                 return
 
-    async def submit_states(self, samples: tuple[TokenizedSample, ...]) -> list[float]:
+    def configure_submission(self) -> None:
+        """All calls on this server share the same HTTP limits."""
+        self.prompts_per_request = positive_limit("SOCIAL_JEV_HTTP_BATCH_SIZE", 64)
+        self.max_concurrent_requests = positive_limit("SOCIAL_JEV_HTTP_CONCURRENCY", 32)
+        self.max_outstanding_tokens = positive_limit("SOCIAL_JEV_HTTP_MAX_TOKENS", 2**21)
+        self.available_requests = asyncio.Semaphore(self.max_concurrent_requests)
+        self.available_tokens = asyncio.Condition()
+        self.outstanding_tokens = 0
+
+    def prompt_batches(
+        self, inputs: Iterable[TokenizedSample]
+    ) -> Iterator[tuple[list[TokenizedSample], int]]:
+        """Group whole prompts by count and token budget."""
+        batch = []
+        num_tokens = 0
+        for prompt in inputs:
+            if batch and (
+                len(batch) == self.prompts_per_request
+                or num_tokens + len(prompt) > self.max_outstanding_tokens
+            ):
+                yield batch, num_tokens
+                batch = []
+                num_tokens = 0
+            batch.append(prompt)
+            num_tokens += len(prompt)
+        if batch:
+            yield batch, num_tokens
+
+    @asynccontextmanager
+    async def submission_capacity(self, num_tokens: int) -> AsyncIterator[None]:
+        async with self.available_requests:
+            async with self.available_tokens:
+                # A single prompt larger than the budget can only run on its own.
+                await self.available_tokens.wait_for(
+                    lambda: (
+                        self.outstanding_tokens == 0
+                        or self.outstanding_tokens + num_tokens <= self.max_outstanding_tokens
+                    )
+                )
+                self.outstanding_tokens += num_tokens
+            try:
+                yield
+            finally:
+                async with self.available_tokens:
+                    self.outstanding_tokens -= num_tokens
+                    self.available_tokens.notify_all()
+
+    async def submit_prompts(self, inputs: list[TokenizedSample]) -> list[float]:
+        submit = self.submit_states if self.splitting_strategy == "state" else self.submit_options
+        batches = enumerate(self.prompt_batches(inputs))
+        completed_batches: dict[int, list[float]] = {}
+
+        async def submit_batches(first_batch):
+            for batch_index, (batch, num_tokens) in chain((first_batch,), batches):
+                async with self.submission_capacity(num_tokens):
+                    completed_batches[batch_index] = await submit(batch)
+
+        # Each worker takes another batch as soon as its previous POST finishes.
+        async with asyncio.TaskGroup() as group:
+            for first_batch in islice(batches, self.max_concurrent_requests):
+                group.create_task(submit_batches(first_batch))
+
+        return [
+            score for index in range(len(completed_batches)) for score in completed_batches[index]
+        ]
+
+    async def submit_states(self, samples: list[TokenizedSample]) -> list[float]:
         body = msgspec.json.encode(
             {
                 "model": "social-jev",
@@ -140,15 +221,7 @@ class Server:
         response = await self.client.request("POST", "pooling", body=body)
         return orjson.loads(response)["data"]
 
-    async def submit_prompts(self, inputs: list[TokenizedSample]) -> list[float]:
-        if self.splitting_strategy == "state":
-            async with asyncio.TaskGroup() as group:
-                tasks = [
-                    group.create_task(self.submit_states(batch))
-                    for batch in batched(inputs, STATES_PER_REQUEST)
-                ]
-            return [score for task in tasks for score in task.result()]
-
+    async def submit_options(self, inputs: list[TokenizedSample]) -> list[float]:
         body = msgspec.json.encode(
             {
                 "model": "social-jev",
