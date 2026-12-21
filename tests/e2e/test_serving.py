@@ -80,6 +80,7 @@ def test_async_requests_keep_loop_responsive_and_stop_owned_server(  # noqa: C90
     model = SocialJev.from_pretrained(
         checkpoint,
         backend="vllm",
+        splitting_strategy="option",
         serve=True,
         tensor_parallel_size=4,
         pipeline_parallel_size=2,
@@ -141,6 +142,7 @@ def test_async_requests_keep_loop_responsive_and_stop_owned_server(  # noqa: C90
         assert ("--gpu-memory-utilization" in command) is explicit_address
         assert ("--no-enable-prefix-caching" in command) is explicit_address
         assert ("--no-enable-chunked-prefill" in command) is explicit_address
+        assert "--async-scheduling" in command
         assert "--enable-prefix-caching" not in command
         assert "--enable-chunked-prefill" not in command
         overrides = json.loads(command[command.index("--hf-overrides") + 1])

@@ -29,7 +29,7 @@ class LocalVLLM(VLLMEngine):
         >>> engine.stop()  # doctest: +SKIP
     """
 
-    def __init__(self, model, *, splitting_strategy="option", submissions=None, **settings):
+    def __init__(self, model, *, splitting_strategy="state", submissions=None, **settings):
         super().__init__(splitting_strategy, submissions or SubmissionQueue(http=False))
         self.attention_backend = settings["hf_overrides"].get("state_split_attention_backend")
         settings["pooler_config"] = PoolerConfig(**settings["pooler_config"])

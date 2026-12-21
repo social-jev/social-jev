@@ -67,7 +67,7 @@ class VLLMServer(VLLMEngine):
         >>> server.stop()  # doctest: +SKIP
     """
 
-    def __init__(self, model, *, splitting_strategy="option", submissions=None, **settings):
+    def __init__(self, model, *, splitting_strategy="state", submissions=None, **settings):
         super().__init__(splitting_strategy, submissions or SubmissionQueue(http=True))
         if importlib.util.find_spec("vllm") is None:
             message = 'Install the optional backend with uv pip install "social-jev[vllm]" on Linux'
