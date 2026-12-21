@@ -17,6 +17,7 @@ from aiohttp import test_utils, web
 from social_jev import Query, Request, SocialJev
 from social_jev.data import TokenizedSample, TokenizeStep
 from social_jev.http import HttpClient
+from social_jev.submission import SubmissionQueue
 from social_jev.vllm import server, state_pooling_params
 
 
@@ -274,7 +275,7 @@ def test_http_and_local_state_inputs_match(monkeypatch, backend):
 def submission_server(strategy="option"):
     client = server.Server.__new__(server.Server)
     client.splitting_strategy = strategy
-    client.configure_submission()
+    client.submissions = SubmissionQueue(http=True)
     return client
 
 
@@ -322,10 +323,15 @@ def test_http_batches_refill_before_the_first_response(monkeypatch, strategy):
 
 @pytest.mark.parametrize(
     ("setting", "value"),
-    [("BATCH_SIZE", "0"), ("CONCURRENCY", "-1"), ("MAX_TOKENS", "invalid")],
+    [
+        ("HTTP_BATCH_SIZE", "0"),
+        ("HTTP_CONCURRENCY", "-1"),
+        ("MAX_OUTSTANDING_TOKENS", "invalid"),
+        ("MAX_OUTSTANDING_PROMPTS", "0"),
+    ],
 )
 def test_invalid_http_limits_fail_before_server_startup(monkeypatch, setting, value):
-    name = f"SOCIAL_JEV_HTTP_{setting}"
+    name = f"SOCIAL_JEV_{setting}"
     monkeypatch.setenv(name, value)
     with pytest.raises(ValueError, match=name):
         server.Server("unused")
@@ -333,7 +339,7 @@ def test_invalid_http_limits_fail_before_server_startup(monkeypatch, setting, va
 
 def test_http_batches_preserve_whole_prompts(monkeypatch):
     monkeypatch.setenv("SOCIAL_JEV_HTTP_BATCH_SIZE", "2")
-    monkeypatch.setenv("SOCIAL_JEV_HTTP_MAX_TOKENS", "12")
+    monkeypatch.setenv("SOCIAL_JEV_MAX_OUTSTANDING_TOKENS", "12")
     client = submission_server()
     inputs = [prompt_with_length(i, length) for i, length in enumerate([4, 4, 4, 9, 13, 5, 7])]
     batches = list(client.prompt_batches(inputs))
@@ -344,7 +350,7 @@ def test_http_batches_preserve_whole_prompts(monkeypatch):
 @pytest.mark.parametrize(("concurrency", "budget"), [(2, 100), (4, 8)])
 def test_concurrent_calls_share_http_limits(monkeypatch, concurrency, budget):
     monkeypatch.setenv("SOCIAL_JEV_HTTP_CONCURRENCY", str(concurrency))
-    monkeypatch.setenv("SOCIAL_JEV_HTTP_MAX_TOKENS", str(budget))
+    monkeypatch.setenv("SOCIAL_JEV_MAX_OUTSTANDING_TOKENS", str(budget))
     client = submission_server()
     active_requests = 0
     peak_requests = 0
@@ -374,7 +380,7 @@ def test_concurrent_calls_share_http_limits(monkeypatch, concurrency, budget):
 @pytest.mark.parametrize("cancel", [True, False], ids=["cancelled", "failed"])
 def test_http_capacity_released_after_interruption(monkeypatch, cancel):
     monkeypatch.setenv("SOCIAL_JEV_HTTP_CONCURRENCY", "1")
-    monkeypatch.setenv("SOCIAL_JEV_HTTP_MAX_TOKENS", "4")
+    monkeypatch.setenv("SOCIAL_JEV_MAX_OUTSTANDING_TOKENS", "4")
     client = submission_server()
     started = asyncio.Event()
 
@@ -401,3 +407,61 @@ def test_http_capacity_released_after_interruption(monkeypatch, cancel):
         assert await client.submit_prompts(inputs) == [1]
 
     asyncio.run(asyncio.wait_for(run(), timeout=5))
+
+
+def test_cancelled_submission_stops_only_its_own_call(monkeypatch):
+    monkeypatch.setenv("SOCIAL_JEV_HTTP_BATCH_SIZE", "1")
+    monkeypatch.setenv("SOCIAL_JEV_HTTP_CONCURRENCY", "3")
+    engine = submission_server()
+    other_call_started = asyncio.Event()
+    finish_other_call = asyncio.Event()
+
+    async def submit(prompts):
+        prompt_id = prompts[0].ids[0]
+        if prompt_id == 0:
+            await asyncio.Event().wait()
+        if prompt_id == 1:
+            await other_call_started.wait()
+            raise asyncio.CancelledError
+        other_call_started.set()
+        await finish_other_call.wait()
+        return [prompt_id]
+
+    async def run():
+        engine.submit_options = submit
+        other_call = asyncio.create_task(engine.submit_prompts([prompt_with_length(2)]))
+        async with asyncio.timeout(5):
+            with pytest.raises(asyncio.CancelledError):
+                await engine.submit_prompts([prompt_with_length(0), prompt_with_length(1)])
+            finish_other_call.set()
+            assert await other_call == [2]
+            assert engine.submissions.outstanding_tokens == 0
+
+    asyncio.run(run())
+
+
+def test_partial_posts_share_the_prompt_budget(monkeypatch):
+    monkeypatch.setenv("SOCIAL_JEV_MAX_OUTSTANDING_PROMPTS", "3")
+    engine = submission_server()
+    prompts = [prompt_with_length(i) for i in range(5)]
+    assert [len(batch) for batch, _ in engine.prompt_batches(prompts)] == [3, 2]
+    both_running = asyncio.Event()
+    active = []
+
+    async def submit(batch):
+        active.append(engine.submissions.outstanding_prompts)
+        if len(active) == 2:
+            both_running.set()
+        await both_running.wait()
+        return [prompt.ids[0] for prompt in batch]
+
+    async def run():
+        engine.submit_options = submit
+        async with asyncio.timeout(5):
+            await asyncio.gather(
+                engine.submit_prompts(prompts[:2]), engine.submit_prompts(prompts[2:3])
+            )
+        assert max(active) == 3
+        assert engine.submissions.outstanding_prompts == 0
+
+    asyncio.run(run())
