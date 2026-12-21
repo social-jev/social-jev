@@ -14,8 +14,8 @@ import pytest
 import torch
 from aiohttp import test_utils, web
 
-from social_jev import Processor, Query, Request, SocialJev
-from social_jev.data import TokenizedSample
+from social_jev import Query, Request, SocialJev
+from social_jev.data import TokenizedSample, TokenizeStep
 from social_jev.http import HttpClient
 from social_jev.vllm import server, state_pooling_params
 
@@ -88,16 +88,16 @@ def test_async_requests_keep_loop_responsive_and_stop_owned_server(  # noqa: C90
     )
     entered = threading.Event()
     release = threading.Event()
-    original_encode = Processor.encode
+    original_tokenize = TokenizeStep.tokenize
 
-    def slow_encode(self, requests):
+    def slow_tokenize(self, samples):
         entered.set()
         if not release.wait(timeout=10):
             message = "Event loop did not release CPU preparation"
             raise TimeoutError(message)
-        return original_encode(self, requests)
+        return original_tokenize(self, samples)
 
-    monkeypatch.setattr(Processor, "encode", slow_encode)
+    monkeypatch.setattr(TokenizeStep, "tokenize", slow_tokenize)
 
     async def concurrent():
         semaphore = asyncio.Semaphore(2)
@@ -109,7 +109,7 @@ def test_async_requests_keep_loop_responsive_and_stop_owned_server(  # noqa: C90
         tasks = [asyncio.create_task(submit()) for _ in range(4)]
         try:
             assert await asyncio.to_thread(entered.wait, 5)
-            # This coroutine must run while encode() is waiting in a worker thread.
+            # The event loop stays responsive while a worker thread tokenizes the inputs.
             release.set()
             results = await asyncio.gather(*tasks)
             assert all(result == expected for result in results)
@@ -124,6 +124,7 @@ def test_async_requests_keep_loop_responsive_and_stop_owned_server(  # noqa: C90
         release.set()
         assert model.query(request) == expected
         assert model.query([]) == []
+        entered.clear()
         release.clear()
         asyncio.run(concurrent())
         assert model.engine.server_process.poll() is not None
