@@ -346,9 +346,9 @@ def test_http_batches_preserve_whole_prompts(monkeypatch):
     monkeypatch.setenv("SOCIAL_JEV_MAX_OUTSTANDING_TOKENS", "12")
     client = submission_server()
     inputs = [prompt_with_length(i, length) for i, length in enumerate([4, 4, 4, 9, 13, 5, 7])]
-    batches = list(client.prompt_batches(inputs))
-    assert [tokens for _, tokens in batches] == [8, 4, 9, 13, 12]
-    assert [sample for batch, _ in batches for sample in batch] == inputs
+    batches = [request for batch in client.prepare_requests(inputs) for request in batch]
+    assert [tokens for _, _, tokens in batches] == [8, 4, 9, 13, 12]
+    assert [sample for batch, _, _ in batches for sample in batch] == inputs
 
 
 @pytest.mark.parametrize(("concurrency", "budget"), [(2, 100), (4, 8)])
@@ -448,7 +448,7 @@ def test_partial_posts_share_the_prompt_budget(monkeypatch):
     monkeypatch.setenv("SOCIAL_JEV_MAX_OUTSTANDING_PROMPTS", "3")
     engine = submission_server()
     prompts = [prompt_with_length(i) for i in range(5)]
-    assert [len(batch) for batch, _ in engine.prompt_batches(prompts)] == [3, 2]
+    assert [count for batch in engine.prepare_requests(prompts) for _, count, _ in batch] == [3, 2]
     both_running = asyncio.Event()
     active = []
 

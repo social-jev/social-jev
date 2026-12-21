@@ -7,7 +7,7 @@ import inspect
 import os
 import threading
 from abc import ABC, abstractmethod
-from contextlib import ExitStack, asynccontextmanager
+from contextlib import ExitStack, aclosing, asynccontextmanager
 from functools import wraps
 from pathlib import Path
 from secrets import compare_digest, token_urlsafe
@@ -20,7 +20,8 @@ import cloudpickle
 import orjson
 from pydantic import TypeAdapter
 
-from social_jev.http import HttpClient
+from social_jev.http import HttpClient, http_batches
+from social_jev.submission import SubmissionQueue
 from social_jev.types import QueryResult, Request
 
 from .utils import delete_authentication_token
@@ -158,6 +159,7 @@ class RemoteInferenceClient:
             message = "Remote endpoints require HTTPS"
             raise ValueError(message)
         # HF Jobs consumes Authorization before forwarding requests.
+        self.submissions = SubmissionQueue(http=True)
         self.client = HttpClient(self.endpoint, headers={"X-Api-Key": token}, trust_env=True)
         self.shutdown_requested = False
         # As with the vLLM client, one loop owns reusable HTTP connections even
@@ -167,17 +169,32 @@ class RemoteInferenceClient:
         self.thread.start()
 
     async def submit_requests(self, requests):
-        requests = [requests] if isinstance(requests, Request) else requests
         body = orjson.dumps(REQUEST_LIST.dump_python(requests))
         response = await self.client.request("POST", "query", body=body)
         return QUERY_RESULTS.validate_json(response)
 
+    async def ordered_predictions(self, requests):
+        batches = http_batches(requests, self.submissions, tokenized=False)
+        responses = self.submissions.ordered_results(batches, self.submit_requests)
+        try:
+            async with aclosing(responses):
+                async for predictions in responses:
+                    yield predictions
+        except ExceptionGroup as errors:
+            # A single failed POST retains its original HTTP exception.
+            if len(errors.exceptions) == 1:
+                raise errors.exceptions[0] from None
+            raise
+
     def query(self, requests):
-        return asyncio.run_coroutine_threadsafe(self.submit_requests(requests), self.loop).result()
+        return self.submissions.results(self.loop, self.ordered_predictions(requests))
 
     async def aquery(self, requests):
-        future = asyncio.run_coroutine_threadsafe(self.submit_requests(requests), self.loop)
-        return await asyncio.wrap_future(future)
+        responses = self.submissions.async_batches(self.loop, self.ordered_predictions(requests))
+        async with aclosing(responses):
+            async for predictions in responses:
+                for prediction in predictions:
+                    yield prediction
 
     def wait_until_ready(self, timeout: float = 1800) -> None:
         deadline = monotonic() + timeout

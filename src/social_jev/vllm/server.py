@@ -19,13 +19,11 @@ import aiohttp
 import msgspec
 import orjson
 
-from ..http import HttpClient
+from ..http import HttpClient, http_batches
 from ..submission import SubmissionQueue
 from .engine import VLLMEngine
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator
-
     from ..data import TokenizedSample
 
 
@@ -125,30 +123,9 @@ class VLLMServer(VLLMEngine):
             else:
                 return
 
-    def prompt_batches(
-        self, inputs: Iterable[TokenizedSample]
-    ) -> Iterator[tuple[list[TokenizedSample], int]]:
-        """Group whole prompts by count and token budget."""
-        batch = []
-        num_tokens = 0
-        for prompt in inputs:
-            if batch and (num_tokens + len(prompt) > self.submissions.max_outstanding_tokens):
-                yield batch, num_tokens
-                batch = []
-                num_tokens = 0
-            batch.append(prompt)
-            num_tokens += len(prompt)
-            if len(batch) == self.submissions.prompts_per_request:
-                yield batch, num_tokens
-                batch = []
-                num_tokens = 0
-        if batch:
-            yield batch, num_tokens
-
     @override
     def prepare_requests(self, prompts):
-        for batch, token_count in self.prompt_batches(prompts):
-            yield [(batch, len(batch), token_count)]
+        return http_batches(prompts, self.submissions, tokenized=True)
 
     @override
     async def submit(self, prompts) -> list[float]:

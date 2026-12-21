@@ -21,7 +21,7 @@ from .attention import AttentionMask
 from .data import InferenceBatch, Processor, TrainingBatch
 from .evaluation import evaluate
 from .metrics import accuracy
-from .types import OptimizationResult
+from .types import OptimizationResult, Request
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from .data import Sample
     from .evaluation import OnlineEval
     from .training import TrainConfig
-    from .types import EvaluationResult, Metrics, Query, QueryResult, Request
+    from .types import EvaluationResult, Metrics, Query, QueryResult
 
 
 # --- Utilities ---------------------------------------------------------------
@@ -390,7 +390,8 @@ class SocialJev:
     def query(self, requests: Request | list[Request]) -> list[list[QueryResult]]:
         """Submit requests synchronously; results follow request order, then query order."""
         if self.local_processor is None:
-            return self.engine.query(requests)
+            requests = [requests] if isinstance(requests, Request) else requests
+            return list(self.engine.query(requests))
         encoded = self.processor.encode(requests)
         scores = self.engine.process(encoded.inputs)
         return list(self.processor.decode(scores, encoded))
@@ -398,7 +399,8 @@ class SocialJev:
     async def aquery(self, requests: Request | list[Request]) -> list[list[QueryResult]]:
         """Submit requests asynchronously with vLLM or a remote inference endpoint."""
         if self.local_processor is None:
-            return await self.engine.aquery(requests)
+            requests = [requests] if isinstance(requests, Request) else requests
+            return [result async for result in self.engine.aquery(requests)]
         if not hasattr(self.engine, "aprocess"):
             message = "aquery requires backend='vllm'"
             raise RuntimeError(message)

@@ -5,6 +5,26 @@ from http import HTTPStatus
 import aiohttp
 
 
+def http_batches(inputs, submissions, *, tokenized: bool):
+    """Both endpoints accept complete inputs. Only /pooling knows the token count."""
+    batch = []
+    token_count = 0
+    for prompt in inputs:
+        prompt_tokens = len(prompt) if tokenized else 0
+        if batch and token_count + prompt_tokens > submissions.max_outstanding_tokens:
+            yield [(batch, len(batch), token_count)]
+            batch = []
+            token_count = 0
+        batch.append(prompt)
+        token_count += prompt_tokens
+        if len(batch) == submissions.prompts_per_request:
+            yield [(batch, len(batch), token_count)]
+            batch = []
+            token_count = 0
+    if batch:
+        yield [(batch, len(batch), token_count)]
+
+
 class HttpClient:
     """One connection pool per inference client, owned by its event loop."""
 
