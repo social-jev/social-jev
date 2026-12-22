@@ -9,33 +9,22 @@ import os
 import signal
 import subprocess
 import sys
-import threading
 import time
-from contextlib import asynccontextmanager
 from enum import Enum
 from functools import partial
 from http import HTTPStatus
-from itertools import chain, islice
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, override
 
 import aiohttp
 import msgspec
 import orjson
 
-from ..http import HttpClient
+from ..http import HttpClient, http_batches
+from ..submission import SubmissionManager
+from .engine import VLLMEngine
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterable, Iterator
-
     from ..data import TokenizedSample
-
-
-def positive_limit(name: str, default: int) -> int:
-    value = os.getenv(name, str(default))
-    if not value.isdecimal() or int(value) == 0:
-        message = f"Set {name} to a positive integer. Got {value!r}."
-        raise ValueError(message)
-    return int(value)
 
 
 def serialize_enum(setting: str, value: object) -> str:
@@ -66,7 +55,7 @@ def cli_arguments(settings: dict) -> list[str]:
     return arguments
 
 
-class Server:
+class OnlineVLLM(VLLMEngine):
     """Launch a managed vLLM HTTP server for synchronous or asynchronous inference.
 
     Args:
@@ -74,13 +63,17 @@ class Server:
 
     Examples:
         >>> from social_jev.vllm import engine_settings
-        >>> server = Server(model, **engine_settings())  # doctest: +SKIP
+        >>> server = OnlineVLLM(model, **engine_settings())  # doctest: +SKIP
         >>> server.stop()  # doctest: +SKIP
     """
 
-    def __init__(self, model, *, splitting_strategy="option", **settings):
-        self.splitting_strategy = splitting_strategy
-        self.configure_submission()
+    submission_settings = (*VLLMEngine.submission_settings, "HTTP_BATCH_SIZE", "HTTP_CONCURRENCY")
+
+    def __init__(self, model, *, splitting_strategy="state", submissions=None, **settings):
+        super().__init__(
+            splitting_strategy,
+            submissions or SubmissionManager.from_environment(self.submission_settings),
+        )
         if importlib.util.find_spec("vllm") is None:
             message = 'Install the optional backend with uv pip install "social-jev[vllm]" on Linux'
             raise ImportError(message)
@@ -111,9 +104,7 @@ class Server:
             *arguments,
         ]
         self.server_process = subprocess.Popen(command, start_new_session=True)
-        self.loop = asyncio.new_event_loop()
-        self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
-        self.thread.start()
+        self.start_event_loop()
         self.client = HttpClient(self.url)
         try:
             self.wait_ready()
@@ -137,71 +128,15 @@ class Server:
             else:
                 return
 
-    def configure_submission(self) -> None:
-        """All calls on this server share the same HTTP limits."""
-        self.prompts_per_request = positive_limit("SOCIAL_JEV_HTTP_BATCH_SIZE", 64)
-        self.max_concurrent_requests = positive_limit("SOCIAL_JEV_HTTP_CONCURRENCY", 32)
-        self.max_outstanding_tokens = positive_limit("SOCIAL_JEV_HTTP_MAX_TOKENS", 2**21)
-        self.available_requests = asyncio.Semaphore(self.max_concurrent_requests)
-        self.available_tokens = asyncio.Condition()
-        self.outstanding_tokens = 0
+    @override
+    def prepare_requests(self, prompts):
+        return http_batches(prompts, self.submissions, tokenized=True)
 
-    def prompt_batches(
-        self, inputs: Iterable[TokenizedSample]
-    ) -> Iterator[tuple[list[TokenizedSample], int]]:
-        """Group whole prompts by count and token budget."""
-        batch = []
-        num_tokens = 0
-        for prompt in inputs:
-            if batch and (
-                len(batch) == self.prompts_per_request
-                or num_tokens + len(prompt) > self.max_outstanding_tokens
-            ):
-                yield batch, num_tokens
-                batch = []
-                num_tokens = 0
-            batch.append(prompt)
-            num_tokens += len(prompt)
-        if batch:
-            yield batch, num_tokens
-
-    @asynccontextmanager
-    async def submission_capacity(self, num_tokens: int) -> AsyncIterator[None]:
-        async with self.available_requests:
-            async with self.available_tokens:
-                # A single prompt larger than the budget can only run on its own.
-                await self.available_tokens.wait_for(
-                    lambda: (
-                        self.outstanding_tokens == 0
-                        or self.outstanding_tokens + num_tokens <= self.max_outstanding_tokens
-                    )
-                )
-                self.outstanding_tokens += num_tokens
-            try:
-                yield
-            finally:
-                async with self.available_tokens:
-                    self.outstanding_tokens -= num_tokens
-                    self.available_tokens.notify_all()
-
-    async def submit_prompts(self, inputs: list[TokenizedSample]) -> list[float]:
-        submit = self.submit_states if self.splitting_strategy == "state" else self.submit_options
-        batches = enumerate(self.prompt_batches(inputs))
-        completed_batches: dict[int, list[float]] = {}
-
-        async def submit_batches(first_batch):
-            for batch_index, (batch, num_tokens) in chain((first_batch,), batches):
-                async with self.submission_capacity(num_tokens):
-                    completed_batches[batch_index] = await submit(batch)
-
-        # Each worker takes another batch as soon as its previous POST finishes.
-        async with asyncio.TaskGroup() as group:
-            for first_batch in islice(batches, self.max_concurrent_requests):
-                group.create_task(submit_batches(first_batch))
-
-        return [
-            score for index in range(len(completed_batches)) for score in completed_batches[index]
-        ]
+    @override
+    async def submit(self, prompts) -> list[float]:
+        if self.splitting_strategy == "state":
+            return await self.submit_states(prompts)
+        return await self.submit_options(prompts)
 
     async def submit_states(self, samples: list[TokenizedSample]) -> list[float]:
         body = msgspec.json.encode(
@@ -233,26 +168,20 @@ class Server:
         entries = sorted(orjson.loads(response)["data"], key=lambda entry: entry["index"])
         return [entry["data"][0] for entry in entries]
 
-    def process(self, inputs: list[TokenizedSample]) -> list[float]:
-        """Process token sequences synchronously and return scalar scores in input order."""
-        if not inputs:
-            return []
-        return asyncio.run_coroutine_threadsafe(self.submit_prompts(inputs), self.loop).result()
+    async def shutdown(self):
+        await self.submissions.cancel_pending_submissions()
+        await self.client.close()
 
-    async def aprocess(self, inputs: list[TokenizedSample]) -> list[float]:
-        """Process token sequences asynchronously and return scalar scores in input order."""
-        if not inputs:
-            return []
-        future = asyncio.run_coroutine_threadsafe(self.submit_prompts(inputs), self.loop)
-        return await asyncio.wrap_future(future)
-
+    @override
     def stop(self):
-        """Close HTTP connections and stop only the owned server and workers."""
-        if self.loop.is_running():
-            asyncio.run_coroutine_threadsafe(self.client.close(), self.loop).result()
-            self.loop.call_soon_threadsafe(self.loop.stop)
-            self.thread.join()
-            self.loop.close()
-        if self.server_process.poll() is None:
-            os.killpg(self.server_process.pid, signal.SIGTERM)
-            self.server_process.wait()
+        """Close connections and stop only the owned server and workers."""
+        try:
+            if self.loop.is_running():
+                try:
+                    asyncio.run_coroutine_threadsafe(self.shutdown(), self.loop).result()
+                finally:
+                    self.stop_event_loop()
+        finally:
+            if self.server_process.poll() is None:
+                os.killpg(self.server_process.pid, signal.SIGTERM)
+                self.server_process.wait()

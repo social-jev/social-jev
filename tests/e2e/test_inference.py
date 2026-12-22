@@ -39,6 +39,8 @@ def test_checkpoint_classifies_and_preserves_nested_order(checkpoint):
             assert sum(result.probabilities.values()) == pytest.approx(1)
             assert result.choice == max(result.probabilities, key=result.probabilities.get)
     assert model.query([]) == []
+    assert list(model.query(iter(items), streaming=True)) == actual
+    assert model.query(iter(items)) == actual
     reloaded = SocialJev.from_pretrained(checkpoint)
     assert reloaded.query(items) == actual
     model.stop()
@@ -174,7 +176,7 @@ def test_packed_transformers_matches_independent_candidates(checkpoint):
     model = SocialJev.from_pretrained(checkpoint)
     items = requests()
     encoded = model.processor.encode(items)
-    expected = model.processor.decode(model.engine.process(list(encoded.inputs)), encoded)
+    expected = list(model.processor.decode(model.engine.process(encoded.inputs), encoded))
 
     batch = packed_batches(
         FormatStep(items), model.processor.tokenizer, seq_len=256, local_batch_size=1
@@ -256,3 +258,43 @@ def test_dcp_loading_and_hf_export_preserve_predictions(checkpoint, tmp_path):
     assert restored.tokenizer.get_vocab() == original.processor.tokenizer.get_vocab()
     original.stop()
     loaded.stop()
+
+
+@pytest.mark.parametrize("batch_size", [0, -1, True, 1.5, "auto", None])
+def test_invalid_transformers_batch_size_fails_before_loading(monkeypatch, batch_size):
+    def unexpected_load(*_args, **_kwargs):
+        pytest.fail("Invalid settings should fail before checkpoint loading")
+
+    monkeypatch.setattr("social_jev.model.SocialJevConfig.from_pretrained", unexpected_load)
+    with pytest.raises(ValueError, match="batch_size"):
+        SocialJev.from_pretrained("checkpoint", batch_size=batch_size)
+
+
+@pytest.mark.parametrize(
+    ("settings", "expected_batches", "first_result_batches"),
+    [({}, [1] * 18, [1, 1]), ({"batch_size": 16}, [16, 2], [16])],
+)
+def test_transformers_consumes_bounded_batches_for_every_input(
+    checkpoint, monkeypatch, settings, expected_batches, first_result_batches
+):
+    model = SocialJev.from_pretrained(checkpoint, **settings)
+    batch_sizes = []
+
+    def score(batch):
+        batch_sizes.append(len(batch))
+        return [0.0] * len(batch)
+
+    monkeypatch.setattr(model.engine, "process_batch", score)
+    inputs = [requests()[1]] * 9
+    try:
+        expected = model.query(inputs)
+        assert batch_sizes == expected_batches
+        batch_sizes.clear()
+        predictions = model.query(iter(inputs), streaming=True)
+        assert not batch_sizes
+        assert next(predictions) == expected[0]
+        assert batch_sizes == first_result_batches
+        assert list(predictions) == expected[1:]
+        assert batch_sizes == expected_batches
+    finally:
+        model.stop()
