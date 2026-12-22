@@ -227,3 +227,13 @@ def test_packed_attention_preserves_examples_and_isolates_options_and_samples():
     torch.testing.assert_close(mask[0, 0], expected)
     assert batch.position_ids.dtype == torch.long
     assert batch.position_ids.tolist() == [[0, 1, 2, 2, 3, 3, 0, 1, 2, 0]]
+
+
+def test_context_capacity_applies_to_each_prompt_after_splitting():
+    sample = tokenized([180, 20, 50, 50], ["state", "query", "option", "option"])
+    assert [len(prompt) for prompt in sample.split(on="option", max_model_len=250)] == [250, 250]
+    with pytest.raises(ValueError, match=r"250 tokens.*249"):
+        list(sample.split(on="option", max_model_len=249))
+    with pytest.raises(ValueError, match=r"300 tokens.*256"):
+        list(sample.split(on="state", max_model_len=256))
+    assert sample.attention_layout is None

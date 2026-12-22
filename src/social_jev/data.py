@@ -199,11 +199,27 @@ class TokenizedSample:
             query_ids=self.query_ids + other.query_ids,
         )
 
+    def validate_length(self, max_model_len: int | None) -> None:
+        if max_model_len is not None and len(self) > max_model_len:
+            message = f"Prompt has {len(self)} tokens, exceeding model capacity of {max_model_len}."
+            raise ValueError(message)
+
+    @classmethod
+    def from_pooling(cls, ids, boundaries, roles, *, max_model_len):
+        sample = cls(ids, boundaries, roles)
+        sample.validate_length(max_model_len)
+        return sample
+
     def split(  # noqa: C901 -- keep the split modes together.
-        self, *, on: Literal["option", "query", "state"] = "option", maximum: int | None = None
+        self,
+        *,
+        on: Literal["option", "query", "state"] = "option",
+        maximum: int | None = None,
+        max_model_len: int | None = None,
     ) -> Iterator[TokenizedSample]:
         """Yield a whole passage, individual options, or length-limited query groups."""
         if on == "state":
+            self.validate_length(max_model_len)
             yield self
             return
 
@@ -215,7 +231,9 @@ class TokenizedSample:
                     query = self[index : index + 1]
                 elif role == "option":
                     assert query is not None
-                    yield state + query + self[index : index + 1]
+                    candidate = state + query + self[index : index + 1]
+                    candidate.validate_length(max_model_len)
+                    yield candidate
             return
 
         assert maximum is not None
@@ -559,9 +577,11 @@ class SplitStep(Step[TokenizedSample]):
         *,
         split_on: Literal["option", "query", "state"] = "option",
         seq_len: int | None = None,
+        max_model_len: int | None = None,
     ):
         self.parent = parent
         self.split_on = split_on
+        self.max_model_len = max_model_len
         self.seq_len = seq_len
         self.pending: Iterator[TokenizedSample] = iter(())
         self.warned = False
@@ -573,7 +593,9 @@ class SplitStep(Step[TokenizedSample]):
                 source = self.parent.next()
                 if source is None:
                     return None
-                self.pending = source.split(on=self.split_on, maximum=self.seq_len)
+                self.pending = source.split(
+                    on=self.split_on, maximum=self.seq_len, max_model_len=self.max_model_len
+                )
                 continue
             if self.seq_len is None or len(sample) <= self.seq_len:
                 return sample
@@ -677,11 +699,13 @@ class Processor:
         tokenizer: PreTrainedTokenizerBase,
         *,
         splitting_strategy: Literal["option", "state"] = "option",
+        max_model_len: int | None = None,
         tokenization_batch_size: int = 64,
     ):
         """Store immutable preparation settings; each encode builds its own chain."""
         self.tokenizer = tokenizer
         self.splitting_strategy = splitting_strategy
+        self.max_model_len = max_model_len
         self.tokenization_batch_size = tokenization_batch_size
 
     @staticmethod
@@ -712,7 +736,9 @@ class Processor:
         tokenized = TokenizeStep(
             formatted, self.tokenizer, batch_size=self.tokenization_batch_size, cache_messages=True
         )
-        split = SplitStep(tokenized, split_on=self.splitting_strategy)
+        split = SplitStep(
+            tokenized, split_on=self.splitting_strategy, max_model_len=self.max_model_len
+        )
         return Encoded(
             iter(split.next, None), requests if isinstance(requests, list) else pending_requests
         )

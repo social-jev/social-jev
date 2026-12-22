@@ -67,6 +67,7 @@ class OnlineVLLM(VLLMEngine):
         >>> server.stop()  # doctest: +SKIP
     """
 
+    max_model_len = None
     submission_settings = (*VLLMEngine.submission_settings, "HTTP_CONCURRENCY")
 
     def __init__(self, model, *, splitting_strategy="state", submissions=None, **settings):

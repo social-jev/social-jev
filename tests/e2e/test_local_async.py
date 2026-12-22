@@ -42,6 +42,7 @@ def test_local_queries_share_engine_and_keep_results_with_their_call(  # noqa: C
         def __init__(self, args):
             self.model = TransformersEngine(args.model)
             self.args = args
+            self.model_config = SimpleNamespace(max_model_len=256)
             self.hold = False
 
         @classmethod

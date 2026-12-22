@@ -51,6 +51,8 @@ class OfflineVLLM(VLLMEngine):
     async def start(self, model, settings):
         self.llm = AsyncLLM.from_engine_args(AsyncEngineArgs(model=str(model), **settings))
 
+        self.max_model_len = self.llm.model_config.max_model_len
+
     @override
     def prepare_requests(self, prompts):
         """Tokenization and layout construction run outside the vLLM event loop."""

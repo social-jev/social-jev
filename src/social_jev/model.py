@@ -368,6 +368,7 @@ class SocialJev:
             cast("PreTrainedTokenizerBase", tokenizer),
             tokenization_batch_size=tokenization_batch_size,
             splitting_strategy=splitting_strategy,
+            max_model_len=engine.max_model_len,
         )
         return cls(processor, engine)
 

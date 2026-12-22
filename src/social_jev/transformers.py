@@ -33,6 +33,7 @@ class TransformersEngine:
         self.batch_size = batch_size
         self.model = SocialJevModel.from_pretrained(model, **kwargs).eval()
         self.tokenizer = cast("PreTrainedTokenizerBase", self.model.tokenizer)
+        self.max_model_len = self.model.config.backbone_config.max_position_embeddings
         self.pad_id = self.tokenizer.pad_token_id
 
     def process(self, inputs: Iterable[TokenizedSample]) -> Iterator[float]:
@@ -43,10 +44,6 @@ class TransformersEngine:
     @torch.inference_mode()
     def process_batch(self, inputs: tuple[TokenizedSample, ...]) -> list[float]:
         assert self.model is not None
-        maximum = self.model.config.backbone_config.max_position_embeddings
-        if any(len(sample) > maximum for sample in inputs):
-            message = "Candidate sequence exceeds model context capacity"
-            raise ValueError(message)
         batch = InferenceBatch.from_inputs([sample.ids for sample in inputs], self.pad_id).to(
             self.model.device
         )
