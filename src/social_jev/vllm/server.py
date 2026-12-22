@@ -195,13 +195,17 @@ class OnlineVLLM(VLLMEngine):
         entries = sorted(orjson.loads(response)["data"], key=lambda entry: entry["index"])
         return [entry["data"][0] for entry in entries]
 
+    async def shutdown(self):
+        await self.submissions.cancel_pending_submissions()
+        await self.client.close()
+
     @override
     def stop(self):
         """Close connections and stop only the owned server and workers."""
         try:
             if self.loop.is_running():
                 try:
-                    asyncio.run_coroutine_threadsafe(self.client.close(), self.loop).result()
+                    asyncio.run_coroutine_threadsafe(self.shutdown(), self.loop).result()
                 finally:
                     self.stop_event_loop()
         finally:
