@@ -314,13 +314,24 @@ class SocialJev:
             message = "Use backend='vllm' to configure vLLM splitting and attention."
             raise ValueError(message)
         if backend == "vllm":
-            from .submission import SubmissionQueue  # noqa: PLC0415
+            from .submission import SubmissionManager  # noqa: PLC0415
             from .vllm import engine_settings  # noqa: PLC0415
 
             kwargs = engine_settings(
                 splitting_strategy=splitting_strategy, attention_backend=attention_backend, **kwargs
             )
-            kwargs["submissions"] = SubmissionQueue(http=serve)
+            if serve:
+                from .vllm.server import OnlineVLLM  # noqa: PLC0415
+
+                engine_class = OnlineVLLM
+            else:
+                from .vllm.offline import OfflineVLLM  # noqa: PLC0415
+
+                engine_class = OfflineVLLM
+
+            kwargs["submissions"] = SubmissionManager.from_environment(
+                engine_class.submission_settings
+            )
         if isinstance(model, Path):
             model = model.expanduser().resolve()
         else:
@@ -341,14 +352,7 @@ class SocialJev:
         else:
             model = str(model)
             tokenizer = AutoTokenizer.from_pretrained(model, revision=kwargs.get("revision"))
-            if serve:
-                from .vllm.server import VLLMServer  # noqa: PLC0415
-
-                engine = VLLMServer(model, **kwargs)
-            else:
-                from .vllm.offline import LocalVLLM  # noqa: PLC0415
-
-                engine = LocalVLLM(model, **kwargs)
+            engine = engine_class(model, **kwargs)
         processor = Processor(
             cast("PreTrainedTokenizerBase", tokenizer), splitting_strategy=splitting_strategy
         )

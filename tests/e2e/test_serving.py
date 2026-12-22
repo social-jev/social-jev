@@ -17,7 +17,7 @@ from aiohttp import test_utils, web
 from social_jev import Query, Request, SocialJev
 from social_jev.data import TokenizedSample, TokenizeStep
 from social_jev.http import HttpClient
-from social_jev.submission import SubmissionQueue
+from social_jev.submission import SubmissionManager
 from social_jev.vllm import server, state_pooling_params
 
 
@@ -277,9 +277,9 @@ async def submit_prompts(engine, prompts):
 
 
 def submission_server(strategy="option"):
-    client = server.VLLMServer.__new__(server.VLLMServer)
+    client = server.OnlineVLLM.__new__(server.OnlineVLLM)
     client.splitting_strategy = strategy
-    client.submissions = SubmissionQueue(http=True)
+    client.submissions = SubmissionManager.from_environment(server.OnlineVLLM.submission_settings)
     return client
 
 
@@ -332,13 +332,14 @@ def test_http_batches_refill_before_the_first_response(monkeypatch, strategy):
         ("HTTP_CONCURRENCY", "-1"),
         ("MAX_OUTSTANDING_TOKENS", "invalid"),
         ("MAX_OUTSTANDING_PROMPTS", "0"),
+        ("RESULT_BUFFER_FACTOR", "0"),
     ],
 )
 def test_invalid_http_limits_fail_before_server_startup(monkeypatch, setting, value):
     name = f"SOCIAL_JEV_{setting}"
     monkeypatch.setenv(name, value)
     with pytest.raises(ValueError, match=name):
-        server.VLLMServer("unused")
+        server.OnlineVLLM("unused")
 
 
 def test_http_batches_preserve_whole_prompts(monkeypatch):

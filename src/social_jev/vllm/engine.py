@@ -11,13 +11,19 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterable, Iterator
 
     from ..data import TokenizedSample
-    from ..submission import SubmissionQueue
+    from ..submission import SubmissionManager
 
 
 class VLLMEngine(ABC):
     """Preparation can run ahead while completed scores return in input order."""
 
-    def __init__(self, splitting_strategy: str, submissions: SubmissionQueue):
+    submission_settings = (
+        "MAX_OUTSTANDING_PROMPTS",
+        "MAX_OUTSTANDING_TOKENS",
+        "RESULT_BUFFER_FACTOR",
+    )
+
+    def __init__(self, splitting_strategy: str, submissions: SubmissionManager):
         self.splitting_strategy = splitting_strategy
         self.submissions = submissions
 
