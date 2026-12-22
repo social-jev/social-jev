@@ -172,6 +172,9 @@ def test_async_requests_overlap_and_keep_their_order(serve_locally):
         results = await asyncio.gather(*(model.aquery(r) for r in requests))
         assert [result[0][0].choice for result in results] == ["0", "1", "2"]
         assert cast("AsyncModel", server.model).peak == 3
+        streamed = [result async for result in model.aquery(iter(requests), streaming=True)]
+        assert streamed == results[0] + results[1] + results[2]
+        assert list(model.query(iter(requests), streaming=True)) == streamed
         model.engine.close()
 
     asyncio.run(query_concurrently())
@@ -421,3 +424,72 @@ def test_closing_remote_iterator_cancels_pending_posts(monkeypatch, asynchronous
         assert client.submissions.outstanding_requests == 0
     finally:
         client.close()
+
+
+@pytest.fixture
+def remote_stream(monkeypatch):
+    monkeypatch.setenv("SOCIAL_JEV_HTTP_BATCH_SIZE", "1")
+    model = SocialJev.from_endpoint("https://endpoint.test", token="token")
+    requests = [
+        Request(state=state, queries=[Query(text="Q", options=["A", "B"])])
+        for state in ("first", "second", "pending")
+    ]
+    pending_started = asyncio.Event()
+    events = []
+
+    async def submit(batch):
+        state = batch[0].state
+        if state == "pending":
+            pending_started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                events.append("cancel")
+        await asyncio.wait_for(pending_started.wait(), timeout=5)
+        return [[state]]
+
+    async def shutdown(method, path, **_kwargs):
+        assert (method, path) == ("POST", "stop")
+        events.append("stop")
+
+    monkeypatch.setattr(model.engine, "submit_requests", submit)
+    monkeypatch.setattr(model.engine.client, "request", shutdown)
+
+    try:
+        yield model, requests, events
+    finally:
+        model.engine.close()
+
+
+def test_remote_stream_resumes_after_break_and_cleanup_survives_stop(remote_stream):
+    model, requests, events = remote_stream
+    stream = model.query(requests, streaming=True)
+    for result in stream:
+        assert result == ["first"]
+        break
+    assert next(stream) == ["second"]
+    assert not events
+    model.stop()
+    stream.close()
+    assert events == ["cancel", "stop"]
+    assert model.engine.submissions.outstanding_requests == 0
+    assert not model.engine.thread.is_alive()
+
+
+def test_async_remote_stream_resumes_after_break_and_cleanup_survives_stop(remote_stream):
+    model, requests, events = remote_stream
+
+    async def consume():
+        stream = model.aquery(requests, streaming=True)
+        async for result in stream:
+            assert result == ["first"]
+            break
+        assert await anext(stream) == ["second"]
+        assert not events
+        model.stop()
+        await stream.aclose()
+
+    asyncio.run(consume())
+    assert events == ["cancel", "stop"]
+    assert model.engine.submissions.outstanding_requests == 0
+    assert not model.engine.thread.is_alive()
