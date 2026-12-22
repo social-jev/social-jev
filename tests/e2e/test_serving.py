@@ -17,7 +17,7 @@ from aiohttp import test_utils, web
 from social_jev import Query, Request, SocialJev
 from social_jev.data import TokenizedSample, TokenizeStep
 from social_jev.http import HttpClient
-from social_jev.submission import SubmissionQueue
+from social_jev.submission import SUBMISSION_DEFAULTS, SubmissionManager
 from social_jev.vllm import server, state_pooling_params
 
 
@@ -275,7 +275,7 @@ def test_http_and_local_state_inputs_match(monkeypatch, backend):
 def submission_server(strategy="option"):
     client = server.Server.__new__(server.Server)
     client.splitting_strategy = strategy
-    client.submissions = SubmissionQueue(http=True)
+    client.submissions = SubmissionManager.from_environment(SUBMISSION_DEFAULTS)
     return client
 
 
@@ -328,6 +328,7 @@ def test_http_batches_refill_before_the_first_response(monkeypatch, strategy):
         ("HTTP_CONCURRENCY", "-1"),
         ("MAX_OUTSTANDING_TOKENS", "invalid"),
         ("MAX_OUTSTANDING_PROMPTS", "0"),
+        ("RESULT_BUFFER_FACTOR", "0"),
     ],
 )
 def test_invalid_http_limits_fail_before_server_startup(monkeypatch, setting, value):

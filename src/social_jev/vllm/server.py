@@ -21,7 +21,7 @@ import msgspec
 import orjson
 
 from ..http import HttpClient
-from ..submission import SubmissionQueue
+from ..submission import SUBMISSION_DEFAULTS, Submission, SubmissionManager
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator
@@ -71,7 +71,7 @@ class Server:
 
     def __init__(self, model, *, splitting_strategy="option", **settings):
         self.splitting_strategy = splitting_strategy
-        self.submissions = SubmissionQueue(http=True)
+        self.submissions = SubmissionManager.from_environment(SUBMISSION_DEFAULTS)
         if importlib.util.find_spec("vllm") is None:
             message = 'Install the optional backend with uv pip install "social-jev[vllm]" on Linux'
             raise ImportError(message)
@@ -150,7 +150,7 @@ class Server:
 
     def prepare_requests(self, prompts):
         for batch, token_count in self.prompt_batches(prompts):
-            yield [(batch, len(batch), token_count)]
+            yield [Submission(payload=batch, prompt_count=len(batch), token_count=token_count)]
 
     async def submit_prompts(self, inputs):
         submit = self.submit_states if self.splitting_strategy == "state" else self.submit_options
