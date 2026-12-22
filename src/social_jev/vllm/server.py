@@ -1,5 +1,7 @@
 """Owned localhost vLLM serving with reusable asynchronous HTTP connections."""
 
+from __future__ import annotations
+
 import asyncio
 import importlib.util
 import json
@@ -7,18 +9,22 @@ import os
 import signal
 import subprocess
 import sys
-import threading
 import time
 from enum import Enum
 from functools import partial
 from http import HTTPStatus
+from typing import TYPE_CHECKING, override
 
 import aiohttp
 import msgspec
 import orjson
 
-from ..data import TokenizedSample
-from ..http import HttpClient
+from ..http import HttpClient, http_batches
+from ..submission import SubmissionManager
+from .engine import VLLMEngine
+
+if TYPE_CHECKING:
+    from ..data import TokenizedSample
 
 
 def serialize_enum(setting: str, value: object) -> str:
@@ -49,7 +55,7 @@ def cli_arguments(settings: dict) -> list[str]:
     return arguments
 
 
-class Server:
+class OnlineVLLM(VLLMEngine):
     """Launch a managed vLLM HTTP server for synchronous or asynchronous inference.
 
     Args:
@@ -57,12 +63,17 @@ class Server:
 
     Examples:
         >>> from social_jev.vllm import engine_settings
-        >>> server = Server(model, **engine_settings())  # doctest: +SKIP
+        >>> server = OnlineVLLM(model, **engine_settings())  # doctest: +SKIP
         >>> server.stop()  # doctest: +SKIP
     """
 
-    def __init__(self, model, *, splitting_strategy="option", **settings):
-        self.splitting_strategy = splitting_strategy
+    submission_settings = (*VLLMEngine.submission_settings, "HTTP_BATCH_SIZE", "HTTP_CONCURRENCY")
+
+    def __init__(self, model, *, splitting_strategy="state", submissions=None, **settings):
+        super().__init__(
+            splitting_strategy,
+            submissions or SubmissionManager.from_environment(self.submission_settings),
+        )
         if importlib.util.find_spec("vllm") is None:
             message = 'Install the optional backend with uv pip install "social-jev[vllm]" on Linux'
             raise ImportError(message)
@@ -93,9 +104,7 @@ class Server:
             *arguments,
         ]
         self.server_process = subprocess.Popen(command, start_new_session=True)
-        self.loop = asyncio.new_event_loop()
-        self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
-        self.thread.start()
+        self.start_event_loop()
         self.client = HttpClient(self.url)
         try:
             self.wait_ready()
@@ -119,30 +128,35 @@ class Server:
             else:
                 return
 
-    async def submit_state(self, sample: TokenizedSample) -> list[float]:
+    @override
+    def prepare_requests(self, prompts):
+        return http_batches(prompts, self.submissions, tokenized=True)
+
+    @override
+    async def submit(self, prompts) -> list[float]:
+        if self.splitting_strategy == "state":
+            return await self.submit_states(prompts)
+        return await self.submit_options(prompts)
+
+    async def submit_states(self, samples: list[TokenizedSample]) -> list[float]:
         body = msgspec.json.encode(
             {
                 "model": "social-jev",
                 "task": "plugin",
-                "data": {
-                    "ids": sample.ids,
-                    "message_boundaries": sample.message_boundaries,
-                    "roles": sample.roles,
-                },
+                "data": [
+                    {
+                        "ids": sample.ids,
+                        "message_boundaries": sample.message_boundaries,
+                        "roles": sample.roles,
+                    }
+                    for sample in samples
+                ],
             }
         )
         response = await self.client.request("POST", "pooling", body=body)
         return orjson.loads(response)["data"]
 
-    async def submit_prompts(self, inputs: list[TokenizedSample]) -> list[float]:
-        # vLLM shares pooling parameters across all prompts in an HTTP request.
-        # Since each state requires its own attention layout and option positions,
-        # submit states separately and concurrently so vLLM can still batch them.
-        if self.splitting_strategy == "state":
-            async with asyncio.TaskGroup() as group:
-                tasks = [group.create_task(self.submit_state(sample)) for sample in inputs]
-            return [score for task in tasks for score in task.result()]
-
+    async def submit_options(self, inputs: list[TokenizedSample]) -> list[float]:
         body = msgspec.json.encode(
             {
                 "model": "social-jev",
@@ -154,26 +168,20 @@ class Server:
         entries = sorted(orjson.loads(response)["data"], key=lambda entry: entry["index"])
         return [entry["data"][0] for entry in entries]
 
-    def process(self, inputs: list[TokenizedSample]) -> list[float]:
-        """Process token sequences synchronously and return scalar scores in input order."""
-        if not inputs:
-            return []
-        return asyncio.run_coroutine_threadsafe(self.submit_prompts(inputs), self.loop).result()
+    async def shutdown(self):
+        await self.submissions.cancel_pending_submissions()
+        await self.client.close()
 
-    async def aprocess(self, inputs: list[TokenizedSample]) -> list[float]:
-        """Process token sequences asynchronously and return scalar scores in input order."""
-        if not inputs:
-            return []
-        future = asyncio.run_coroutine_threadsafe(self.submit_prompts(inputs), self.loop)
-        return await asyncio.wrap_future(future)
-
+    @override
     def stop(self):
-        """Close HTTP connections and stop only the owned server and workers."""
-        if self.loop.is_running():
-            asyncio.run_coroutine_threadsafe(self.client.close(), self.loop).result()
-            self.loop.call_soon_threadsafe(self.loop.stop)
-            self.thread.join()
-            self.loop.close()
-        if self.server_process.poll() is None:
-            os.killpg(self.server_process.pid, signal.SIGTERM)
-            self.server_process.wait()
+        """Close connections and stop only the owned server and workers."""
+        try:
+            if self.loop.is_running():
+                try:
+                    asyncio.run_coroutine_threadsafe(self.shutdown(), self.loop).result()
+                finally:
+                    self.stop_event_loop()
+        finally:
+            if self.server_process.poll() is None:
+                os.killpg(self.server_process.pid, signal.SIGTERM)
+                self.server_process.wait()

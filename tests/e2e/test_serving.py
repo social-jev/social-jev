@@ -15,8 +15,9 @@ import torch
 from aiohttp import test_utils, web
 
 from social_jev import Processor, Query, Request, SocialJev
-from social_jev.data import TokenizedSample
+from social_jev.data import Encoded, TokenizedSample, TokenizeStep
 from social_jev.http import HttpClient
+from social_jev.submission import SubmissionManager
 from social_jev.vllm import server, state_pooling_params
 
 
@@ -79,6 +80,7 @@ def test_async_requests_keep_loop_responsive_and_stop_owned_server(  # noqa: C90
     model = SocialJev.from_pretrained(
         checkpoint,
         backend="vllm",
+        splitting_strategy="option",
         serve=True,
         tensor_parallel_size=4,
         pipeline_parallel_size=2,
@@ -88,16 +90,16 @@ def test_async_requests_keep_loop_responsive_and_stop_owned_server(  # noqa: C90
     )
     entered = threading.Event()
     release = threading.Event()
-    original_encode = Processor.encode
+    original_tokenize = TokenizeStep.tokenize
 
-    def slow_encode(self, requests):
+    def slow_tokenize(self, samples):
         entered.set()
         if not release.wait(timeout=10):
             message = "Event loop did not release CPU preparation"
             raise TimeoutError(message)
-        return original_encode(self, requests)
+        return original_tokenize(self, samples)
 
-    monkeypatch.setattr(Processor, "encode", slow_encode)
+    monkeypatch.setattr(TokenizeStep, "tokenize", slow_tokenize)
 
     async def concurrent():
         semaphore = asyncio.Semaphore(2)
@@ -109,7 +111,7 @@ def test_async_requests_keep_loop_responsive_and_stop_owned_server(  # noqa: C90
         tasks = [asyncio.create_task(submit()) for _ in range(4)]
         try:
             assert await asyncio.to_thread(entered.wait, 5)
-            # This coroutine must run while encode() is waiting in a worker thread.
+            # The event loop stays responsive while a worker thread tokenizes the inputs.
             release.set()
             results = await asyncio.gather(*tasks)
             assert all(result == expected for result in results)
@@ -124,6 +126,7 @@ def test_async_requests_keep_loop_responsive_and_stop_owned_server(  # noqa: C90
         release.set()
         assert model.query(request) == expected
         assert model.query([]) == []
+        entered.clear()
         release.clear()
         asyncio.run(concurrent())
         assert model.engine.server_process.poll() is not None
@@ -139,6 +142,7 @@ def test_async_requests_keep_loop_responsive_and_stop_owned_server(  # noqa: C90
         assert ("--gpu-memory-utilization" in command) is explicit_address
         assert ("--no-enable-prefix-caching" in command) is explicit_address
         assert ("--no-enable-chunked-prefill" in command) is explicit_address
+        assert "--async-scheduling" in command
         assert "--enable-prefix-caching" not in command
         assert "--enable-chunked-prefill" not in command
         overrides = json.loads(command[command.index("--hf-overrides") + 1])
@@ -155,8 +159,7 @@ def test_async_requests_keep_loop_responsive_and_stop_owned_server(  # noqa: C90
         offline.stop()
 
 
-@pytest.mark.parametrize("backend", ["flex", "fa3", "fa4"])
-def test_http_and_local_state_inputs_match(monkeypatch, backend):
+def load_pooling_plugin(monkeypatch, backend):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 0))
 
     class IOProcessor:
@@ -164,7 +167,11 @@ def test_http_and_local_state_inputs_match(monkeypatch, backend):
             self.vllm_config = config
             self.renderer = renderer
 
-    monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(PoolingParams=SimpleNamespace))
+    class PoolingParams(SimpleNamespace):
+        def verify(self, model_config):
+            self.verified_config = model_config
+
+    monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(PoolingParams=PoolingParams))
     monkeypatch.setitem(
         sys.modules,
         "vllm.plugins.io_processors.interface",
@@ -176,9 +183,32 @@ def test_http_and_local_state_inputs_match(monkeypatch, backend):
     config = SimpleNamespace(
         hf_config=SimpleNamespace(state_split_attention_backend=backend), max_model_len=256
     )
-    plugin = getattr(importlib.import_module(module), name)(
+    return getattr(importlib.import_module(module), name)(
         SimpleNamespace(model_config=config), None
     )
+
+
+def score_state_batch(plugin, states, prompts):
+    config = plugin.vllm_config.model_config
+    backend = plugin.backend
+    params = plugin.merge_pooling_params()
+    assert params.task == "embed"
+    params.verify(config)
+    results = []
+    for sample, prompt, state_params in zip(states, prompts, params, strict=True):
+        assert state_params.verified_config is config
+        assert state_params.extra_kwargs == state_pooling_params(sample, backend).extra_kwargs
+        if backend == "fa4":
+            assert state_params.extra_kwargs["attention_layout"]["block_shape"] == (256, 128)
+        ids = prompt["prompt_token_ids"]
+        scores = torch.tensor([ids[i] for i in state_params.extra_kwargs["option_positions"]])
+        results.append(SimpleNamespace(outputs=SimpleNamespace(data=scores)))
+    return plugin.post_process(results)
+
+
+@pytest.mark.parametrize("backend", ["flex", "fa3", "fa4"])
+def test_http_and_local_state_inputs_match(monkeypatch, backend):
+    plugin = load_pooling_plugin(monkeypatch, backend)
     samples = [
         TokenizedSample([10, 11, 12, 13], [0, 1, 2, 3], ["state", "query", "option", "option"]),
         TokenizedSample(
@@ -187,40 +217,411 @@ def test_http_and_local_state_inputs_match(monkeypatch, backend):
             ["state", "query", "option", "option", "query", "option", "option"],
         ),
     ]
+    valid_state = {
+        "ids": samples[0].ids,
+        "roles": samples[0].roles,
+        "message_boundaries": [0, 1, 2, 3],
+    }
     with pytest.raises(ValueError, match="boundaries"):
-        plugin.parse_data(
-            {"ids": [1, 2, 3, 4], "roles": samples[0].roles, "message_boundaries": [0, 1, 5, 3]}
-        )
+        plugin.parse_data([valid_state, {**valid_state, "message_boundaries": [0, 1, 5, 3]}])
+
+    batch_sizes = []
+    full_batch_ready = asyncio.Event()
+    last_batch_finished = asyncio.Event()
 
     async def pooling(request):
         assert request.url.path == "/pooling"
         body = await request.json()
         assert body["task"] == "plugin"
-        assert set(body["data"]) == {"ids", "message_boundaries", "roles"}
-        sample = plugin.parse_data(body["data"])
-        prompt = plugin.pre_process(sample)
-        await asyncio.sleep(0)
-        params = plugin.merge_pooling_params()
-        assert params.task == "embed"
-        assert params.extra_kwargs == state_pooling_params(sample, backend).extra_kwargs
-        if backend == "fa4":
-            assert params.extra_kwargs["attention_layout"]["block_shape"] == (256, 128)
-        ids = prompt["prompt_token_ids"]
-        scores = torch.tensor([ids[i] for i in params.extra_kwargs["option_positions"]])
-        result = SimpleNamespace(outputs=SimpleNamespace(data=scores))
-        return web.json_response({"data": plugin.post_process([result])})
+        assert all(set(state) == {"ids", "message_boundaries", "roles"} for state in body["data"])
+        states = plugin.parse_data(body["data"])
+        batch_sizes.append(len(states))
+
+        # The last state finishes first, between the two plugin calls for the full batch.
+        if len(states) == 1:
+            await full_batch_ready.wait()
+        prompts = plugin.pre_process(states)
+        if len(states) == 64:
+            full_batch_ready.set()
+            await last_batch_finished.wait()
+
+        response = web.json_response({"data": score_state_batch(plugin, states, prompts)})
+        if len(states) == 1:
+            last_batch_finished.set()
+        return response
 
     async def run():
-        client = server.Server.__new__(server.Server)
-        client.splitting_strategy = "state"
+        client = submission_server("state")
         app = web.Application()
         app.router.add_post("/pooling", pooling)
         async with test_utils.TestServer(app) as service:
             client.client = HttpClient(str(service.make_url("/")))
             try:
-                assert await client.submit_prompts(samples) == [12, 13, 22, 23, 25, 26]
+                expected_scores = [12, 13, 22, 23, 25, 26]
+                assert await submit_prompts(client, samples) == expected_scores
+                assert batch_sizes == [2]
+                batch_sizes.clear()
+
+                inputs = samples * 32 + samples[:1]
+                async with asyncio.timeout(5):
+                    scores = await submit_prompts(client, inputs)
+                assert sorted(batch_sizes) == [1, 64]
+                assert scores == expected_scores * 32 + [12, 13]
                 assert all(s.attention_layout is None for s in samples)
             finally:
                 await client.client.close()
 
     asyncio.run(run())
+
+
+async def submit_prompts(engine, prompts):
+    return [score async for scores in engine.process_prompts_in_order(prompts) for score in scores]
+
+
+def submission_server(strategy="option"):
+    client = server.OnlineVLLM.__new__(server.OnlineVLLM)
+    client.splitting_strategy = strategy
+    client.submissions = SubmissionManager.from_environment(server.OnlineVLLM.submission_settings)
+    return client
+
+
+def prompt_with_length(token_id, length=4):
+    return TokenizedSample(
+        [token_id] * length,
+        [length - 4, length - 3, length - 2, length - 1],
+        ["state", "query", "option", "option"],
+    )
+
+
+@pytest.mark.parametrize("strategy", ["option", "state"])
+def test_http_batches_refill_before_the_first_response(monkeypatch, strategy):
+    monkeypatch.setenv("SOCIAL_JEV_HTTP_CONCURRENCY", "2")
+    client = submission_server(strategy)
+    batch_sizes = []
+    last_batch_started = asyncio.Event()
+
+    async def request(method, path, *, body):
+        assert (method, path) == ("POST", "pooling")
+        payload = json.loads(body)
+        if strategy == "state":
+            ids = [state["ids"] for state in payload["data"]]
+        else:
+            ids = payload["input"]
+        batch_sizes.append(len(ids))
+        if ids[0][0] == 0:
+            await last_batch_started.wait()
+        if ids[0][0] == 128:
+            last_batch_started.set()
+        if strategy == "state":
+            scores = [token for prompt in ids for token in prompt[-2:]]
+        else:
+            scores = [{"index": i, "data": [prompt[-1]]} for i, prompt in enumerate(ids)]
+            scores.reverse()
+        return json.dumps({"data": scores}).encode()
+
+    client.client = SimpleNamespace(request=request)
+    inputs = [prompt_with_length(i) for i in range(130)]
+    scores = asyncio.run(asyncio.wait_for(submit_prompts(client, inputs), timeout=5))
+    assert batch_sizes == [64, 64, 2]
+    scores_per_prompt = 2 if strategy == "state" else 1
+    assert scores == [i for i in range(130) for _ in range(scores_per_prompt)]
+
+
+@pytest.mark.parametrize(
+    ("setting", "value"),
+    [
+        ("HTTP_BATCH_SIZE", "0"),
+        ("HTTP_CONCURRENCY", "-1"),
+        ("MAX_OUTSTANDING_TOKENS", "invalid"),
+        ("MAX_OUTSTANDING_PROMPTS", "0"),
+        ("RESULT_BUFFER_FACTOR", "0"),
+    ],
+)
+def test_invalid_http_limits_fail_before_server_startup(monkeypatch, setting, value):
+    name = f"SOCIAL_JEV_{setting}"
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError, match=name):
+        server.OnlineVLLM("unused")
+
+
+def test_http_batches_preserve_whole_prompts(monkeypatch):
+    monkeypatch.setenv("SOCIAL_JEV_HTTP_BATCH_SIZE", "2")
+    monkeypatch.setenv("SOCIAL_JEV_MAX_OUTSTANDING_TOKENS", "12")
+    client = submission_server()
+    inputs = [prompt_with_length(i, length) for i, length in enumerate([4, 4, 4, 9, 13, 5, 7])]
+    batches = [request for batch in client.prepare_requests(inputs) for request in batch]
+    assert [request.token_count for request in batches] == [8, 4, 9, 13, 12]
+    assert [sample for request in batches for sample in request.payload] == inputs
+
+
+@pytest.mark.parametrize(("concurrency", "budget"), [(2, 100), (4, 8)])
+def test_concurrent_calls_share_http_limits(monkeypatch, concurrency, budget):
+    monkeypatch.setenv("SOCIAL_JEV_HTTP_CONCURRENCY", str(concurrency))
+    monkeypatch.setenv("SOCIAL_JEV_MAX_OUTSTANDING_TOKENS", str(budget))
+    client = submission_server()
+    active_requests = 0
+    peak_requests = 0
+    two_active = asyncio.Event()
+
+    async def submit(inputs):
+        nonlocal active_requests, peak_requests
+        active_requests += 1
+        peak_requests = max(peak_requests, active_requests)
+        if active_requests == 2:
+            two_active.set()
+        await two_active.wait()
+        await asyncio.sleep(0)
+        active_requests -= 1
+        return [inputs[0].ids[0]]
+
+    async def run():
+        client.submit_options = submit
+        calls = [submit_prompts(client, [prompt_with_length(i)]) for i in range(6)]
+        async with asyncio.timeout(5):
+            return await asyncio.gather(*calls)
+
+    assert asyncio.run(run()) == [[i] for i in range(6)]
+    assert peak_requests == 2
+
+
+@pytest.mark.parametrize("cancel", [True, False], ids=["cancelled", "failed"])
+def test_http_capacity_released_after_interruption(monkeypatch, cancel):
+    monkeypatch.setenv("SOCIAL_JEV_HTTP_CONCURRENCY", "1")
+    monkeypatch.setenv("SOCIAL_JEV_MAX_OUTSTANDING_TOKENS", "4")
+    client = submission_server()
+    started = asyncio.Event()
+
+    async def submit(inputs):
+        if not started.is_set():
+            started.set()
+            if cancel:
+                await asyncio.Event().wait()
+            raise ConnectionError
+        return [inputs[0].ids[0]]
+
+    async def run():
+        client.submit_options = submit
+        inputs = [prompt_with_length(1, 5)]
+        task = asyncio.create_task(submit_prompts(client, inputs))
+        await started.wait()
+        if cancel:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            with pytest.RaisesGroup(ConnectionError):
+                await task
+        assert await submit_prompts(client, inputs) == [1]
+
+    asyncio.run(asyncio.wait_for(run(), timeout=5))
+
+
+def test_cancelled_submission_stops_only_its_own_call(monkeypatch):
+    monkeypatch.setenv("SOCIAL_JEV_HTTP_BATCH_SIZE", "1")
+    monkeypatch.setenv("SOCIAL_JEV_HTTP_CONCURRENCY", "3")
+    engine = submission_server()
+    other_call_started = asyncio.Event()
+    finish_other_call = asyncio.Event()
+
+    async def submit(prompts):
+        prompt_id = prompts[0].ids[0]
+        if prompt_id == 0:
+            await asyncio.Event().wait()
+        if prompt_id == 1:
+            await other_call_started.wait()
+            raise asyncio.CancelledError
+        other_call_started.set()
+        await finish_other_call.wait()
+        return [prompt_id]
+
+    async def run():
+        engine.submit_options = submit
+        other_call = asyncio.create_task(submit_prompts(engine, [prompt_with_length(2)]))
+        async with asyncio.timeout(5):
+            with pytest.raises(asyncio.CancelledError):
+                await submit_prompts(engine, [prompt_with_length(0), prompt_with_length(1)])
+            finish_other_call.set()
+            assert await other_call == [2]
+            assert engine.submissions.outstanding_tokens == 0
+
+    asyncio.run(run())
+
+
+def test_partial_posts_share_the_prompt_budget(monkeypatch):
+    monkeypatch.setenv("SOCIAL_JEV_MAX_OUTSTANDING_PROMPTS", "3")
+    engine = submission_server()
+    prompts = [prompt_with_length(i) for i in range(5)]
+    assert [
+        request.prompt_count for batch in engine.prepare_requests(prompts) for request in batch
+    ] == [3, 2]
+    both_running = asyncio.Event()
+    active = []
+
+    async def submit(batch):
+        active.append(engine.submissions.outstanding_prompts)
+        if len(active) == 2:
+            both_running.set()
+        await both_running.wait()
+        return [prompt.ids[0] for prompt in batch]
+
+    async def run():
+        engine.submit_options = submit
+        async with asyncio.timeout(5):
+            await asyncio.gather(
+                submit_prompts(engine, prompts[:2]), submit_prompts(engine, prompts[2:3])
+            )
+        assert max(active) == 3
+        assert engine.submissions.outstanding_prompts == 0
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("strategy", ["option", "state"])
+def test_preparation_and_decoding_overlap_http(monkeypatch, strategy):  # noqa: C901 -- Coordinate both ends of one pipeline.
+    monkeypatch.setenv("SOCIAL_JEV_HTTP_BATCH_SIZE", "2")
+    client = submission_server(strategy)
+    first_post = threading.Event()
+    allow_last_response = asyncio.Event()
+    requests = [
+        Request(state="S", queries=[Query(text="Q", options=options)])
+        for options in (["A", "B"], ["A", "B", "C"], ["A", "B"])
+    ]
+    scores = [0, 1, 2, 1, 0, 0, 1]
+
+    def prompts():
+        for index in range(3 if strategy == "state" else 7):
+            if index == 2:
+                assert first_post.wait(timeout=5)
+            yield prompt_with_length(index)
+
+    async def submit(batch):
+        start = batch[0].ids[0]
+        if start == 0:
+            first_post.set()
+        else:
+            await allow_last_response.wait()
+        if strategy == "state":
+            return scores[:5] if start == 0 else scores[5:]
+        return scores[start : start + len(batch)]
+
+    async def run():
+        client.submit_options = client.submit_states = submit
+        encoded = Encoded(prompts(), requests)
+        async with asyncio.timeout(10):
+            client.loop = asyncio.get_running_loop()
+            results = Processor.__new__(Processor).adecode(client.aprocess(encoded.inputs), encoded)
+            first = await anext(results)
+            assert first[0].choice == "B"
+            allow_last_response.set()
+            assert [answers[0].choice async for answers in results] == ["A", "B"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("strategy", ["state", "option"])
+def test_streaming_from_one_shot_inputs(checkpoint, monkeypatch, strategy):
+    monkeypatch.setenv("SOCIAL_JEV_HTTP_BATCH_SIZE", "3")
+    monkeypatch.setenv("SOCIAL_JEV_HTTP_CONCURRENCY", "2")
+    client = submission_server(strategy)
+    client.start_event_loop()
+    processor = SocialJev.from_pretrained(checkpoint).processor
+    processor.splitting_strategy = strategy
+    model = SocialJev(processor, client)
+    request = Request(state="S", queries=[Query(text="Q", options=["A", "B"])])
+    consumed = []
+
+    def source():
+        for index in range(257):
+            consumed.append(index)
+            yield request
+
+    async def submit(batch):
+        return [0.0] * len(batch) * (2 if strategy == "state" else 1)
+
+    async def run():
+        results = model.aquery(source(), streaming=True)
+        first = await anext(results)
+        assert first[0].choice == "A"
+        assert len(consumed) < 257
+        assert [row async for row in results] == [first] * 256
+        assert await model.aquery(iter([request])) == [first]
+
+    client.submit_states = client.submit_options = submit
+    try:
+        results = model.query(source(), streaming=True)
+        assert not consumed
+        first = next(results)
+        assert len(consumed) < 257
+        assert list(results) == [first] * 256
+        assert model.query(iter([request])) == [first]
+        consumed.clear()
+        asyncio.run(run())
+    finally:
+        client.stop_event_loop()
+
+
+def test_cancel_stream_releases_http_capacity(checkpoint, monkeypatch):
+    monkeypatch.setenv("SOCIAL_JEV_HTTP_CONCURRENCY", "1")
+    client = submission_server("option")
+    processor = SocialJev.from_pretrained(checkpoint).processor
+    model = SocialJev(processor, client)
+    request = Request(state="S", queries=[Query(text="Q", options=["A", "B"])])
+    submission_started = asyncio.Event()
+    submission_stopped = asyncio.Event()
+
+    async def submit(_batch):
+        submission_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            submission_stopped.set()
+
+    async def run():
+        client.loop = asyncio.get_running_loop()
+        client.submit_options = submit
+        async with asyncio.timeout(5):
+            stream = model.aquery(request, streaming=True)
+            task = asyncio.ensure_future(anext(stream))
+            await submission_started.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            await submission_stopped.wait()
+            assert client.submissions.outstanding_tokens == 0
+
+    asyncio.run(run())
+
+
+def test_online_shutdown_drains_pending_submissions_before_closing_http(monkeypatch):
+    monkeypatch.setenv("SOCIAL_JEV_HTTP_BATCH_SIZE", "1")
+    client = submission_server()
+    client.start_event_loop()
+    client.server_process = SimpleNamespace(poll=lambda: 0)
+    second_started = asyncio.Event()
+    events = []
+
+    async def submit(batch):
+        if batch[0].ids[0] == 1:
+            await asyncio.wait_for(second_started.wait(), timeout=5)
+            return [1.0]
+        second_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            events.append("cancel")
+
+    async def close():
+        events.append("close")
+
+    client.submit_options = submit
+    client.client = SimpleNamespace(close=close)
+    scores = client.process([prompt_with_length(1), prompt_with_length(2)])
+    try:
+        assert next(scores) == 1.0
+    finally:
+        client.stop()
+    assert events == ["cancel", "close"]
+    assert not client.thread.is_alive()
+    assert client.submissions.outstanding_requests == 0
+    with pytest.raises(RuntimeError, match="stopped"):
+        next(scores)

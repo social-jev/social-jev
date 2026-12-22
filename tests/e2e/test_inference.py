@@ -39,6 +39,8 @@ def test_checkpoint_classifies_and_preserves_nested_order(checkpoint):
             assert sum(result.probabilities.values()) == pytest.approx(1)
             assert result.choice == max(result.probabilities, key=result.probabilities.get)
     assert model.query([]) == []
+    assert list(model.query(iter(items), streaming=True)) == actual
+    assert model.query(iter(items)) == actual
     reloaded = SocialJev.from_pretrained(checkpoint)
     assert reloaded.query(items) == actual
     model.stop()
@@ -54,11 +56,15 @@ def test_candidates_are_isolated_and_processor_is_reentrant(checkpoint):
         actual = model.query(Request(state=item.state, queries=[query]))[0][0]
         assert actual.probabilities == pytest.approx(expected.probabilities, abs=1e-6)
     processor = model.processor
+
+    def encode_request(request):
+        return list(processor.encode(request).inputs)
+
     with ThreadPoolExecutor(max_workers=2) as executor:
-        encoded = list(executor.map(processor.encode, requests()))
-    assert [len(sample.inputs) for sample in encoded] == [5, 2]
-    for submission in encoded:
-        for sample in submission.inputs:
+        submissions = list(executor.map(encode_request, requests()))
+    assert [len(samples) for samples in submissions] == [5, 2]
+    for samples in submissions:
+        for sample in samples:
             assert isinstance(sample, TokenizedSample)
             ids = sample.ids
             text = processor.tokenizer.decode(ids, skip_special_tokens=False)
@@ -66,8 +72,26 @@ def test_candidates_are_isolated_and_processor_is_reentrant(checkpoint):
             assert text.count("query") == 1
             assert text.count("option") == 1
             assert ids[-1] == processor.tokenizer.convert_tokens_to_ids("<|im_end|>")
-    assert processor.decode([], processor.encode([])) == []
+    assert list(processor.decode([], processor.encode([]))) == []
     model.stop()
+
+
+def test_decode_consumes_only_the_current_requests_scores(checkpoint):
+    processor = Processor(PreTrainedTokenizerFast.from_pretrained(checkpoint))
+    encoded = processor.encode(requests())
+    scores = iter([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+    results = processor.decode(scores, encoded)
+
+    assert [answer.choice for answer in next(results)] == ["B", "B"]
+    assert list(scores) == [6.0, 7.0]
+
+
+@pytest.mark.parametrize("num_scores", [6, 8], ids=["missing", "extra"])
+def test_decode_rejects_incorrect_number_of_scores(checkpoint, num_scores):
+    processor = Processor(PreTrainedTokenizerFast.from_pretrained(checkpoint))
+    encoded = processor.encode(requests())
+    with pytest.raises(ValueError, match="different number of candidate scores"):
+        list(processor.decode([0.0] * num_scores, encoded))
 
 
 def test_context_limit_and_execution_modes_fail_clearly(checkpoint):
@@ -112,7 +136,11 @@ def test_processor_batches_tokenization_and_preserves_candidate_ids(
         return apply_template(conversations, **kwargs)
 
     monkeypatch.setattr(processor.tokenizer, "apply_chat_template", tokenize)
-    assert [sample.ids for sample in processor.encode(items).inputs] == expected
+    inputs = processor.encode(items).inputs
+    assert not tokenizer_calls
+    assert next(inputs).ids == expected[0]
+    assert len(tokenizer_calls) == 1
+    assert [sample.ids for sample in inputs] == expected[1:]
     first_call, second_call = tokenizer_calls
     assert [message["role"] for message in first_call[:64]] == ["state"] * 64
     assert len(first_call) == 64 + (65 + 66 if overflow else 2 + 3)
@@ -148,7 +176,7 @@ def test_packed_transformers_matches_independent_candidates(checkpoint):
     model = SocialJev.from_pretrained(checkpoint)
     items = requests()
     encoded = model.processor.encode(items)
-    expected = model.processor.decode(model.engine.process(encoded.inputs), encoded)
+    expected = list(model.processor.decode(model.engine.process(encoded.inputs), encoded))
 
     batch = packed_batches(
         FormatStep(items), model.processor.tokenizer, seq_len=256, local_batch_size=1
@@ -230,3 +258,43 @@ def test_dcp_loading_and_hf_export_preserve_predictions(checkpoint, tmp_path):
     assert restored.tokenizer.get_vocab() == original.processor.tokenizer.get_vocab()
     original.stop()
     loaded.stop()
+
+
+@pytest.mark.parametrize("batch_size", [0, -1, True, 1.5, "auto", None])
+def test_invalid_transformers_batch_size_fails_before_loading(monkeypatch, batch_size):
+    def unexpected_load(*_args, **_kwargs):
+        pytest.fail("Invalid settings should fail before checkpoint loading")
+
+    monkeypatch.setattr("social_jev.model.SocialJevConfig.from_pretrained", unexpected_load)
+    with pytest.raises(ValueError, match="batch_size"):
+        SocialJev.from_pretrained("checkpoint", batch_size=batch_size)
+
+
+@pytest.mark.parametrize(
+    ("settings", "expected_batches", "first_result_batches"),
+    [({}, [1] * 18, [1, 1]), ({"batch_size": 16}, [16, 2], [16])],
+)
+def test_transformers_consumes_bounded_batches_for_every_input(
+    checkpoint, monkeypatch, settings, expected_batches, first_result_batches
+):
+    model = SocialJev.from_pretrained(checkpoint, **settings)
+    batch_sizes = []
+
+    def score(batch):
+        batch_sizes.append(len(batch))
+        return [0.0] * len(batch)
+
+    monkeypatch.setattr(model.engine, "process_batch", score)
+    inputs = [requests()[1]] * 9
+    try:
+        expected = model.query(inputs)
+        assert batch_sizes == expected_batches
+        batch_sizes.clear()
+        predictions = model.query(iter(inputs), streaming=True)
+        assert not batch_sizes
+        assert next(predictions) == expected[0]
+        assert batch_sizes == first_result_batches
+        assert list(predictions) == expected[1:]
+        assert batch_sizes == expected_batches
+    finally:
+        model.stop()
