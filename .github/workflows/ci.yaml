@@ -196,9 +196,9 @@ jobs:
           enable-cache: true
       - run: |
           if python -c 'import tomllib; p = tomllib.load(open("pyproject.toml", "rb")); exit("optim" not in p["project"].get("optional-dependencies", {}))'; then
-            uv sync --group dev --extra optim
+            uv sync --group dev --extra compute --extra train --extra optim
           else
-            uv sync --group dev
+            uv sync --group dev --extra compute --extra train
           fi
 
       - name: Identify execution inputs
