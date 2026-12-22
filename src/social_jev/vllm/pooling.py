@@ -21,15 +21,17 @@ class ScalarPooler(Pooler):
 
     Args:
         config: Checkpoint backbone and trained head settings.
+        trust_remote_code: Allow execution of the saved head definition.
 
     Examples:
         >>> pooler = ScalarPooler(config)  # doctest: +SKIP
     """
 
-    def __init__(self, config):
+    def __init__(self, config, *, trust_remote_code=False):
         """Create the replicated scalar head on the worker's allocation device."""
         super().__init__()
-        self.decision_head = DecisionHead(config.backbone_config.hidden_size)
+        decision_head = DecisionHead.load_saved_class(config, trust_remote_code=trust_remote_code)
+        self.decision_head = decision_head(config.backbone_config.hidden_size)
 
     def get_supported_tasks(self):
         """Expose scalar logits through vLLM's pooling transport."""
@@ -39,7 +41,7 @@ class ScalarPooler(Pooler):
         """Select the final token and return raw logits without normalization."""
         cursor = pooling_metadata.get_pooling_cursor()
         hidden = hidden_states[cursor.last_token_indices_gpu]
-        dtype = next(self.decision_head.parameters()).dtype
+        dtype = next(self.decision_head.parameters(), hidden).dtype
         logits = self.decision_head(hidden.to(dtype)).float().unsqueeze(-1)
         return list(logits.unbind())
 
@@ -63,22 +65,27 @@ class PoolingModel(as_embedding_model(Qwen3ForCausalLM)):
             config.backbone_config, architectures=["Qwen3ForCausalLM"]
         )
         super().__init__(vllm_config=backbone_view, prefix=prefix)
-        self.pooler = ScalarPooler(config)
+        self.pooler = ScalarPooler(
+            config, trust_remote_code=vllm_config.model_config.trust_remote_code
+        )
 
     def load_weights(self, weights):
         """Route backbone weights to native loading and head weights to the pooler."""
         loaded_head = set()
-        parameters = dict(self.pooler.decision_head.named_parameters())
+        remaining = self.pooler.decision_head.state_dict(keep_vars=True)
 
         def backbone_weights():
             """Consume the checkpoint once while loading the trained head parameters."""
             for name, value in weights:
                 if name.startswith("decision_head."):
                     suffix = name.removeprefix("decision_head.")
-                    default_weight_loader(parameters[suffix], value)
+                    default_weight_loader(remaining.pop(suffix), value)
                     loaded_head.add(f"pooler.decision_head.{suffix}")
                 else:
                     yield name.replace("backbone.", "model.", 1), value
 
         loaded = super().load_weights(backbone_weights())
+        if remaining:
+            message = f"Missing decision head tensors: {sorted(remaining)}"
+            raise ValueError(message)
         return loaded | loaded_head

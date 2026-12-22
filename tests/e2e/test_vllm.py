@@ -5,8 +5,10 @@ import subprocess
 import sys
 
 import pytest
+import torch
 
-from social_jev import Query, Request, SocialJev
+from social_jev import Query, Request, SocialJev, SocialJevSpec
+from social_jev.model import SocialJevConfig, SocialJevModel
 
 pytestmark = [
     pytest.mark.skipif(
@@ -18,9 +20,30 @@ pytestmark = [
 ]
 
 
+class BufferedHead(torch.nn.Module):
+    def __init__(self, hidden_size):
+        super().__init__()
+        self.in_proj = torch.nn.Linear(hidden_size, 16)
+        self.out_proj = torch.nn.Linear(16, 1)
+        self.scale = torch.nn.Buffer(torch.ones(1))
+
+    def forward(self, x):
+        return self.out_proj(torch.tanh(self.in_proj(x))).squeeze(-1) * self.scale
+
+
+@pytest.mark.parametrize("custom", [False, True])
 def test_native_vllm_checkpoint_loading_offline_and_online(  # noqa: C901 -- Exercise both native backend lifecycles.
     checkpoint,
+    custom,
 ):
+    if custom:
+        spec = SocialJevSpec(checkpoint, decision_head=BufferedHead)
+        config = SocialJevConfig.from_pretrained(checkpoint)
+        assert spec.decision_head is not None
+        config.replace_decision_head(spec.decision_head)
+        model = SocialJevModel(config, decision_head=BufferedHead)
+        model.decision_head.scale.fill_(3.0)
+        model.save_pretrained(checkpoint)
     request = Request(state=" ".join(["S"] * 80), queries=[Query(text="Q", options=["A", "B"])])
     items = [
         request,
@@ -35,13 +58,14 @@ def test_native_vllm_checkpoint_loading_offline_and_online(  # noqa: C901 -- Exe
 import json
 import sys
 from social_jev import Request, SocialJev
-model = SocialJev.from_pretrained(sys.argv[1])
+model = SocialJev.from_pretrained(sys.argv[1], trust_remote_code=sys.argv[2] == "True")
 items = [Request.model_validate(item) for item in json.load(sys.stdin)]
 results = model.query(items)
 print(json.dumps([[result.probabilities for result in group] for group in results]))
 model.stop()
 """,
             str(checkpoint),
+            str(custom),
         ],
         input=json.dumps([item.model_dump() for item in items]),
         capture_output=True,
@@ -69,7 +93,12 @@ model.stop()
 
     async def check_backend(serve):
         model = SocialJev.from_pretrained(
-            checkpoint, backend="vllm", serve=serve, max_num_batched_tokens=16, max_num_seqs=1
+            checkpoint,
+            backend="vllm",
+            serve=serve,
+            max_num_batched_tokens=16,
+            max_num_seqs=1,
+            **({"trust_remote_code": True} if custom else {}),
         )
         try:
             actual = model.query(request)

@@ -15,7 +15,7 @@ import pytest
 import torch
 from torch.distributed import checkpoint as dcp
 
-from social_jev import SocialJev
+from social_jev import SocialJev, SocialJevSpec
 from social_jev.data import Sample, SampleStep, TokenizedSample, packed_batches
 from social_jev.evaluation import OnlineEval
 
@@ -406,6 +406,17 @@ def test_training_saves_requested_destination_and_cleans_up(tmp_path, monkeypatc
         model.to_hf.assert_not_called()
 
 
+class ReplacementHead(torch.nn.Module):
+    def __init__(self, hidden_size):
+        super().__init__()
+        self.projection = torch.nn.Linear(hidden_size, 1)
+        torch.nn.init.constant_(self.projection.weight, 0.125)
+        torch.nn.init.zeros_(self.projection.bias)
+
+    def forward(self, hidden):
+        return self.projection(hidden).squeeze(-1)
+
+
 def test_final_checkpoint_retains_optimizer_state(checkpoint, tmp_path, monkeypatch):  # noqa: PLR0915 -- save, perturb and restore the full training state.
     from torchtitan.components.optimizer import (  # noqa: PLC0415 -- optional runtime.
         LRSchedulersContainer,
@@ -422,9 +433,13 @@ def test_final_checkpoint_retains_optimizer_state(checkpoint, tmp_path, monkeypa
     )
     manager = None
     try:
-        model = torch.nn.Linear(2, 1)
         loaded = SocialJev.from_pretrained(checkpoint)
-        model.config = loaded.engine.model.config
+        model = TitanModel.Config(
+            checkpoint=str(checkpoint),
+            train_backbone=False,
+            decision_head=SocialJevSpec(checkpoint, decision_head=ReplacementHead).decision_head,
+        ).build()
+        weight = model.decision_head.projection.weight
         loader = TitanLoader(
             TitanLoader.Config(trainset=source),
             dp_rank=0,
@@ -444,12 +459,12 @@ def test_final_checkpoint_retains_optimizer_state(checkpoint, tmp_path, monkeypa
             implementation="for-loop",
         ).build(model_parts=[model])
         schedulers = LRSchedulersContainer(optimizers, lambda step: 1 - step / 4)
-        model(torch.ones(1, 2)).sum().backward()
+        model.decision_head(torch.ones(1, 128)).sum().backward()
         optimizers.step()
         schedulers.step()
-        expected = model.weight.detach().clone()
+        expected = weight.detach().clone()
         optimizer = optimizers.optimizers[0]
-        expected_state = deepcopy(optimizer.state[model.weight])
+        expected_state = deepcopy(optimizer.state[weight])
         expected_lr = optimizer.param_groups[0]["lr"]
         expected_scheduler = schedulers.state_dict()
         manager = config.checkpoint.build(
@@ -474,10 +489,10 @@ def test_final_checkpoint_retains_optimizer_state(checkpoint, tmp_path, monkeypa
         assert "train_state.step" in metadata.state_dict_metadata
         schedulers.step()
         optimizer.param_groups[0]["lr"] = 0.123
-        for value in optimizer.state[model.weight].values():
+        for value in optimizer.state[weight].values():
             value.zero_()
         with torch.no_grad():
-            model.weight.zero_()
+            weight.zero_()
         loader.consumed = 99
         state["step"] = 99
         manager.close()
@@ -504,8 +519,11 @@ def test_final_checkpoint_retains_optimizer_state(checkpoint, tmp_path, monkeypa
         assert (saved / "config.json").is_file()
         assert (saved / "tokenizer_config.json").is_file()
         loaded.stop()
-        torch.testing.assert_close(model.weight, expected)
-        torch.testing.assert_close(optimizer.state[model.weight], expected_state)
+        with pytest.warns(UserWarning, match="torch.distributed"):
+            restored = SocialJev.from_pretrained(saved, trust_remote_code=True)
+        torch.testing.assert_close(restored.engine.model.decision_head.projection.weight, expected)
+        torch.testing.assert_close(weight, expected)
+        torch.testing.assert_close(optimizer.state[weight], expected_state)
         assert optimizer.param_groups[0]["lr"] == pytest.approx(expected_lr)
         assert schedulers.state_dict() == expected_scheduler
         assert schedulers.schedulers[0].get_last_lr() == pytest.approx([expected_lr])
@@ -517,10 +535,17 @@ def test_final_checkpoint_retains_optimizer_state(checkpoint, tmp_path, monkeypa
         torch.distributed.destroy_process_group()
 
 
-def test_training_initializes_from_hf_weights(checkpoint, tmp_path, monkeypatch):
+@pytest.mark.parametrize("head", [None, ReplacementHead])
+def test_training_initializes_from_hf_weights(checkpoint, tmp_path, monkeypatch, head):
     monkeypatch.setattr(TitanTrainer.Config, "build", lambda self: self)
     config = TitanTrainer.from_checkpoint(
-        checkpoint, TrainConfig(steps=1), source, None, {}, tmp_path / "run"
+        checkpoint,
+        TrainConfig(steps=1),
+        source,
+        None,
+        {},
+        tmp_path / "run",
+        decision_head=SocialJevSpec(checkpoint, decision_head=head).decision_head,
     )
     torch.distributed.init_process_group(
         "gloo", init_method=(tmp_path / "rendezvous").as_uri(), rank=0, world_size=1
@@ -528,10 +553,10 @@ def test_training_initializes_from_hf_weights(checkpoint, tmp_path, monkeypatch)
     manager = None
     loaded = SocialJev.from_pretrained(checkpoint)
     try:
-        model = TitanModel(TitanModel.Config(checkpoint=str(checkpoint), train_backbone=True))
-        with torch.no_grad():
-            for parameter in model.parameters():
-                parameter.zero_()
+        with torch.device("meta"):
+            model = config.model_spec.model.build()
+        model.to_empty(device="cpu")
+        model.init_weights()
         manager = config.checkpoint.build(
             dataloader=None,
             model_parts=[model],
@@ -543,8 +568,21 @@ def test_training_initializes_from_hf_weights(checkpoint, tmp_path, monkeypatch)
         )
         assert manager.load()
         assert not manager.load()
-        for name, value in loaded.engine.model.state_dict().items():
-            torch.testing.assert_close(model.state_dict()[name], value)
+        torch.testing.assert_close(
+            model.backbone.state_dict(), loaded.engine.model.backbone.state_dict()
+        )
+        expected = loaded.engine.model.decision_head if head is None else head(128)
+        torch.testing.assert_close(model.decision_head.state_dict(), expected.state_dict())
+        if head is not None:
+            optimizer = torch.optim.SGD(model.decision_head.parameters(), lr=0.25)
+            model.decision_head(torch.ones(1, 128)).sum().backward()
+            optimizer.step()
+            exported = model.to_hf(loaded.processor.tokenizer)
+            assert exported is not None
+            exported.save_pretrained(tmp_path / "updated")
+            restored = SocialJev.from_pretrained(tmp_path / "updated", trust_remote_code=True)
+            actual = restored.engine.model.decision_head.projection.weight.float()
+            torch.testing.assert_close(actual, torch.full_like(actual, -0.125))
     finally:
         loaded.stop()
         if manager is not None:
@@ -644,3 +682,73 @@ def test_training_logs_metrics_and_plain_text(tmp_path, caplog):
     assert output.file_handler not in logging.getLogger().handlers
     assert output.metrics_file.closed
     downstream.close.assert_called_once()
+
+
+def test_training_uses_only_the_requested_definition(checkpoint):
+    path = checkpoint / "config.json"
+    config = json.loads(path.read_text())
+    config["auto_map"] = {"AutoModel": "model.SocialJevModel"}
+    config["decision_head"] = {
+        "type": "custom",
+        "class_name": "Old",
+        "definition": "raise AssertionError()",
+    }
+    path.write_text(json.dumps(config))
+    saved = TitanModel.Config(checkpoint=str(checkpoint), train_backbone=False)
+    with pytest.raises(ValueError, match="trust_remote_code"):
+        saved.build()
+    replacement = SocialJevSpec(checkpoint, decision_head=ReplacementHead).decision_head
+    fresh = replace(saved, decision_head=replacement)
+    model = fresh.build()
+    assert model.config.decision_head["class_name"] == "ReplacementHead"
+    assert "auto_map" not in model.config.to_dict()
+    assert not any(p.requires_grad for p in model.backbone.parameters())
+    model.config.save_pretrained(checkpoint)
+    restored = replace(saved, trust_remote_code=True).build()
+    assert type(restored.decision_head).__name__ == "ReplacementHead"
+    (checkpoint / ".metadata").touch()
+    with pytest.raises(ValueError, match="Cannot replace"):
+        fresh.build()
+
+
+def run_sharded_initialization(rank, checkpoint):
+    from torch.distributed.tensor import DTensor, Shard, distribute_tensor  # noqa: PLC0415
+
+    torch.set_num_threads(1)
+    torch.distributed.init_process_group(
+        "gloo", init_method=(checkpoint / "rendezvous").as_uri(), rank=rank, world_size=2
+    )
+    try:
+        mesh = torch.distributed.init_device_mesh("cpu", (2,))
+        spec = SocialJevSpec(checkpoint, decision_head=RandomHead)
+        with torch.device("meta"):
+            model = TitanModel.Config(
+                checkpoint=str(checkpoint), train_backbone=False, decision_head=spec.decision_head
+            ).build()
+        model.to_empty(device="cpu")
+        projection = model.decision_head.projection
+        projection.weight = torch.nn.Parameter(
+            distribute_tensor(projection.weight.detach(), mesh, [Shard(0)])
+        )
+        torch.manual_seed(55 + rank)
+        model.init_weights()
+        torch.manual_seed(55)
+        expected = RandomHead(128).projection
+        assert isinstance(projection.weight, DTensor)
+        torch.testing.assert_close(projection.weight.full_tensor(), expected.weight)
+        torch.testing.assert_close(projection.bias, expected.bias)
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+class RandomHead(torch.nn.Module):
+    def __init__(self, hidden_size):
+        super().__init__()
+        self.projection = torch.nn.Linear(hidden_size, 8)
+
+    def forward(self, hidden):
+        return self.projection(hidden).sum(-1)
+
+
+def test_replacement_initialization_broadcasts_rank_zero_weights(checkpoint):
+    torch.multiprocessing.spawn(run_sharded_initialization, args=(checkpoint,), nprocs=2)
