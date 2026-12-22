@@ -250,16 +250,17 @@ def test_local_state_pooling_transport(monkeypatch):
             ]
             yield SimpleNamespace(finished=True, outputs=SimpleNamespace(data=torch.tensor(scores)))
 
-    engine = offline.VllmEngine.__new__(offline.VllmEngine)
+    engine = offline.OfflineVLLM.__new__(offline.OfflineVLLM)
     engine.request_ids = count()
-    engine.engine = Engine()
+    engine.llm = Engine()
     engine.splitting_strategy = "state"
     engine.pooling_params = SimpleNamespace(task="embed")
     prompts = [
         TokenizedSample([1, 2, 3, 4], [0, 1, 2, 3], ["state", "query", "option", "option"])
     ] * 2
     engine.attention_backend = "flex"
-    assert asyncio.run(engine.submit_prompts(prompts)) == [3, 4, 3, 4]
+    requests = next(engine.prepare_requests(prompts))
+    assert [asyncio.run(engine.submit(request)) for request, _, _ in requests] == [[3, 4], [3, 4]]
     assert submitted_params[0] is not submitted_params[1]
     assert not hasattr(engine.pooling_params, "extra_kwargs")
 
@@ -380,7 +381,7 @@ def test_scheduled_states_preserve_masks_positions_and_raw_scores(checkpoint, st
 
         assert [len(row) for row in scores] == [2, 5, 64]
         flat = torch.cat(scores).tolist()
-        assert flat == pytest.approx(baseline.engine.process(candidates), abs=1e-5)
+        assert flat == pytest.approx(list(baseline.engine.process(candidates)), abs=1e-5)
         if replacement == "A":
             original = flat
         else:
@@ -560,12 +561,15 @@ def test_unavailable_attention_fails_before_loading(monkeypatch, backend):
 
 @pytest.mark.parametrize("serve", [False, True])
 def test_engine_receives_resolved_settings(monkeypatch, checkpoint, serve):
-    engine = Mock()
-    monkeypatch.setitem(sys.modules, "social_jev.vllm.offline", SimpleNamespace(VllmEngine=engine))
-    monkeypatch.setattr("social_jev.vllm.server.Server", engine)
+    engine = Mock(submission_settings=("MAX_OUTSTANDING_PROMPTS", "RESULT_BUFFER_FACTOR"))
+    monkeypatch.setitem(sys.modules, "social_jev.vllm.offline", SimpleNamespace(OfflineVLLM=engine))
+    monkeypatch.setattr("social_jev.vllm.server.OnlineVLLM", engine)
     SocialJev.from_pretrained(checkpoint, backend="vllm", attention_backend="flex", serve=serve)
     settings = engine.call_args.kwargs
-    assert settings["attention_config"] == {"backend": "FLEX_ATTENTION"}
+    assert settings["splitting_strategy"] == "state"
+    assert settings["async_scheduling"] is True
+    assert settings["attention_config"] == {"backend": "CUSTOM"}
+    assert settings["hf_overrides"]["state_split_attention_backend"] == "flex"
     assert settings["runner"] == "pooling"
     assert settings["pooler_config"]["seq_pooling_type"] == "LAST"
 
@@ -670,10 +674,13 @@ def test_state_batch_invariance_fails_before_loading(monkeypatch, state_worker):
     config = Mock()
     monkeypatch.setattr("social_jev.model.SocialJevConfig.from_pretrained", config)
     with pytest.raises(ValueError, match="splitting_strategy='option'"):
-        SocialJev.from_pretrained("checkpoint", backend="vllm", splitting_strategy="state")
+        SocialJev.from_pretrained("checkpoint", backend="vllm")
     config.assert_not_called()
     assert (
-        engine_settings(attention_backend="flex")["attention_config"]["backend"] == "FLEX_ATTENTION"
+        engine_settings(splitting_strategy="option", attention_backend="flex")["attention_config"][
+            "backend"
+        ]
+        == "FLEX_ATTENTION"
     )
 
 
@@ -685,3 +692,11 @@ def test_state_split_backend_is_reserved(strategy):
             attention_backend="flex",
             hf_overrides={"state_split_attention_backend": "flex"},
         )
+
+
+@pytest.mark.parametrize("strategy", ["state", "option"])
+def test_async_scheduling_can_be_disabled(strategy):
+    settings = engine_settings(
+        splitting_strategy=strategy, attention_backend="flex", async_scheduling=False
+    )
+    assert settings["async_scheduling"] is False

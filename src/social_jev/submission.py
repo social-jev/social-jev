@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import threading
 from collections import deque
 from functools import partial
 from typing import NamedTuple
@@ -60,10 +61,13 @@ class SubmissionManager:
         self.capacity_changed = asyncio.Event()
         self.active_submissions: set[asyncio.Task] = set()
         self.stopping = False
+        self.shutdown_lock = threading.Lock()
 
     async def cancel_pending_submissions(self):
         """Cancel each call's producer and wait for its entire task group."""
-        self.stopping = True
+        # No caller can schedule another read or cleanup after shutdown starts.
+        with self.shutdown_lock:
+            self.stopping = True
         tasks = tuple(self.active_submissions)
         for task in tasks:
             task.cancel()
@@ -165,3 +169,45 @@ class SubmissionManager:
             results.extend(completed.result())
             available_result_slots.release()
         return results
+
+    def next_response(self, loop, responses):
+        async def receive():
+            return await anext(responses, None)
+
+        with self.shutdown_lock:
+            if self.stopping:
+                message = "Inference has stopped"
+                raise RuntimeError(message)
+            return asyncio.run_coroutine_threadsafe(receive(), loop)
+
+    def close_responses(self, loop, responses):
+        async def close():
+            # Cancellation also closes a receive already running on the owning loop.
+            if not responses.ag_running:
+                await responses.aclose()
+
+        with self.shutdown_lock:
+            if self.stopping:
+                return None
+            return asyncio.run_coroutine_threadsafe(close(), loop)
+
+    def results(self, loop, responses):
+        """One transfer between threads carries all consecutive available results."""
+        try:
+            while (batch := self.next_response(loop, responses).result()) is not None:
+                yield from batch
+        finally:
+            cleanup = self.close_responses(loop, responses)
+            if cleanup is not None:
+                cleanup.result()
+
+    async def async_batches(self, loop, responses):
+        try:
+            while (
+                batch := await asyncio.wrap_future(self.next_response(loop, responses))
+            ) is not None:
+                yield batch
+        finally:
+            cleanup = self.close_responses(loop, responses)
+            if cleanup is not None:
+                await asyncio.wrap_future(cleanup)
