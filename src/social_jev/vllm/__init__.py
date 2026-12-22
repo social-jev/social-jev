@@ -40,7 +40,7 @@ def config_dict(config):
     return asdict(config) if is_dataclass(config) else dict(config or {})
 
 
-def engine_settings(*, splitting_strategy="option", attention_backend="auto", **kwargs) -> dict:
+def engine_settings(*, splitting_strategy="state", attention_backend="auto", **kwargs) -> dict:
     """Combine caller settings with the required classification integration."""
     state_split = splitting_strategy == "state"
     if state_split and int(os.getenv("VLLM_BATCH_INVARIANT", "0")):
@@ -59,6 +59,7 @@ def engine_settings(*, splitting_strategy="option", attention_backend="auto", **
         raise ValueError(message)
     attention_backend = resolve_attention_backend(attention_backend)
     settings = dict(kwargs)
+    settings.setdefault("async_scheduling", True)
     settings["splitting_strategy"] = splitting_strategy
     settings["hf_overrides"] = {
         **hf_overrides,

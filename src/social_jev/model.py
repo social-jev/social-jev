@@ -260,7 +260,7 @@ class SocialJev:
         *,
         backend=None,
         serve=False,
-        splitting_strategy="option",
+        splitting_strategy=None,
         attention_backend="auto",
         **kwargs,
     ):
@@ -272,10 +272,9 @@ class SocialJev:
                 Transformers.
             serve: Launch a managed vLLM HTTP server. Requires backend="vllm".
                 Otherwise, inference runs through the local backend.
-            splitting_strategy: With "option" (default), vLLM receives one prompt per
-                option. With "state", it processes all queries and options for a state
-                together. State splitting may improve throughput for states with
-                multiple queries or queries with many options.
+            splitting_strategy: vLLM defaults to "state", processing all queries
+                and options for each state together. With "option", each option
+                gets its own prompt. Transformers supports only "option".
             attention_backend: With "auto" (default), vLLM uses the first available
                 backend in the order FA4, FA3, FlexAttention. Explicitly requesting
                 an unavailable backend raises an exception.
@@ -309,6 +308,8 @@ class SocialJev:
         if backend not in {"transformers", "vllm"} or (serve and backend != "vllm"):
             message = "Choose transformers offline, vllm offline, or vllm with serve=True"
             raise ValueError(message)
+        default_strategy = "state" if backend == "vllm" else "option"
+        splitting_strategy = default_strategy if splitting_strategy is None else splitting_strategy
         if splitting_strategy not in ("option", "state"):
             message = f"Unsupported splitting_strategy {splitting_strategy!r}"
             raise ValueError(message)

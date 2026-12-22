@@ -90,7 +90,9 @@ def test_local_queries_share_engine_and_keep_results_with_their_call(  # noqa: C
     )
     # Import this adapter against the substituted optional dependency for this test only.
     monkeypatch.delitem(sys.modules, "social_jev.vllm.offline", raising=False)
-    model = SocialJev.from_pretrained(checkpoint, backend="vllm", tensor_parallel_size=2)
+    model = SocialJev.from_pretrained(
+        checkpoint, backend="vllm", splitting_strategy="option", tensor_parallel_size=2
+    )
 
     async def concurrent():
         assert [result async for result in model.aquery(iter(items), streaming=True)] == expected[

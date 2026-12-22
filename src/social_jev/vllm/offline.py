@@ -29,7 +29,7 @@ class OfflineVLLM(VLLMEngine):
         >>> engine.stop()  # doctest: +SKIP
     """
 
-    def __init__(self, model, *, splitting_strategy="option", submissions=None, **settings):
+    def __init__(self, model, *, splitting_strategy="state", submissions=None, **settings):
         super().__init__(
             splitting_strategy,
             submissions or SubmissionManager.from_environment(self.submission_settings),
