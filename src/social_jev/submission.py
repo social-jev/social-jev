@@ -58,6 +58,16 @@ class SubmissionManager:
         self.outstanding_prompts = 0
         self.outstanding_tokens = 0
         self.capacity_changed = asyncio.Event()
+        self.active_submissions: set[asyncio.Task] = set()
+        self.stopping = False
+
+    async def cancel_pending_submissions(self):
+        """Cancel each call's producer and wait for its entire task group."""
+        self.stopping = True
+        tasks = tuple(self.active_submissions)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     async def acquire_submission_capacity(self, prompt_count: int, token_count: int):
         # One oversized prompt can run alone.
@@ -84,6 +94,15 @@ class SubmissionManager:
         # TaskGroup ignores a cancelled child, but its missing result invalidates this call.
         if completed.cancelled() and not submission_task.cancelling():
             submission_task.cancel()
+
+    def start_submission_task(self, submit_requests):
+        if self.stopping:
+            message = "Inference has stopped"
+            raise RuntimeError(message)
+        submission_task = asyncio.create_task(submit_requests())
+        self.active_submissions.add(submission_task)
+        submission_task.add_done_callback(self.active_submissions.discard)
+        return submission_task
 
     async def ordered_results(self, prepared_requests, submit):
         """Each preparation step can supply several independently submitted requests."""
@@ -114,7 +133,7 @@ class SubmissionManager:
                         submitted_requests.append(submission)
                         submission_available.set()
 
-        submission_task = asyncio.create_task(submit_requests())
+        submission_task = self.start_submission_task(submit_requests)
         submission_task.add_done_callback(lambda _: submission_available.set())
         try:
             while submitted_requests or not submission_task.done():

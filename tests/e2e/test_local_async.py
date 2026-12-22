@@ -147,3 +147,38 @@ def test_preparing_prompts_together_does_not_tie_their_completion(monkeypatch, f
         assert submissions.outstanding_tokens == 0
 
     asyncio.run(run())
+
+
+def test_shutdown_cancels_concurrent_calls_and_rejects_new_work():
+    from social_jev.submission import Submission, SubmissionManager  # noqa: PLC0415
+
+    async def run():
+        manager = SubmissionManager(max_outstanding_prompts=2, result_buffer_factor=2)
+        both_running = asyncio.Event()
+        active = set()
+
+        async def submit(prompt):
+            active.add(prompt)
+            if len(active) == 2:
+                both_running.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                active.remove(prompt)
+
+        def results(prompt):
+            return manager.ordered_results(iter([[Submission(prompt, 1, 4)]]), submit)
+
+        calls = [asyncio.create_task(anext(results(prompt))) for prompt in range(2)]
+        async with asyncio.timeout(5):
+            await both_running.wait()
+            await manager.cancel_pending_submissions()
+            assert not active
+            assert manager.outstanding_tokens == 0
+            for call in calls:
+                with pytest.raises(asyncio.CancelledError):
+                    await call
+            with pytest.raises(RuntimeError, match="stopped"):
+                await anext(results(3))
+
+    asyncio.run(run())
