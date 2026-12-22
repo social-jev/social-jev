@@ -136,7 +136,9 @@ def test_async_requests_keep_loop_responsive_and_stop_owned_server(  # noqa: C90
         assert command[command.index("--tensor-parallel-size") + 1] == "4"
         assert command[command.index("--pipeline-parallel-size") + 1] == "2"
         assert model.engine.url == f"http://127.0.0.1:{port}"
-        assert ("--host" in command) is explicit_address
+        assert command[command.index("--host") + 1] == (
+            "0.0.0.0" if explicit_address else "127.0.0.1"
+        )
         assert ("--port" in command) is explicit_address
         assert command[command.index("--served-model-name") + 1] == "social-jev"
         assert ("--gpu-memory-utilization" in command) is explicit_address

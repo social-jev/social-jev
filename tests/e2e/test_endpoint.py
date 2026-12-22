@@ -13,6 +13,7 @@ import cloudpickle
 import pytest
 import uvicorn
 from fastapi import FastAPI
+from fastapi import Request as HttpRequest
 from fastapi.responses import RedirectResponse
 from fastapi.testclient import TestClient
 
@@ -33,7 +34,7 @@ from social_jev.integrations.utils import (
 @pytest.fixture
 def serve_locally(monkeypatch):
     """Only the destination changes. The client sends real HTTP to the local app."""
-    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,endpoint.test")
     session = aiohttp.ClientSession
     servers = []
 
@@ -503,3 +504,32 @@ def test_async_remote_stream_resumes_after_break_and_cleanup_survives_stop(remot
     assert events == ["cancel", "stop"]
     assert model.engine.submissions.outstanding_requests == 0
     assert not model.engine.submissions.thread.is_alive()
+
+
+def test_remote_proxy_settings_do_not_enable_destination_credentials(
+    monkeypatch, tmp_path, serve_locally
+):
+    credentials = tmp_path / ".netrc"
+    credentials.write_text("default login dummy password dummy\n")
+    credentials.chmod(0o600)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("NETRC", str(credentials))
+    monkeypatch.setenv("https_proxy", "http://proxy.invalid:1234")
+    external = HttpClient("https://outside.test", use_environment_proxy=True)
+    assert external.proxy == "http://proxy.invalid:1234"
+    app = FastAPI()
+    received = []
+
+    @app.get("/ready")
+    async def ready(request: HttpRequest):
+        received.append((request.headers.get("authorization"), request.headers.get("x-api-key")))
+        return {"ready": True}
+
+    serve_locally(app)
+    client = RemoteInferenceClient("https://endpoint.test", "test")
+    try:
+        assert client.client.proxy is None
+        client.wait_until_ready(timeout=5)
+        assert received == [(None, "test")]
+    finally:
+        client.close()

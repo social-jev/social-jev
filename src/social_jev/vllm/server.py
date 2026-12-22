@@ -88,6 +88,7 @@ class OnlineVLLM(VLLMEngine):
         if self.splitting_strategy == "state":
             settings["io_processor_plugin"] = "social_jev"
         settings["served_model_name"] = "social-jev"
+        settings.setdefault("host", "127.0.0.1")
         arguments = [str(model), *cli_arguments(settings)]
         parsed = make_arg_parser(FlexibleArgumentParser()).parse_args(arguments)
         host = parsed.host
