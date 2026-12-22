@@ -6,37 +6,54 @@ import asyncio
 import os
 from collections import deque
 from functools import partial
+from typing import NamedTuple
+
+SUBMISSION_DEFAULTS = {
+    "MAX_OUTSTANDING_PROMPTS": 2048,
+    "MAX_OUTSTANDING_TOKENS": 2**21,
+    "RESULT_BUFFER_FACTOR": 2,
+    "HTTP_BATCH_SIZE": 64,
+    "HTTP_CONCURRENCY": 32,
+}
 
 
-class SubmissionQueue:
+class Submission[T](NamedTuple):
+    payload: T
+    prompt_count: int
+    token_count: int
+
+
+class SubmissionManager:
     """Calls share capacity. Each call retains its own result order."""
 
-    def __init__(self, *, http: bool):
-        defaults = {
-            "MAX_OUTSTANDING_PROMPTS": 2048,
-            "MAX_OUTSTANDING_TOKENS": 2**21,
-        }
-        if http:
-            defaults.update(HTTP_BATCH_SIZE=64, HTTP_CONCURRENCY=32)
-
+    @classmethod
+    def from_environment(cls, settings):
         limits = {}
-        for setting, default in defaults.items():
+        for setting in settings:
             name = f"SOCIAL_JEV_{setting}"
-            value = os.getenv(name, str(default))
+            value = os.getenv(name, str(SUBMISSION_DEFAULTS[setting]))
             if not value.isdecimal() or int(value) <= 0:
                 message = f"Set {name} to a positive integer. Got {value!r}."
                 raise ValueError(message)
-            limits[setting] = int(value)
+            limits[setting.lower()] = int(value)
+        return cls(**limits)
 
-        self.max_outstanding_prompts = limits["MAX_OUTSTANDING_PROMPTS"]
-        self.max_outstanding_tokens = limits["MAX_OUTSTANDING_TOKENS"]
-        self.prompts_per_request = min(
-            limits.get("HTTP_BATCH_SIZE", 1), self.max_outstanding_prompts
-        )
+    def __init__(
+        self,
+        *,
+        max_outstanding_prompts: int,
+        result_buffer_factor: int,
+        max_outstanding_tokens: int | None = None,
+        http_batch_size: int = 1,
+        http_concurrency: int | None = None,
+    ):
+        self.max_outstanding_prompts = max_outstanding_prompts
+        self.max_outstanding_tokens = max_outstanding_tokens
+        self.prompts_per_request = min(http_batch_size, max_outstanding_prompts)
         self.max_concurrent_requests = min(
-            limits.get("HTTP_CONCURRENCY", self.max_outstanding_prompts),
-            self.max_outstanding_prompts,
+            http_concurrency or max_outstanding_prompts, max_outstanding_prompts
         )
+        self.max_undelivered_submissions = result_buffer_factor * self.max_concurrent_requests
         self.outstanding_requests = 0
         self.outstanding_prompts = 0
         self.outstanding_tokens = 0
@@ -48,7 +65,8 @@ class SubmissionQueue:
             self.outstanding_requests >= self.max_concurrent_requests
             or self.outstanding_prompts + prompt_count > self.max_outstanding_prompts
             or (
-                self.outstanding_tokens
+                self.max_outstanding_tokens is not None
+                and self.outstanding_tokens
                 and self.outstanding_tokens + token_count > self.max_outstanding_tokens
             )
         ):
@@ -71,21 +89,25 @@ class SubmissionQueue:
         """Each preparation step can supply several independently submitted requests."""
         submitted_requests = deque()
         submission_available = asyncio.Event()
-        # One additional window of results can wait behind a slow first request.
-        available_result_slots = asyncio.Semaphore(2 * self.max_concurrent_requests)
+        # Bound retained results when an earlier request or the consumer is slow.
+        available_result_slots = asyncio.Semaphore(self.max_undelivered_submissions)
 
         async def submit_requests():
             async with asyncio.TaskGroup() as group:
                 while batch := await asyncio.to_thread(lambda: next(prepared_requests, None)):
-                    for request, prompt_count, token_count in batch:
+                    for request in batch:
                         await available_result_slots.acquire()
-                        await self.acquire_submission_capacity(prompt_count, token_count)
-                        submission = group.create_task(submit(request))
+                        await self.acquire_submission_capacity(
+                            request.prompt_count, request.token_count
+                        )
+                        submission = group.create_task(submit(request.payload))
+                        # Waiting for ordered delivery to free capacity would let one
+                        # slow request block new work even after other requests finish.
                         submission.add_done_callback(
                             partial(
                                 self.release_submission_capacity,
-                                prompt_count,
-                                token_count,
+                                request.prompt_count,
+                                request.token_count,
                                 submission_task,
                             )
                         )
