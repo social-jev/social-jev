@@ -342,6 +342,7 @@ class SocialJev:
             kwargs["submissions"] = SubmissionManager.from_environment(
                 engine_class.submission_settings
             )
+        tokenization_batch_size = Processor.tokenization_batch_size_from_environment()
         if isinstance(model, Path):
             model = model.expanduser().resolve()
         else:
@@ -364,7 +365,9 @@ class SocialJev:
             tokenizer = AutoTokenizer.from_pretrained(model, revision=kwargs.get("revision"))
             engine = engine_class(model, **kwargs)
         processor = Processor(
-            cast("PreTrainedTokenizerBase", tokenizer), splitting_strategy=splitting_strategy
+            cast("PreTrainedTokenizerBase", tokenizer),
+            tokenization_batch_size=tokenization_batch_size,
+            splitting_strategy=splitting_strategy,
         )
         return cls(processor, engine)
 

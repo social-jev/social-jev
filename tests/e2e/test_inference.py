@@ -76,6 +76,17 @@ def test_candidates_are_isolated_and_processor_is_reentrant(checkpoint):
     model.stop()
 
 
+def test_tokenization_refill_reads_only_the_configured_requests(checkpoint, monkeypatch):
+    monkeypatch.setenv("SOCIAL_JEV_TOKENIZATION_BATCH_SIZE", "1")
+    model = SocialJev.from_pretrained(checkpoint)
+    source = iter(requests())
+    first, second = requests()
+    encoded = model.processor.encode(source)
+    assert next(encoded.inputs).ids == next(model.processor.encode(first).inputs).ids
+    assert next(source) == second
+    model.stop()
+
+
 def test_decode_consumes_only_the_current_requests_scores(checkpoint):
     processor = Processor(PreTrainedTokenizerFast.from_pretrained(checkpoint))
     encoded = processor.encode(requests())

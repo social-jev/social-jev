@@ -330,7 +330,7 @@ def test_http_batches_refill_before_the_first_response(monkeypatch, strategy):
 @pytest.mark.parametrize(
     ("setting", "value"),
     [
-        ("HTTP_BATCH_SIZE", "0"),
+        ("SUBMISSION_BATCH_SIZE", "0"),
         ("HTTP_CONCURRENCY", "-1"),
         ("MAX_OUTSTANDING_TOKENS", "invalid"),
         ("MAX_OUTSTANDING_PROMPTS", "0"),
@@ -345,7 +345,7 @@ def test_invalid_http_limits_fail_before_server_startup(monkeypatch, setting, va
 
 
 def test_http_batches_preserve_whole_prompts(monkeypatch):
-    monkeypatch.setenv("SOCIAL_JEV_HTTP_BATCH_SIZE", "2")
+    monkeypatch.setenv("SOCIAL_JEV_SUBMISSION_BATCH_SIZE", "2")
     monkeypatch.setenv("SOCIAL_JEV_MAX_OUTSTANDING_TOKENS", "12")
     client = submission_server()
     inputs = [prompt_with_length(i, length) for i, length in enumerate([4, 4, 4, 9, 13, 5, 7])]
@@ -417,7 +417,7 @@ def test_http_capacity_released_after_interruption(monkeypatch, cancel):
 
 
 def test_cancelled_submission_stops_only_its_own_call(monkeypatch):
-    monkeypatch.setenv("SOCIAL_JEV_HTTP_BATCH_SIZE", "1")
+    monkeypatch.setenv("SOCIAL_JEV_SUBMISSION_BATCH_SIZE", "1")
     monkeypatch.setenv("SOCIAL_JEV_HTTP_CONCURRENCY", "3")
     engine = submission_server()
     other_call_started = asyncio.Event()
@@ -478,7 +478,7 @@ def test_partial_posts_share_the_prompt_budget(monkeypatch):
 
 @pytest.mark.parametrize("strategy", ["option", "state"])
 def test_preparation_and_decoding_overlap_http(monkeypatch, strategy):  # noqa: C901 -- Coordinate both ends of one pipeline.
-    monkeypatch.setenv("SOCIAL_JEV_HTTP_BATCH_SIZE", "2")
+    monkeypatch.setenv("SOCIAL_JEV_SUBMISSION_BATCH_SIZE", "2")
     client = submission_server(strategy)
     first_post = threading.Event()
     allow_last_response = asyncio.Event()
@@ -520,7 +520,7 @@ def test_preparation_and_decoding_overlap_http(monkeypatch, strategy):  # noqa: 
 
 @pytest.mark.parametrize("strategy", ["state", "option"])
 def test_streaming_from_one_shot_inputs(checkpoint, monkeypatch, strategy):
-    monkeypatch.setenv("SOCIAL_JEV_HTTP_BATCH_SIZE", "3")
+    monkeypatch.setenv("SOCIAL_JEV_SUBMISSION_BATCH_SIZE", "3")
     monkeypatch.setenv("SOCIAL_JEV_HTTP_CONCURRENCY", "2")
     client = submission_server(strategy)
     client.submissions.start()
@@ -593,7 +593,7 @@ def test_cancel_stream_releases_http_capacity(checkpoint, monkeypatch):
 
 
 def test_online_shutdown_drains_pending_submissions_before_closing_http(monkeypatch):
-    monkeypatch.setenv("SOCIAL_JEV_HTTP_BATCH_SIZE", "1")
+    monkeypatch.setenv("SOCIAL_JEV_SUBMISSION_BATCH_SIZE", "1")
     client = submission_server()
     client.submissions.start()
     client.server_process = SimpleNamespace(poll=lambda: 0)

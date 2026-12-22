@@ -155,7 +155,7 @@ class RemoteInferenceClient:
     submission_settings = (
         "MAX_OUTSTANDING_PROMPTS",
         "RESULT_BUFFER_FACTOR",
-        "HTTP_BATCH_SIZE",
+        "SUBMISSION_BATCH_SIZE",
         "HTTP_CONCURRENCY",
     )
 

@@ -16,6 +16,7 @@ class VLLMEngine(ABC):
     """Preparation can run ahead while completed scores return in input order."""
 
     submission_settings = (
+        "SUBMISSION_BATCH_SIZE",
         "MAX_OUTSTANDING_PROMPTS",
         "MAX_OUTSTANDING_TOKENS",
         "RESULT_BUFFER_FACTOR",

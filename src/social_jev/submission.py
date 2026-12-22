@@ -25,7 +25,7 @@ class SubmissionManager:
         max_outstanding_prompts: int = 2048
         max_outstanding_tokens: int | None = 2**21
         result_buffer_factor: int = 2
-        http_batch_size: int = 64
+        submission_batch_size: int = 64
         http_concurrency: int | None = 32
 
         def __post_init__(self):
@@ -58,7 +58,9 @@ class SubmissionManager:
 
     def __init__(self, config: SubmissionManager.Config):
         self.config = config
-        self.prompts_per_request = min(config.http_batch_size, config.max_outstanding_prompts)
+        self.submission_batch_size = min(
+            config.submission_batch_size, config.max_outstanding_prompts
+        )
         self.max_concurrent_requests = min(
             config.http_concurrency or config.max_outstanding_prompts,
             config.max_outstanding_prompts,
@@ -73,6 +75,26 @@ class SubmissionManager:
         self.active_submissions: set[asyncio.Task] = set()
         self.stopping = False
         self.shutdown_lock = threading.Lock()
+
+    def batches(self, inputs, *, tokenized: bool):
+        """Bound each preparation step before allocating layouts or HTTP bodies."""
+        batch = []
+        token_count = 0
+        token_limit = self.config.max_outstanding_tokens
+        for prompt in inputs:
+            prompt_tokens = len(prompt) if tokenized else 0
+            if batch and token_limit is not None and token_count + prompt_tokens > token_limit:
+                yield batch, token_count
+                batch = []
+                token_count = 0
+            batch.append(prompt)
+            token_count += prompt_tokens
+            if len(batch) == self.submission_batch_size:
+                yield batch, token_count
+                batch = []
+                token_count = 0
+        if batch:
+            yield batch, token_count
 
     def start(self):
         self.loop = asyncio.new_event_loop()

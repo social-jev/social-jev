@@ -1,7 +1,7 @@
 """Offline vLLM pooling for the fixed scalar classification method."""
 
 import asyncio
-from itertools import batched, count
+from itertools import count
 from typing import override
 
 from vllm import (  # ty: ignore[unresolved-import] -- Optional Linux GPU dependency.
@@ -54,7 +54,7 @@ class OfflineVLLM(VLLMEngine):
     @override
     def prepare_requests(self, prompts):
         """Tokenization and layout construction run outside the vLLM event loop."""
-        for batch in batched(prompts, 64):
+        for batch, _ in self.submissions.batches(prompts, tokenized=True):
             yield [
                 Submission(
                     payload=(prompt.ids, self.parameters(prompt)),

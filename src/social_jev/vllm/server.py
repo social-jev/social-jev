@@ -67,7 +67,7 @@ class OnlineVLLM(VLLMEngine):
         >>> server.stop()  # doctest: +SKIP
     """
 
-    submission_settings = (*VLLMEngine.submission_settings, "HTTP_BATCH_SIZE", "HTTP_CONCURRENCY")
+    submission_settings = (*VLLMEngine.submission_settings, "HTTP_CONCURRENCY")
 
     def __init__(self, model, *, splitting_strategy="state", submissions=None, **settings):
         super().__init__(

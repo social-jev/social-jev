@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import warnings
 from abc import ABC, abstractmethod
 from collections import OrderedDict, deque
@@ -676,10 +677,20 @@ class Processor:
         tokenizer: PreTrainedTokenizerBase,
         *,
         splitting_strategy: Literal["option", "state"] = "option",
+        tokenization_batch_size: int = 64,
     ):
         """Store immutable preparation settings; each encode builds its own chain."""
         self.tokenizer = tokenizer
         self.splitting_strategy = splitting_strategy
+        self.tokenization_batch_size = tokenization_batch_size
+
+    @staticmethod
+    def tokenization_batch_size_from_environment() -> int:
+        value = os.getenv("SOCIAL_JEV_TOKENIZATION_BATCH_SIZE", "64")
+        if not value.isdecimal() or int(value) < 1:
+            message = "Set SOCIAL_JEV_TOKENIZATION_BATCH_SIZE to a positive integer."
+            raise ValueError(message)
+        return int(value)
 
     @staticmethod
     def template() -> str:
@@ -698,7 +709,9 @@ class Processor:
                 yield request
 
         formatted = FormatStep(requests if isinstance(requests, list) else record_requests())
-        tokenized = TokenizeStep(formatted, self.tokenizer, batch_size=64, cache_messages=True)
+        tokenized = TokenizeStep(
+            formatted, self.tokenizer, batch_size=self.tokenization_batch_size, cache_messages=True
+        )
         split = SplitStep(tokenized, split_on=self.splitting_strategy)
         return Encoded(
             iter(split.next, None), requests if isinstance(requests, list) else pending_requests

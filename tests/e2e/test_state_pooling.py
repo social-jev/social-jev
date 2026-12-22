@@ -251,6 +251,8 @@ def test_local_state_pooling_transport(monkeypatch):
             yield SimpleNamespace(finished=True, outputs=SimpleNamespace(data=torch.tensor(scores)))
 
     engine = offline.OfflineVLLM.__new__(offline.OfflineVLLM)
+    monkeypatch.setenv("SOCIAL_JEV_MAX_OUTSTANDING_PROMPTS", "2")
+    engine.submissions = offline.SubmissionManager.from_environment(engine.submission_settings)
     engine.request_ids = count()
     engine.llm = Engine()
     engine.splitting_strategy = "state"
@@ -259,7 +261,10 @@ def test_local_state_pooling_transport(monkeypatch):
         TokenizedSample([1, 2, 3, 4], [0, 1, 2, 3], ["state", "query", "option", "option"])
     ] * 2
     engine.attention_backend = "flex"
-    requests = next(engine.prepare_requests(prompts))
+    batches = engine.prepare_requests(prompts * 2)
+    requests = next(batches)
+    assert len(requests) == 2
+    assert len(next(batches)) == 2
     assert [asyncio.run(engine.submit(request)) for request, _, _ in requests] == [[3, 4], [3, 4]]
     assert submitted_params[0] is not submitted_params[1]
     assert not hasattr(engine.pooling_params, "extra_kwargs")

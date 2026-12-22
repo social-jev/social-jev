@@ -9,25 +9,7 @@ from .submission import Submission
 
 def http_batches(inputs, submissions, *, tokenized: bool):
     """Both endpoints accept complete inputs. Only /pooling knows the token count."""
-    batch = []
-    token_count = 0
-    for prompt in inputs:
-        prompt_tokens = len(prompt) if tokenized else 0
-        if (
-            batch
-            and tokenized
-            and token_count + prompt_tokens > submissions.config.max_outstanding_tokens
-        ):
-            yield [Submission(payload=batch, prompt_count=len(batch), token_count=token_count)]
-            batch = []
-            token_count = 0
-        batch.append(prompt)
-        token_count += prompt_tokens
-        if len(batch) == submissions.prompts_per_request:
-            yield [Submission(payload=batch, prompt_count=len(batch), token_count=token_count)]
-            batch = []
-            token_count = 0
-    if batch:
+    for batch, token_count in submissions.batches(inputs, tokenized=tokenized):
         yield [Submission(payload=batch, prompt_count=len(batch), token_count=token_count)]
 
 
