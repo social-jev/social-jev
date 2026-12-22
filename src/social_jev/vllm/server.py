@@ -104,7 +104,7 @@ class OnlineVLLM(VLLMEngine):
             *arguments,
         ]
         self.server_process = subprocess.Popen(command, start_new_session=True)
-        self.start_event_loop()
+        self.submissions.start()
         self.client = HttpClient(self.url)
         try:
             self.wait_ready()
@@ -121,7 +121,7 @@ class OnlineVLLM(VLLMEngine):
             try:
                 asyncio.run_coroutine_threadsafe(
                     self.client.request("GET", "health", timeout=1, expected_status=HTTPStatus.OK),
-                    self.loop,
+                    self.submissions.loop,
                 ).result()
             except (aiohttp.ClientError, TimeoutError):
                 time.sleep(0.1)
@@ -168,19 +168,10 @@ class OnlineVLLM(VLLMEngine):
         entries = sorted(orjson.loads(response)["data"], key=lambda entry: entry["index"])
         return [entry["data"][0] for entry in entries]
 
-    async def shutdown(self):
-        await self.submissions.cancel_pending_submissions()
-        await self.client.close()
-
     @override
     def stop(self):
-        """Close connections and stop only the owned server and workers."""
         try:
-            if self.loop.is_running():
-                try:
-                    asyncio.run_coroutine_threadsafe(self.shutdown(), self.loop).result()
-                finally:
-                    self.stop_event_loop()
+            self.submissions.close(self.client.close)
         finally:
             if self.server_process.poll() is None:
                 os.killpg(self.server_process.pid, signal.SIGTERM)

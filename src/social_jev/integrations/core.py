@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import inspect
 import os
-import threading
 from abc import ABC, abstractmethod
 from contextlib import ExitStack, aclosing, asynccontextmanager
 from functools import wraps
@@ -171,33 +170,22 @@ class RemoteInferenceClient:
         self.shutdown_requested = False
         # As with the vLLM client, one loop owns reusable HTTP connections even
         # when query() and aquery() are called from different caller loops.
-        self.loop = asyncio.new_event_loop()
-        self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
-        self.thread.start()
+        self.submissions.start()
 
     async def submit_requests(self, requests):
         body = orjson.dumps(REQUEST_LIST.dump_python(requests))
         response = await self.client.request("POST", "query", body=body)
         return QUERY_RESULTS.validate_json(response)
 
-    async def ordered_predictions(self, requests):
+    def ordered_predictions(self, requests):
         batches = http_batches(requests, self.submissions, tokenized=False)
-        responses = self.submissions.ordered_results(batches, self.submit_requests)
-        try:
-            async with aclosing(responses):
-                async for predictions in responses:
-                    yield predictions
-        except ExceptionGroup as errors:
-            # A single failed POST retains its original HTTP exception.
-            if len(errors.exceptions) == 1:
-                raise errors.exceptions[0] from None
-            raise
+        return self.submissions.ordered_results(batches, self.submit_requests)
 
     def query(self, requests):
-        return self.submissions.results(self.loop, self.ordered_predictions(requests))
+        return self.submissions.results(self.ordered_predictions(requests))
 
     async def aquery(self, requests):
-        responses = self.submissions.async_batches(self.loop, self.ordered_predictions(requests))
+        responses = self.submissions.async_batches(self.ordered_predictions(requests))
         async with aclosing(responses):
             async for predictions in responses:
                 for prediction in predictions:
@@ -208,7 +196,7 @@ class RemoteInferenceClient:
         while monotonic() < deadline:
             try:
                 response = asyncio.run_coroutine_threadsafe(
-                    self.client.request("GET", "ready", timeout=10), self.loop
+                    self.client.request("GET", "ready", timeout=10), self.submissions.loop
                 ).result()
             except aiohttp.ClientResponseError as error:
                 if error.status not in {502, 503, 504}:
@@ -224,19 +212,9 @@ class RemoteInferenceClient:
         message = f"Endpoint did not become ready: {self.endpoint}; check the provider logs"
         raise TimeoutError(message)
 
-    async def close_client(self):
-        await self.submissions.cancel_pending_submissions()
-        await self.client.close()
-
     def close(self) -> None:
         """Close local HTTP resources without stopping the remote deployment."""
-        if self.loop.is_running():
-            try:
-                asyncio.run_coroutine_threadsafe(self.close_client(), self.loop).result()
-            finally:
-                self.loop.call_soon_threadsafe(self.loop.stop)
-                self.thread.join()
-                self.loop.close()
+        self.submissions.close(self.client.close)
 
     async def request_shutdown(self):
         await self.submissions.cancel_pending_submissions()
@@ -251,7 +229,7 @@ class RemoteInferenceClient:
         """Request shutdown without claiming that the provider has finished stopping."""
         if self.shutdown_requested:
             return
-        asyncio.run_coroutine_threadsafe(self.request_shutdown(), self.loop).result()
+        asyncio.run_coroutine_threadsafe(self.request_shutdown(), self.submissions.loop).result()
         self.shutdown_requested = True
         self.close()
         print("Shutdown requested.", flush=True)

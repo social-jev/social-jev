@@ -473,7 +473,7 @@ def test_remote_stream_resumes_after_break_and_cleanup_survives_stop(remote_stre
     stream.close()
     assert events == ["cancel", "stop"]
     assert model.engine.submissions.outstanding_requests == 0
-    assert not model.engine.thread.is_alive()
+    assert not model.engine.submissions.thread.is_alive()
 
 
 def test_async_remote_stream_resumes_after_break_and_cleanup_survives_stop(remote_stream):
@@ -492,4 +492,4 @@ def test_async_remote_stream_resumes_after_break_and_cleanup_survives_stop(remot
     asyncio.run(consume())
     assert events == ["cancel", "stop"]
     assert model.engine.submissions.outstanding_requests == 0
-    assert not model.engine.thread.is_alive()
+    assert not model.engine.submissions.thread.is_alive()

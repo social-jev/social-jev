@@ -39,9 +39,11 @@ class OfflineVLLM(VLLMEngine):
         self.pooling_params = PoolingParams(task="embed")
         self.request_ids = count()
         self.llm = None
-        self.start_event_loop()
+        self.submissions.start()
         try:
-            asyncio.run_coroutine_threadsafe(self.start(model, settings), self.loop).result()
+            asyncio.run_coroutine_threadsafe(
+                self.start(model, settings), self.submissions.loop
+            ).result()
         except BaseException:
             self.stop()
             raise
@@ -82,18 +84,11 @@ class OfflineVLLM(VLLMEngine):
         assert output.finished
         return output.outputs.data.reshape(-1).tolist()
 
-    async def shutdown(self):
-        await self.submissions.cancel_pending_submissions()
+    async def release_model(self):
         if self.llm is not None:
             self.llm.shutdown()
             self.llm = None
-        await self.loop.shutdown_asyncgens()
 
     @override
     def stop(self):
-        """Stop the engine, release its workers, and close its event-loop thread."""
-        if self.loop.is_running():
-            try:
-                asyncio.run_coroutine_threadsafe(self.shutdown(), self.loop).result()
-            finally:
-                self.stop_event_loop()
+        self.submissions.close(self.release_model)

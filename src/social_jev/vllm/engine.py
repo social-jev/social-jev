@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
-import threading
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING
 
@@ -27,16 +25,6 @@ class VLLMEngine(ABC):
         self.splitting_strategy = splitting_strategy
         self.submissions = submissions
 
-    def start_event_loop(self):
-        self.loop = asyncio.new_event_loop()
-        self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
-        self.thread.start()
-
-    def stop_event_loop(self):
-        self.loop.call_soon_threadsafe(self.loop.stop)
-        self.thread.join()
-        self.loop.close()
-
     @abstractmethod
     def prepare_requests(self, prompts):
         """Each prepared request carries its prompt count and token count."""
@@ -53,7 +41,7 @@ class VLLMEngine(ABC):
         return self.submissions.ordered_results(self.prepare_requests(prompts), self.submit)
 
     def process(self, inputs: Iterable[TokenizedSample]) -> Iterator[float]:
-        return self.submissions.results(self.loop, self.process_prompts_in_order(inputs))
+        return self.submissions.results(self.process_prompts_in_order(inputs))
 
     def aprocess(self, inputs: Iterable[TokenizedSample]) -> AsyncGenerator[list[float]]:
-        return self.submissions.async_batches(self.loop, self.process_prompts_in_order(inputs))
+        return self.submissions.async_batches(self.process_prompts_in_order(inputs))

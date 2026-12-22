@@ -129,8 +129,8 @@ def test_local_queries_share_engine_and_keep_results_with_their_call(  # noqa: C
     finally:
         model.stop()
         monkeypatch.delitem(sys.modules, "social_jev.vllm.offline", raising=False)
-    assert not model.engine.thread.is_alive()
-    assert model.engine.loop.is_closed()
+    assert not model.engine.submissions.thread.is_alive()
+    assert model.engine.submissions.loop.is_closed()
 
 
 @pytest.mark.parametrize("factor", [2, 3])
@@ -169,7 +169,7 @@ def test_shutdown_cancels_concurrent_calls_and_rejects_new_work():
     from social_jev.submission import Submission, SubmissionManager  # noqa: PLC0415
 
     async def run():
-        manager = SubmissionManager(max_outstanding_prompts=2, result_buffer_factor=2)
+        manager = SubmissionManager(SubmissionManager.Config(max_outstanding_prompts=2))
         both_running = asyncio.Event()
         active = set()
 

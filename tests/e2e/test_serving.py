@@ -130,7 +130,7 @@ def test_async_requests_keep_loop_responsive_and_stop_owned_server(  # noqa: C90
         release.clear()
         asyncio.run(concurrent())
         assert model.engine.server_process.poll() is not None
-        assert not model.engine.thread.is_alive()
+        assert not model.engine.submissions.thread.is_alive()
         assert model.engine.client.session.closed
         command = commands[0]
         assert command[command.index("--tensor-parallel-size") + 1] == "4"
@@ -409,7 +409,7 @@ def test_http_capacity_released_after_interruption(monkeypatch, cancel):
             with pytest.raises(asyncio.CancelledError):
                 await task
         else:
-            with pytest.RaisesGroup(ConnectionError):
+            with pytest.raises(ConnectionError):
                 await task
         assert await submit_prompts(client, inputs) == [1]
 
@@ -508,7 +508,7 @@ def test_preparation_and_decoding_overlap_http(monkeypatch, strategy):  # noqa: 
         client.submit_options = client.submit_states = submit
         encoded = Encoded(prompts(), requests)
         async with asyncio.timeout(10):
-            client.loop = asyncio.get_running_loop()
+            client.submissions.loop = asyncio.get_running_loop()
             results = Processor.__new__(Processor).adecode(client.aprocess(encoded.inputs), encoded)
             first = await anext(results)
             assert first[0].choice == "B"
@@ -523,7 +523,7 @@ def test_streaming_from_one_shot_inputs(checkpoint, monkeypatch, strategy):
     monkeypatch.setenv("SOCIAL_JEV_HTTP_BATCH_SIZE", "3")
     monkeypatch.setenv("SOCIAL_JEV_HTTP_CONCURRENCY", "2")
     client = submission_server(strategy)
-    client.start_event_loop()
+    client.submissions.start()
     processor = SocialJev.from_pretrained(checkpoint).processor
     processor.splitting_strategy = strategy
     model = SocialJev(processor, client)
@@ -557,7 +557,7 @@ def test_streaming_from_one_shot_inputs(checkpoint, monkeypatch, strategy):
         consumed.clear()
         asyncio.run(run())
     finally:
-        client.stop_event_loop()
+        client.submissions.stop_event_loop()
 
 
 def test_cancel_stream_releases_http_capacity(checkpoint, monkeypatch):
@@ -577,7 +577,7 @@ def test_cancel_stream_releases_http_capacity(checkpoint, monkeypatch):
             submission_stopped.set()
 
     async def run():
-        client.loop = asyncio.get_running_loop()
+        client.submissions.loop = asyncio.get_running_loop()
         client.submit_options = submit
         async with asyncio.timeout(5):
             stream = model.aquery(request, streaming=True)
@@ -595,7 +595,7 @@ def test_cancel_stream_releases_http_capacity(checkpoint, monkeypatch):
 def test_online_shutdown_drains_pending_submissions_before_closing_http(monkeypatch):
     monkeypatch.setenv("SOCIAL_JEV_HTTP_BATCH_SIZE", "1")
     client = submission_server()
-    client.start_event_loop()
+    client.submissions.start()
     client.server_process = SimpleNamespace(poll=lambda: 0)
     second_started = asyncio.Event()
     events = []
@@ -621,7 +621,7 @@ def test_online_shutdown_drains_pending_submissions_before_closing_http(monkeypa
     finally:
         client.stop()
     assert events == ["cancel", "close"]
-    assert not client.thread.is_alive()
+    assert not client.submissions.thread.is_alive()
     assert client.submissions.outstanding_requests == 0
     with pytest.raises(RuntimeError, match="stopped"):
         next(scores)
