@@ -10,6 +10,8 @@ import torch
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from async_gepa import GEPAResult
 
 
@@ -37,6 +39,34 @@ type OptionMask = torch.Tensor
 
 type QueryLosses = torch.Tensor
 """One differentiable loss per query, shaped [queries]."""
+
+
+# --- Model specification -----------------------------------------------------
+
+
+class SocialJevSpec:
+    """Choose a pretrained backbone and an optional replacement decision head.
+
+    Args:
+        backbone: Hugging Face model ID or local model directory.
+        decision_head: Self-contained PyTorch module class accepting the backbone
+            hidden size. Its forward method maps a floating tensor of shape
+            (num_options, hidden_size) to one logit per option, shape (num_options,).
+            The class can use torch, nn and F. Omit it to keep the saved head.
+
+    Examples:
+        >>> spec = SocialJevSpec(backbone="org/model", decision_head=MyHead)  # doctest: +SKIP
+        >>> SocialJev.train(model=spec, config=config, trainset=data)  # doctest: +SKIP
+    """
+
+    def __init__(self, backbone: str | Path, decision_head: type[torch.nn.Module] | None = None):
+        from .model import DecisionHead  # noqa: PLC0415 -- model imports the shared types.
+
+        self.backbone = backbone
+        # Capture source before dispatch to a worker without the caller's Python file.
+        self.decision_head = (
+            DecisionHead.Config.from_class(decision_head) if decision_head is not None else None
+        )
 
 
 # --- Queries and requests ----------------------------------------------------

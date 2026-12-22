@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import os
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, cast
+from textwrap import dedent
+from typing import TYPE_CHECKING, ClassVar, Literal, cast
 
 import torch
 from torch import nn
@@ -17,12 +20,13 @@ from transformers import (
     Qwen3Config,
     Qwen3Model,
 )
+from transformers.dynamic_module_utils import resolve_trust_remote_code
 
 from .attention import AttentionMask, Positions
 from .data import InferenceBatch, Processor, TrainingBatch
 from .evaluation import evaluate
 from .metrics import accuracy
-from .types import OptimizationResult
+from .types import OptimizationResult, SocialJevSpec
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -62,10 +66,12 @@ def load_dcp_weights(source: Path, names: Iterable[str]) -> dict[str, torch.Tens
 
 
 class SocialJevConfig(PretrainedConfig):
-    """Describe the Qwen3 backbone used by SocialJev.
+    """Describe the backbone and decision head used by SocialJev.
 
     Args:
         backbone_config: Saved Qwen3 settings.
+        decision_head: Serialized decision head settings.
+        schema: Architecture format version. Unversioned models use the original linear head.
         **kwargs: Hugging Face checkpoint metadata.
 
     Examples:
@@ -79,13 +85,26 @@ class SocialJevConfig(PretrainedConfig):
     sub_configs: ClassVar = {"backbone_config": Qwen3Config}
     """Configuration types used by the nested backbone."""
 
-    def __init__(self, backbone_config=None, **kwargs):
+    def __init__(self, backbone_config=None, decision_head=None, schema=1, **kwargs):
         """Load the nested backbone configuration without flattening."""
+        if schema not in (1, 2):
+            message = f"Unsupported SocialJev schema {schema}."
+            raise ValueError(message)
+        self.schema = 2
+        self.decision_head = (
+            {"type": "linear"} if schema == 1 or decision_head is None else decision_head
+        )
         # HF constructs an empty config when comparing saved settings with defaults
         self.backbone_config = Qwen3Config(**(backbone_config or {}))
         super().__init__(**kwargs)
         self.tie_word_embeddings = False
         self.backbone_config.tie_word_embeddings = False
+
+    def replace_decision_head(self, decision_head: DecisionHead.Config) -> None:
+        """Replace the head and discard the preview model's linear-only AutoModel mapping."""
+        self.decision_head = asdict(decision_head)
+        if hasattr(self, "auto_map"):
+            del self.auto_map
 
     def get_text_config(self, decoder=None, encoder=None):
         """Expose the nested text configuration to HF and vLLM introspection."""
@@ -99,7 +118,80 @@ AutoConfig.register("social_jev", SocialJevConfig)
 # --- Model architecture ------------------------------------------------------
 
 
-class DecisionHead(nn.Module):
+class DecisionHead:
+    """Serialize and validate the module that scores individual options."""
+
+    @dataclass(frozen=True, slots=True)
+    class Config:
+        """Store only the custom class definition needed by a worker or model export."""
+
+        class_name: str
+        definition: str
+        type: Literal["custom"] = "custom"
+
+        @classmethod
+        def from_class(cls, implementation: type[nn.Module]) -> DecisionHead.Config:
+            """Capture one self-contained class from the caller's Python source."""
+            try:
+                definition = dedent(inspect.getsource(implementation))
+            except (OSError, TypeError) as error:
+                message = "Define the decision head in a Python file so its source can be saved."
+                raise ValueError(message) from error
+            return cls(implementation.__name__, definition)
+
+        def load_class(self) -> type[nn.Module]:
+            """Execute a caller-supplied or explicitly trusted definition."""
+            namespace: dict = {
+                "__name__": "social_jev_decision_head",
+                "torch": torch,
+                "nn": nn,
+                "F": nn.functional,
+            }
+            exec(self.definition, namespace)  # noqa: S102 -- supplied class or opted-in checkpoint.
+            return namespace[self.class_name]
+
+    @staticmethod
+    def load_saved_class(config: SocialJevConfig, *, trust_remote_code: bool) -> type[nn.Module]:
+        """Require permission before running Python from a saved model."""
+        if config.decision_head["type"] == "linear":
+            return LinearDecisionHead
+        if config.decision_head["type"] != "custom":
+            message = f"Unknown decision head type: {config.decision_head['type']}"
+            raise ValueError(message)
+        resolve_trust_remote_code(
+            trust_remote_code is True,
+            config.name_or_path,
+            has_local_code=False,
+            has_remote_code=True,
+        )
+        return DecisionHead.Config(
+            class_name=config.decision_head["class_name"],
+            definition=config.decision_head["definition"],
+        ).load_class()
+
+    @staticmethod
+    @torch.no_grad()
+    def validate(module: nn.Module, hidden_size: int) -> None:
+        """Check custom heads before training materializes their parameters."""
+        if dict(module.named_buffers()).keys() - module.state_dict().keys():
+            message = "Register all decision head buffers with persistent=True."
+            raise ValueError(message)
+        reference = next(module.parameters(), torch.empty(0))
+        training = module.training
+        module.eval()
+        for count in (1, 2):
+            logits = module(reference.new_zeros((count, hidden_size)))
+            if (
+                not isinstance(logits, torch.Tensor)
+                or not logits.is_floating_point()
+                or logits.shape != (count,)
+            ):
+                message = "The decision head must return a floating tensor of shape (num_options,)."
+                raise ValueError(message)
+        module.train(training)
+
+
+class LinearDecisionHead(nn.Module):
     """Score each candidate with a single linear layer.
 
     Args:
@@ -121,7 +213,8 @@ class SocialJevModel(PreTrainedModel):
     """Load the backbone and scalar-head weights from a SocialJev checkpoint.
 
     Args:
-        config: Qwen3 configuration for the scalar classifier.
+        config: Backbone and decision head settings.
+        decision_head: Implementation of the configured scalar classifier.
 
     Examples:
         >>> model = SocialJevModel.from_pretrained(model)  # doctest: +SKIP
@@ -134,35 +227,42 @@ class SocialJevModel(PreTrainedModel):
     _supports_sdpa = True
     """Enable the backbone's scaled dot-product attention implementation."""
 
-    def __init__(self, config: SocialJevConfig):
+    def __init__(
+        self, config: SocialJevConfig, *, decision_head: type[nn.Module] = LinearDecisionHead
+    ):
         super().__init__(config)
         self.tokenizer: PreTrainedTokenizerBase | None = None
         self.backbone = Qwen3Model(config.backbone_config)
-        self.decision_head = DecisionHead(config.backbone_config.hidden_size)
+        self.decision_head = decision_head(config.backbone_config.hidden_size)
+        if decision_head is not LinearDecisionHead:
+            DecisionHead.validate(self.decision_head, config.backbone_config.hidden_size)
         self.post_init()
 
     @classmethod
     def from_pretrained(cls, model: str | Path, **kwargs):
         """Load an HF repository or a local HF/DCP checkpoint."""
         source = model.expanduser().resolve() if isinstance(model, Path) else model
+        hub_kwargs = {
+            key: kwargs[key]
+            for key in ("revision", "token", "cache_dir", "local_files_only", "subfolder")
+            if key in kwargs
+        }
+        config = SocialJevConfig.from_pretrained(source, **hub_kwargs)
+        decision_head = DecisionHead.load_saved_class(
+            config, trust_remote_code=kwargs.pop("trust_remote_code", False)
+        )
+        weights_path = source
         if is_dcp_checkpoint(source):
             assert isinstance(source, Path)
-            config = SocialJevConfig.from_pretrained(source)
-            # obtain parameter names without allocating model weights
             with torch.device("meta"):
-                structure = cls(config)
-            names = tuple(structure.state_dict())
-            del structure
+                structure = cls(config, decision_head=decision_head)
+            kwargs["state_dict"] = load_dcp_weights(source, structure.state_dict())
             kwargs.setdefault("dtype", "auto")
-            model = super().from_pretrained(
-                None,
-                config=config,
-                state_dict=load_dcp_weights(source, names),
-                **kwargs,
-            )
-        else:
-            model = super().from_pretrained(source, **kwargs)
-        model.tokenizer = AutoTokenizer.from_pretrained(source)
+            weights_path = None
+        model = super().from_pretrained(
+            weights_path, config=config, decision_head=decision_head, **kwargs
+        )
+        model.tokenizer = AutoTokenizer.from_pretrained(source, **hub_kwargs)
         return model
 
     def save_pretrained(self, save_directory, **kwargs):
@@ -193,8 +293,9 @@ class SocialJevModel(PreTrainedModel):
             position_ids=position_ids,
             use_cache=False,
         ).last_hidden_state
-        rows, positions = option_positions.unbind(dim=-1)
-        scores = self.decision_head(hidden[rows, positions])
+        batch_indices, token_indices = option_positions.unbind(dim=-1)
+        option_hidden_states = hidden[batch_indices, token_indices]
+        scores = self.decision_head(option_hidden_states)
         return scores[option_indices.clamp(min=0)].masked_fill(option_indices < 0, -torch.inf)
 
 
@@ -263,7 +364,8 @@ class SocialJev:
             serve: Launch a managed vLLM HTTP server. Requires backend="vllm".
                 Otherwise, inference runs through the local backend.
             **kwargs: Arguments forwarded to the selected backend's model loader.
-                Transformers accepts options such as device_map and dtype.
+                Set trust_remote_code=True after reviewing a saved custom head
+                in config.json. Transformers accepts device_map and dtype.
                 vLLM accepts options such as tensor_parallel_size,
                 gpu_memory_utilization, and max_model_len.
 
@@ -434,8 +536,9 @@ class SocialJev:
     @staticmethod
     def train(  # noqa: PLR0913 -- public training inputs and output destinations.
         *,
-        model: str | Path,
+        model: str | Path | SocialJevSpec,
         revision: str | None = None,
+        trust_remote_code: bool = False,
         trainset: Callable[[], Iterable[Sample]],
         valset: Callable[[], Iterable[Sample]] | None = None,
         evals: dict[str, OnlineEval] | None = None,
@@ -460,7 +563,10 @@ class SocialJev:
 
         Args:
             model: Hugging Face repository name, or a Path to a local Hugging
-                Face model or DCP training checkpoint.
+                Face model or DCP training checkpoint. Supply a SocialJevSpec
+                to start with a new decision head on pretrained HF weights.
+            trust_remote_code: Allow the saved decision head in config.json to run
+                after reviewing its definition. A replacement skips the saved head.
             revision: Repository revision to load. Applies to Hugging Face
                 repositories.
             trainset: Callable returning a fresh iterable of labeled Sample
@@ -487,6 +593,7 @@ class SocialJev:
         inputs = {
             "config": config,
             "model": model,
+            "trust_remote_code": trust_remote_code,
             "revision": revision,
             "trainset": trainset,
             "valset": valset,
