@@ -21,6 +21,7 @@ class TransformersEngine:
 
     Args:
         model: Self-contained checkpoint path or Hugging Face repository.
+        batch_size: Maximum number of option sequences per forward pass.
 
     Examples:
         >>> engine = TransformersEngine(model)  # doctest: +SKIP
@@ -28,14 +29,15 @@ class TransformersEngine:
         []
     """
 
-    def __init__(self, model, **kwargs):
+    def __init__(self, model, *, batch_size: int = 1, **kwargs):
+        self.batch_size = batch_size
         self.model = SocialJevModel.from_pretrained(model, **kwargs).eval()
         self.tokenizer = cast("PreTrainedTokenizerBase", self.model.tokenizer)
         self.pad_id = self.tokenizer.pad_token_id
 
     def process(self, inputs: Iterable[TokenizedSample]) -> Iterator[float]:
         """Lists and one-shot sources use the same bounded forward passes."""
-        for batch in batched(inputs, 64):
+        for batch in batched(inputs, self.batch_size):
             yield from self.process_batch(batch)
 
     @torch.inference_mode()

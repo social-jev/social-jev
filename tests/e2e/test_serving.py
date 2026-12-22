@@ -17,7 +17,7 @@ from aiohttp import test_utils, web
 from social_jev import Processor, Query, Request, SocialJev
 from social_jev.data import Encoded, TokenizedSample, TokenizeStep
 from social_jev.http import HttpClient
-from social_jev.submission import SubmissionQueue
+from social_jev.submission import SubmissionManager
 from social_jev.vllm import server, state_pooling_params
 
 
@@ -279,9 +279,9 @@ async def submit_prompts(engine, prompts):
 
 
 def submission_server(strategy="option"):
-    client = server.VLLMServer.__new__(server.VLLMServer)
+    client = server.OnlineVLLM.__new__(server.OnlineVLLM)
     client.splitting_strategy = strategy
-    client.submissions = SubmissionQueue(http=True)
+    client.submissions = SubmissionManager.from_environment(server.OnlineVLLM.submission_settings)
     return client
 
 
@@ -334,13 +334,14 @@ def test_http_batches_refill_before_the_first_response(monkeypatch, strategy):
         ("HTTP_CONCURRENCY", "-1"),
         ("MAX_OUTSTANDING_TOKENS", "invalid"),
         ("MAX_OUTSTANDING_PROMPTS", "0"),
+        ("RESULT_BUFFER_FACTOR", "0"),
     ],
 )
 def test_invalid_http_limits_fail_before_server_startup(monkeypatch, setting, value):
     name = f"SOCIAL_JEV_{setting}"
     monkeypatch.setenv(name, value)
     with pytest.raises(ValueError, match=name):
-        server.VLLMServer("unused")
+        server.OnlineVLLM("unused")
 
 
 def test_http_batches_preserve_whole_prompts(monkeypatch):
@@ -349,8 +350,8 @@ def test_http_batches_preserve_whole_prompts(monkeypatch):
     client = submission_server()
     inputs = [prompt_with_length(i, length) for i, length in enumerate([4, 4, 4, 9, 13, 5, 7])]
     batches = [request for batch in client.prepare_requests(inputs) for request in batch]
-    assert [tokens for _, _, tokens in batches] == [8, 4, 9, 13, 12]
-    assert [sample for batch, _, _ in batches for sample in batch] == inputs
+    assert [request.token_count for request in batches] == [8, 4, 9, 13, 12]
+    assert [sample for request in batches for sample in request.payload] == inputs
 
 
 @pytest.mark.parametrize(("concurrency", "budget"), [(2, 100), (4, 8)])
@@ -450,7 +451,9 @@ def test_partial_posts_share_the_prompt_budget(monkeypatch):
     monkeypatch.setenv("SOCIAL_JEV_MAX_OUTSTANDING_PROMPTS", "3")
     engine = submission_server()
     prompts = [prompt_with_length(i) for i in range(5)]
-    assert [count for batch in engine.prepare_requests(prompts) for _, count, _ in batch] == [3, 2]
+    assert [
+        request.prompt_count for batch in engine.prepare_requests(prompts) for request in batch
+    ] == [3, 2]
     both_running = asyncio.Event()
     active = []
 

@@ -260,8 +260,24 @@ def test_dcp_loading_and_hf_export_preserve_predictions(checkpoint, tmp_path):
     loaded.stop()
 
 
-def test_transformers_consumes_bounded_batches_for_every_input(checkpoint, monkeypatch):
-    model = SocialJev.from_pretrained(checkpoint)
+@pytest.mark.parametrize("batch_size", [0, -1, True, 1.5, "auto", None])
+def test_invalid_transformers_batch_size_fails_before_loading(monkeypatch, batch_size):
+    def unexpected_load(*_args, **_kwargs):
+        pytest.fail("Invalid settings should fail before checkpoint loading")
+
+    monkeypatch.setattr("social_jev.model.SocialJevConfig.from_pretrained", unexpected_load)
+    with pytest.raises(ValueError, match="batch_size"):
+        SocialJev.from_pretrained("checkpoint", batch_size=batch_size)
+
+
+@pytest.mark.parametrize(
+    ("settings", "expected_batches", "first_result_batches"),
+    [({}, [1] * 18, [1, 1]), ({"batch_size": 16}, [16, 2], [16])],
+)
+def test_transformers_consumes_bounded_batches_for_every_input(
+    checkpoint, monkeypatch, settings, expected_batches, first_result_batches
+):
+    model = SocialJev.from_pretrained(checkpoint, **settings)
     batch_sizes = []
 
     def score(batch):
@@ -269,16 +285,16 @@ def test_transformers_consumes_bounded_batches_for_every_input(checkpoint, monke
         return [0.0] * len(batch)
 
     monkeypatch.setattr(model.engine, "process_batch", score)
-    inputs = [requests()[1]] * 129
+    inputs = [requests()[1]] * 9
     try:
         expected = model.query(inputs)
-        assert batch_sizes == [64, 64, 64, 64, 2]
+        assert batch_sizes == expected_batches
         batch_sizes.clear()
         predictions = model.query(iter(inputs), streaming=True)
         assert not batch_sizes
         assert next(predictions) == expected[0]
-        assert batch_sizes == [64]
+        assert batch_sizes == first_result_batches
         assert list(predictions) == expected[1:]
-        assert batch_sizes == [64, 64, 64, 64, 2]
+        assert batch_sizes == expected_batches
     finally:
         model.stop()

@@ -308,8 +308,8 @@ class SocialJev:
         if backend not in {"transformers", "vllm"} or (serve and backend != "vllm"):
             message = "Choose transformers offline, vllm offline, or vllm with serve=True"
             raise ValueError(message)
-        if splitting_strategy is None:
-            splitting_strategy = "state" if backend == "vllm" else "option"
+        default_strategy = "state" if backend == "vllm" else "option"
+        splitting_strategy = default_strategy if splitting_strategy is None else splitting_strategy
         if splitting_strategy not in ("option", "state"):
             message = f"Unsupported splitting_strategy {splitting_strategy!r}"
             raise ValueError(message)
@@ -318,14 +318,30 @@ class SocialJev:
         ):
             message = "Use backend='vllm' to configure vLLM splitting and attention."
             raise ValueError(message)
+        if backend == "transformers" and "batch_size" in kwargs:
+            batch_size = kwargs["batch_size"]
+            if type(batch_size) is not int or batch_size < 1:
+                message = "batch_size must be a positive integer"
+                raise ValueError(message)
         if backend == "vllm":
-            from .submission import SubmissionQueue  # noqa: PLC0415
+            from .submission import SubmissionManager  # noqa: PLC0415
             from .vllm import engine_settings  # noqa: PLC0415
 
             kwargs = engine_settings(
                 splitting_strategy=splitting_strategy, attention_backend=attention_backend, **kwargs
             )
-            kwargs["submissions"] = SubmissionQueue(http=serve)
+            if serve:
+                from .vllm.server import OnlineVLLM  # noqa: PLC0415
+
+                engine_class = OnlineVLLM
+            else:
+                from .vllm.offline import OfflineVLLM  # noqa: PLC0415
+
+                engine_class = OfflineVLLM
+
+            kwargs["submissions"] = SubmissionManager.from_environment(
+                engine_class.submission_settings
+            )
         if isinstance(model, Path):
             model = model.expanduser().resolve()
         else:
@@ -346,14 +362,7 @@ class SocialJev:
         else:
             model = str(model)
             tokenizer = AutoTokenizer.from_pretrained(model, revision=kwargs.get("revision"))
-            if serve:
-                from .vllm.server import VLLMServer  # noqa: PLC0415
-
-                engine = VLLMServer(model, **kwargs)
-            else:
-                from .vllm.offline import LocalVLLM  # noqa: PLC0415
-
-                engine = LocalVLLM(model, **kwargs)
+            engine = engine_class(model, **kwargs)
         processor = Processor(
             cast("PreTrainedTokenizerBase", tokenizer), splitting_strategy=splitting_strategy
         )
