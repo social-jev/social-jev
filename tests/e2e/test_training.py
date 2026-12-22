@@ -30,6 +30,7 @@ from social_jev.training.trainer import (
     TitanModel,
     TitanTrainer,
     Trainer,
+    clip_gradients,
 )
 
 
@@ -126,6 +127,43 @@ def test_validation_schedule_and_custom_loss(checkpoint, interval, device, dtype
     assert 0 <= logged <= 2
     assert all(parameter.grad is None for parameter in wrapped.parameters())
     model.stop()
+
+
+def test_gradient_metrics():
+    model = torch.nn.Module()
+    model.decision_head = torch.nn.Linear(2, 1, bias=False)
+    model.backbone = torch.nn.Linear(1, 1)
+    model.decision_head.weight.grad = torch.tensor([[3.0, 4.0]])
+    model.backbone.weight.grad = torch.tensor([[12.0]])
+    # The unused bias has no gradient and does not enter the RMS denominator.
+
+    norm, metrics = clip_gradients(model, 1.0, log_metrics=True)
+
+    assert norm.item() == pytest.approx(13.0)
+    assert metrics == pytest.approx(
+        {
+            "grad_norm/head": 5.0,
+            "grad_rms/head": 5.0 / 2**0.5,
+            "grad_norm/backbone": 12.0,
+            "grad_rms/backbone": 12.0,
+        }
+    )
+    torch.testing.assert_close(model.decision_head.weight.grad, torch.tensor([[3.0, 4.0]]) / 13)
+    torch.testing.assert_close(model.backbone.weight.grad, torch.tensor([[12.0]]) / 13)
+
+
+@pytest.mark.parametrize("active", ["head", "backbone"])
+def test_frozen_gradient_metrics(active):
+    model = torch.nn.Module()
+    model.decision_head = torch.nn.Linear(1, 1, bias=False).requires_grad_(active == "head")
+    model.backbone = torch.nn.Linear(1, 1, bias=False).requires_grad_(active == "backbone")
+    trainable = model.decision_head if active == "head" else model.backbone
+    trainable.weight.grad = torch.tensor([[2.0]])
+
+    norm, metrics = clip_gradients(model, 1.0, log_metrics=True)
+
+    assert norm.item() == pytest.approx(2.0)
+    assert metrics == {f"grad_norm/{active}": 2.0, f"grad_rms/{active}": 2.0}
 
 
 @pytest.mark.parametrize("loss_fn", [CrossEntropy(), FocalLoss(), BrierLoss()])
