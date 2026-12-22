@@ -59,13 +59,22 @@ def serve_locally(monkeypatch):
         thread.join(timeout=5)
 
 
+async def check_query_modes(client, requests, expected):
+    results = await client.aquery(iter(requests))
+    assert results == expected
+    assert list(client.query(iter(requests), streaming=True)) == expected
+    assert [row async for row in client.aquery(requests, streaming=True)] == expected
+
+
 def test_endpoint_decorator_queries_and_evaluation_match_local_model(
     checkpoint, monkeypatch, tmp_path, capsys, serve_locally
 ):
     local = SocialJev.from_pretrained(checkpoint)
     query = Query(text="Q", options=["A", "B"])
     requests = [Request(state="S", queries=[query, query]), Request(state="R", queries=[query])]
+
     expected = local.query(requests)
+    asyncio.run(check_query_modes(local, requests, expected))
     local.stop()
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     shutdown = Mock()
@@ -97,6 +106,7 @@ def test_endpoint_decorator_queries_and_evaluation_match_local_model(
     model = load_model(checkpoint)
     assert "Endpoint ready: https://endpoint.test" in capsys.readouterr().out
     assert model.query(requests) == expected
+    asyncio.run(check_query_modes(model, requests, expected))
     assert model.evaluate(data=[{"state": "S", "label": 0}], queries=query).scores == {
         "accuracy": float(expected[0][0].choice == "A")
     }

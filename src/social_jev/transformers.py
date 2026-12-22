@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 from itertools import batched
+from threading import Lock
 from typing import TYPE_CHECKING, cast
 
 import torch
@@ -11,7 +13,7 @@ from .data import InferenceBatch, TokenizedSample
 from .model import SocialJevModel
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator
+    from collections.abc import AsyncIterator, Iterable, Iterator
 
     from transformers import PreTrainedTokenizerBase
 
@@ -31,6 +33,7 @@ class TransformersEngine:
 
     def __init__(self, model, *, batch_size: int = 1, **kwargs):
         self.batch_size = batch_size
+        self.forward_lock = Lock()
         self.model = SocialJevModel.from_pretrained(model, **kwargs).eval()
         self.tokenizer = cast("PreTrainedTokenizerBase", self.model.tokenizer)
         self.max_model_len = self.model.config.backbone_config.max_position_embeddings
@@ -38,8 +41,20 @@ class TransformersEngine:
 
     def process(self, inputs: Iterable[TokenizedSample]) -> Iterator[float]:
         """Lists and one-shot sources use the same bounded forward passes."""
+        for scores in self.score_batches(inputs):
+            yield from scores
+
+    async def aprocess(self, inputs: Iterable[TokenizedSample]) -> AsyncIterator[list[float]]:
+        batches = self.score_batches(inputs)
+        while (scores := await asyncio.to_thread(lambda: next(batches, None))) is not None:
+            yield scores
+
+    def score_batches(self, inputs: Iterable[TokenizedSample]) -> Iterator[list[float]]:
         for batch in batched(inputs, self.batch_size):
-            yield from self.process_batch(batch)
+            # Concurrent callers share one model and its forward-pass memory budget.
+            with self.forward_lock:
+                scores = self.process_batch(batch)
+            yield scores
 
     @torch.inference_mode()
     def process_batch(self, inputs: tuple[TokenizedSample, ...]) -> list[float]:
@@ -51,4 +66,5 @@ class TransformersEngine:
 
     def stop(self):
         """Release the model weights."""
-        self.model = None
+        with self.forward_lock:
+            self.model = None

@@ -248,7 +248,6 @@ class RemoteInferenceServer:
         self.stop_deployment = stop_deployment
         self.model: SocialJev
         self.stopping = False
-        self.query_lock = asyncio.Lock()
 
         def authentication(x_api_key: str = Header(default="")):
             if not compare_digest(x_api_key.encode(), token.encode()):
@@ -284,12 +283,7 @@ class RemoteInferenceServer:
 
         if self.stopping:
             raise HTTPException(status_code=503, detail="Endpoint is stopping")
-        if hasattr(self.model.engine, "aprocess"):
-            results = await self.model.aquery(requests)
-        else:
-            async with self.query_lock:
-                results = await asyncio.to_thread(self.model.query, requests)
-        return results
+        return await self.model.aquery(requests)
 
     async def stop(self):
         from fastapi import HTTPException, Response  # noqa: PLC0415

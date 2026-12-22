@@ -1,4 +1,3 @@
-import asyncio
 import json
 from concurrent.futures import ThreadPoolExecutor
 
@@ -109,8 +108,6 @@ def test_context_limit_and_execution_modes_fail_clearly(checkpoint):
     model = SocialJev.from_pretrained(checkpoint)
     with pytest.raises(ValueError, match="capacity"):
         model.query(Request(state="S " * 300, queries=requests()[0].queries))
-    with pytest.raises(RuntimeError, match="aquery requires"):
-        asyncio.run(model.aquery(requests()))
     with pytest.raises(ValueError, match="Choose"):
         SocialJev.from_pretrained(checkpoint, serve=True)
     model.stop()

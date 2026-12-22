@@ -440,9 +440,6 @@ class SocialJev:
 
     def aquery(self, requests, *, streaming=False):
         """An async iterator yields ordered predictions. Awaiting returns the full list."""
-        if self.local_processor is not None and not hasattr(self.engine, "aprocess"):
-            message = "aquery requires vLLM or a remote endpoint"
-            raise RuntimeError(message)
         if isinstance(requests, Request):
             requests = [requests]
         if self.local_processor is None:
