@@ -121,25 +121,29 @@ def test_local_queries_share_engine_and_keep_results_with_their_call(  # noqa: C
     assert model.engine.loop.is_closed()
 
 
-def test_preparing_prompts_together_does_not_tie_their_completion(monkeypatch):
-    from social_jev.submission import SubmissionQueue  # noqa: PLC0415
+@pytest.mark.parametrize("factor", [2, 3])
+def test_preparing_prompts_together_does_not_tie_their_completion(monkeypatch, factor):
+    from social_jev.submission import Submission, SubmissionManager  # noqa: PLC0415
 
     monkeypatch.setenv("SOCIAL_JEV_MAX_OUTSTANDING_PROMPTS", "2")
     monkeypatch.setenv("SOCIAL_JEV_MAX_OUTSTANDING_TOKENS", "8")
-    submissions = SubmissionQueue(http=False)
-    fourth_prompt_started = asyncio.Event()
+    monkeypatch.setenv("SOCIAL_JEV_RESULT_BUFFER_FACTOR", str(factor))
+    submissions = SubmissionManager.from_environment(
+        ("MAX_OUTSTANDING_PROMPTS", "MAX_OUTSTANDING_TOKENS", "RESULT_BUFFER_FACTOR")
+    )
+    buffer_full = asyncio.Event()
     submitted = []
 
     async def submit(prompt_id):
         submitted.append(prompt_id)
         if prompt_id == 0:
-            await fourth_prompt_started.wait()
-        if prompt_id == 3:
-            fourth_prompt_started.set()
+            await buffer_full.wait()
+        if prompt_id == 2 * factor - 1:
+            buffer_full.set()
         return [prompt_id]
 
     async def run():
-        prepared = iter([[(prompt_id, 1, 4) for prompt_id in range(6)]])
+        prepared = iter([[Submission(prompt_id, 1, 4) for prompt_id in range(6)]])
         responses = submissions.ordered_results(prepared, submit)
         async with asyncio.timeout(5):
             scores = [score async for batch in responses for score in batch]

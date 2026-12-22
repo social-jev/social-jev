@@ -12,12 +12,12 @@ from vllm.config import PoolerConfig  # ty: ignore[unresolved-import]
 from vllm.v1.engine.async_llm import AsyncLLM  # ty: ignore[unresolved-import]
 
 from ..data import TokenizedSample
-from ..submission import SubmissionQueue
+from ..submission import Submission, SubmissionManager
 from . import state_pooling_params
 from .engine import VLLMEngine
 
 
-class LocalVLLM(VLLMEngine):
+class OfflineVLLM(VLLMEngine):
     """Load a local vLLM model for synchronous or asynchronous inference.
 
     Args:
@@ -25,12 +25,15 @@ class LocalVLLM(VLLMEngine):
 
     Examples:
         >>> from social_jev.vllm import engine_settings
-        >>> engine = LocalVLLM(model, **engine_settings())  # doctest: +SKIP
+        >>> engine = OfflineVLLM(model, **engine_settings())  # doctest: +SKIP
         >>> engine.stop()  # doctest: +SKIP
     """
 
     def __init__(self, model, *, splitting_strategy="option", submissions=None, **settings):
-        super().__init__(splitting_strategy, submissions or SubmissionQueue(http=False))
+        super().__init__(
+            splitting_strategy,
+            submissions or SubmissionManager.from_environment(self.submission_settings),
+        )
         self.attention_backend = settings["hf_overrides"].get("state_split_attention_backend")
         settings["pooler_config"] = PoolerConfig(**settings["pooler_config"])
         self.pooling_params = PoolingParams(task="embed")
@@ -50,7 +53,14 @@ class LocalVLLM(VLLMEngine):
     def prepare_requests(self, prompts):
         """Tokenization and layout construction run outside the vLLM event loop."""
         for batch in batched(prompts, 64):
-            yield [((prompt.ids, self.parameters(prompt)), 1, len(prompt)) for prompt in batch]
+            yield [
+                Submission(
+                    payload=(prompt.ids, self.parameters(prompt)),
+                    prompt_count=1,
+                    token_count=len(prompt),
+                )
+                for prompt in batch
+            ]
 
     def parameters(self, prompt: TokenizedSample):
         if self.splitting_strategy == "state":

@@ -250,7 +250,7 @@ def test_local_state_pooling_transport(monkeypatch):
             ]
             yield SimpleNamespace(finished=True, outputs=SimpleNamespace(data=torch.tensor(scores)))
 
-    engine = offline.LocalVLLM.__new__(offline.LocalVLLM)
+    engine = offline.OfflineVLLM.__new__(offline.OfflineVLLM)
     engine.request_ids = count()
     engine.llm = Engine()
     engine.splitting_strategy = "state"
@@ -561,9 +561,9 @@ def test_unavailable_attention_fails_before_loading(monkeypatch, backend):
 
 @pytest.mark.parametrize("serve", [False, True])
 def test_engine_receives_resolved_settings(monkeypatch, checkpoint, serve):
-    engine = Mock()
-    monkeypatch.setitem(sys.modules, "social_jev.vllm.offline", SimpleNamespace(LocalVLLM=engine))
-    monkeypatch.setattr("social_jev.vllm.server.VLLMServer", engine)
+    engine = Mock(submission_settings=("MAX_OUTSTANDING_PROMPTS", "RESULT_BUFFER_FACTOR"))
+    monkeypatch.setitem(sys.modules, "social_jev.vllm.offline", SimpleNamespace(OfflineVLLM=engine))
+    monkeypatch.setattr("social_jev.vllm.server.OnlineVLLM", engine)
     SocialJev.from_pretrained(checkpoint, backend="vllm", attention_backend="flex", serve=serve)
     settings = engine.call_args.kwargs
     assert settings["attention_config"] == {"backend": "FLEX_ATTENTION"}

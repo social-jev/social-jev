@@ -20,7 +20,7 @@ import msgspec
 import orjson
 
 from ..http import HttpClient, http_batches
-from ..submission import SubmissionQueue
+from ..submission import SubmissionManager
 from .engine import VLLMEngine
 
 if TYPE_CHECKING:
@@ -55,7 +55,7 @@ def cli_arguments(settings: dict) -> list[str]:
     return arguments
 
 
-class VLLMServer(VLLMEngine):
+class OnlineVLLM(VLLMEngine):
     """Launch a managed vLLM HTTP server for synchronous or asynchronous inference.
 
     Args:
@@ -63,12 +63,17 @@ class VLLMServer(VLLMEngine):
 
     Examples:
         >>> from social_jev.vllm import engine_settings
-        >>> server = VLLMServer(model, **engine_settings())  # doctest: +SKIP
+        >>> server = OnlineVLLM(model, **engine_settings())  # doctest: +SKIP
         >>> server.stop()  # doctest: +SKIP
     """
 
+    submission_settings = (*VLLMEngine.submission_settings, "HTTP_BATCH_SIZE", "HTTP_CONCURRENCY")
+
     def __init__(self, model, *, splitting_strategy="option", submissions=None, **settings):
-        super().__init__(splitting_strategy, submissions or SubmissionQueue(http=True))
+        super().__init__(
+            splitting_strategy,
+            submissions or SubmissionManager.from_environment(self.submission_settings),
+        )
         if importlib.util.find_spec("vllm") is None:
             message = 'Install the optional backend with uv pip install "social-jev[vllm]" on Linux'
             raise ImportError(message)

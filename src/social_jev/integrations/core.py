@@ -21,7 +21,7 @@ import orjson
 from pydantic import TypeAdapter
 
 from social_jev.http import HttpClient, http_batches
-from social_jev.submission import SubmissionQueue
+from social_jev.submission import SubmissionManager
 from social_jev.types import QueryResult, Request
 
 from .utils import delete_authentication_token
@@ -153,13 +153,20 @@ QUERY_RESULTS = TypeAdapter(list[list[QueryResult]])
 class RemoteInferenceClient:
     """A local client for a remotely hosted SocialJev model."""
 
+    submission_settings = (
+        "MAX_OUTSTANDING_PROMPTS",
+        "RESULT_BUFFER_FACTOR",
+        "HTTP_BATCH_SIZE",
+        "HTTP_CONCURRENCY",
+    )
+
     def __init__(self, endpoint: str, token: str):
         self.endpoint = endpoint.rstrip("/")
         if urlsplit(self.endpoint).scheme != "https":
             message = "Remote endpoints require HTTPS"
             raise ValueError(message)
         # HF Jobs consumes Authorization before forwarding requests.
-        self.submissions = SubmissionQueue(http=True)
+        self.submissions = SubmissionManager.from_environment(self.submission_settings)
         self.client = HttpClient(self.endpoint, headers={"X-Api-Key": token}, trust_env=True)
         self.shutdown_requested = False
         # As with the vLLM client, one loop owns reusable HTTP connections even
