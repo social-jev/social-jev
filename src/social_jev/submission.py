@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import threading
 from collections import deque
 from functools import partial
 from typing import NamedTuple
@@ -58,6 +59,19 @@ class SubmissionManager:
         self.outstanding_prompts = 0
         self.outstanding_tokens = 0
         self.capacity_changed = asyncio.Event()
+        self.active_submissions: set[asyncio.Task] = set()
+        self.stopping = False
+        self.shutdown_lock = threading.Lock()
+
+    async def cancel_pending_submissions(self):
+        """Cancel each call's producer and wait for its entire task group."""
+        # No caller can schedule another read or cleanup after shutdown starts.
+        with self.shutdown_lock:
+            self.stopping = True
+        tasks = tuple(self.active_submissions)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     async def acquire_submission_capacity(self, prompt_count: int, token_count: int):
         # One oversized prompt can run alone.
@@ -84,6 +98,15 @@ class SubmissionManager:
         # TaskGroup ignores a cancelled child, but its missing result invalidates this call.
         if completed.cancelled() and not submission_task.cancelling():
             submission_task.cancel()
+
+    def start_submission_task(self, submit_requests):
+        if self.stopping:
+            message = "Inference has stopped"
+            raise RuntimeError(message)
+        submission_task = asyncio.create_task(submit_requests())
+        self.active_submissions.add(submission_task)
+        submission_task.add_done_callback(self.active_submissions.discard)
+        return submission_task
 
     async def ordered_results(self, prepared_requests, submit):
         """Each preparation step can supply several independently submitted requests."""
@@ -114,7 +137,7 @@ class SubmissionManager:
                         submitted_requests.append(submission)
                         submission_available.set()
 
-        submission_task = asyncio.create_task(submit_requests())
+        submission_task = self.start_submission_task(submit_requests)
         submission_task.add_done_callback(lambda _: submission_available.set())
         try:
             while submitted_requests or not submission_task.done():
@@ -147,21 +170,26 @@ class SubmissionManager:
             available_result_slots.release()
         return results
 
-    @staticmethod
-    def next_response(loop, responses):
+    def next_response(self, loop, responses):
         async def receive():
             return await anext(responses, None)
 
-        return asyncio.run_coroutine_threadsafe(receive(), loop)
+        with self.shutdown_lock:
+            if self.stopping:
+                message = "Inference has stopped"
+                raise RuntimeError(message)
+            return asyncio.run_coroutine_threadsafe(receive(), loop)
 
-    @staticmethod
-    def close_responses(loop, responses):
+    def close_responses(self, loop, responses):
         async def close():
             # Cancellation also closes a receive already running on the owning loop.
             if not responses.ag_running:
                 await responses.aclose()
 
-        return asyncio.run_coroutine_threadsafe(close(), loop)
+        with self.shutdown_lock:
+            if self.stopping:
+                return None
+            return asyncio.run_coroutine_threadsafe(close(), loop)
 
     def results(self, loop, responses):
         """One transfer between threads carries all consecutive available results."""
@@ -169,7 +197,9 @@ class SubmissionManager:
             while (batch := self.next_response(loop, responses).result()) is not None:
                 yield from batch
         finally:
-            self.close_responses(loop, responses).result()
+            cleanup = self.close_responses(loop, responses)
+            if cleanup is not None:
+                cleanup.result()
 
     async def async_batches(self, loop, responses):
         try:
@@ -178,4 +208,6 @@ class SubmissionManager:
             ) is not None:
                 yield batch
         finally:
-            await asyncio.wrap_future(self.close_responses(loop, responses))
+            cleanup = self.close_responses(loop, responses)
+            if cleanup is not None:
+                await asyncio.wrap_future(cleanup)

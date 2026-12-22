@@ -83,6 +83,7 @@ class OfflineVLLM(VLLMEngine):
         return output.outputs.data.reshape(-1).tolist()
 
     async def shutdown(self):
+        await self.submissions.cancel_pending_submissions()
         if self.llm is not None:
             self.llm.shutdown()
             self.llm = None
