@@ -224,23 +224,34 @@ class RemoteInferenceClient:
         message = f"Endpoint did not become ready: {self.endpoint}; check the provider logs"
         raise TimeoutError(message)
 
+    async def close_client(self):
+        await self.submissions.cancel_pending_submissions()
+        await self.client.close()
+
     def close(self) -> None:
         """Close local HTTP resources without stopping the remote deployment."""
         if self.loop.is_running():
             try:
-                asyncio.run_coroutine_threadsafe(self.client.close(), self.loop).result()
+                asyncio.run_coroutine_threadsafe(self.close_client(), self.loop).result()
             finally:
                 self.loop.call_soon_threadsafe(self.loop.stop)
                 self.thread.join()
                 self.loop.close()
 
+    async def request_shutdown(self):
+        await self.submissions.cancel_pending_submissions()
+        try:
+            await self.client.request("POST", "stop", timeout=30)
+        except (aiohttp.ClientError, TimeoutError):
+            # A failed stop may leave the deployment running. Allow a retry.
+            self.submissions.stopping = False
+            raise
+
     def stop(self) -> None:
         """Request shutdown without claiming that the provider has finished stopping."""
         if self.shutdown_requested:
             return
-        asyncio.run_coroutine_threadsafe(
-            self.client.request("POST", "stop", timeout=30), self.loop
-        ).result()
+        asyncio.run_coroutine_threadsafe(self.request_shutdown(), self.loop).result()
         self.shutdown_requested = True
         self.close()
         print("Shutdown requested.", flush=True)
