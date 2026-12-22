@@ -588,3 +588,38 @@ def test_cancel_stream_releases_http_capacity(checkpoint, monkeypatch):
             assert client.submissions.outstanding_tokens == 0
 
     asyncio.run(run())
+
+
+def test_online_shutdown_drains_pending_submissions_before_closing_http(monkeypatch):
+    monkeypatch.setenv("SOCIAL_JEV_HTTP_BATCH_SIZE", "1")
+    client = submission_server()
+    client.start_event_loop()
+    client.server_process = SimpleNamespace(poll=lambda: 0)
+    second_started = asyncio.Event()
+    events = []
+
+    async def submit(batch):
+        if batch[0].ids[0] == 1:
+            await asyncio.wait_for(second_started.wait(), timeout=5)
+            return [1.0]
+        second_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            events.append("cancel")
+
+    async def close():
+        events.append("close")
+
+    client.submit_options = submit
+    client.client = SimpleNamespace(close=close)
+    scores = client.process([prompt_with_length(1), prompt_with_length(2)])
+    try:
+        assert next(scores) == 1.0
+    finally:
+        client.stop()
+    assert events == ["cancel", "close"]
+    assert not client.thread.is_alive()
+    assert client.submissions.outstanding_requests == 0
+    with pytest.raises(RuntimeError, match="stopped"):
+        next(scores)
