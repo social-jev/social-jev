@@ -72,7 +72,12 @@ model.stop()
 
     async def check_backend(serve):
         model = SocialJev.from_pretrained(
-            checkpoint, backend="vllm", serve=serve, max_num_batched_tokens=16, max_num_seqs=1
+            checkpoint,
+            backend="vllm",
+            splitting_strategy="option",
+            serve=serve,
+            max_num_batched_tokens=16,
+            max_num_seqs=1,
         )
         try:
             actual = model.query(request)
@@ -112,8 +117,10 @@ def reference_scores(scoring_checkpoint):
     reference = SocialJev.from_pretrained(scoring_checkpoint)
     try:
         return [
-            reference.engine.process(
-                list(reference.processor.encode(scoring_passages(option)).inputs)
+            list(
+                reference.engine.process(
+                    reference.processor.encode(scoring_passages(option)).inputs
+                )
             )
             for option in ("A", "S S S")
         ]

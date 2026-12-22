@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, cast
+from typing import TYPE_CHECKING, ClassVar, Literal, cast, overload
 
 import torch
 from torch import nn
@@ -21,20 +21,24 @@ from .attention import AttentionMask
 from .data import InferenceBatch, Processor, TrainingBatch
 from .evaluation import evaluate
 from .metrics import accuracy
-from .types import OptimizationResult
+from .types import OptimizationResult, Request
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import AsyncIterator, Callable, Coroutine, Iterable, Iterator
 
     from transformers import PreTrainedTokenizerBase
 
     from .data import Sample
     from .evaluation import OnlineEval
     from .training import TrainConfig
-    from .types import EvaluationResult, Metrics, Query, QueryResult, Request
+    from .types import EvaluationResult, Metrics, Query, QueryResult
 
 
 # --- Utilities ---------------------------------------------------------------
+
+
+async def collect_results(results: AsyncIterator[list[QueryResult]]) -> list[list[QueryResult]]:
+    return [result async for result in results]
 
 
 def is_dcp_checkpoint(source: str | Path) -> bool:
@@ -256,7 +260,7 @@ class SocialJev:
         *,
         backend=None,
         serve=False,
-        splitting_strategy="option",
+        splitting_strategy=None,
         attention_backend="auto",
         **kwargs,
     ):
@@ -268,10 +272,9 @@ class SocialJev:
                 Transformers.
             serve: Launch a managed vLLM HTTP server. Requires backend="vllm".
                 Otherwise, inference runs through the local backend.
-            splitting_strategy: With "option" (default), vLLM receives one prompt per
-                option. With "state", it processes all queries and options for a state
-                together. State splitting may improve throughput for states with
-                multiple queries or queries with many options.
+            splitting_strategy: vLLM defaults to "state", processing all queries
+                and options for each state together. With "option", each option
+                gets its own prompt. Transformers supports only "option".
             attention_backend: With "auto" (default), vLLM uses the first available
                 backend in the order FA4, FA3, FlexAttention. Explicitly requesting
                 an unavailable backend raises an exception.
@@ -305,6 +308,8 @@ class SocialJev:
         if backend not in {"transformers", "vllm"} or (serve and backend != "vllm"):
             message = "Choose transformers offline, vllm offline, or vllm with serve=True"
             raise ValueError(message)
+        default_strategy = "state" if backend == "vllm" else "option"
+        splitting_strategy = default_strategy if splitting_strategy is None else splitting_strategy
         if splitting_strategy not in ("option", "state"):
             message = f"Unsupported splitting_strategy {splitting_strategy!r}"
             raise ValueError(message)
@@ -313,6 +318,11 @@ class SocialJev:
         ):
             message = "Use backend='vllm' to configure vLLM splitting and attention."
             raise ValueError(message)
+        if backend == "transformers" and "batch_size" in kwargs:
+            batch_size = kwargs["batch_size"]
+            if type(batch_size) is not int or batch_size < 1:
+                message = "batch_size must be a positive integer"
+                raise ValueError(message)
         if backend == "vllm":
             from .submission import SubmissionManager  # noqa: PLC0415
             from .vllm import engine_settings  # noqa: PLC0415
@@ -391,24 +401,54 @@ class SocialJev:
         """The remote server's HTTPS address, or None for a local model."""
         return getattr(self.engine, "endpoint", None)
 
-    def query(self, requests: Request | list[Request]) -> list[list[QueryResult]]:
-        """Submit requests synchronously; results follow request order, then query order."""
-        if self.local_processor is None:
-            return self.engine.query(requests)
-        encoded = self.processor.encode(requests)
-        scores = self.engine.process(encoded.inputs)
-        return list(self.processor.decode(scores, encoded))
+    @overload
+    def query(
+        self, requests: Request | Iterable[Request], *, streaming: Literal[False] = False
+    ) -> list[list[QueryResult]]: ...
 
-    async def aquery(self, requests: Request | list[Request]) -> list[list[QueryResult]]:
-        """Submit requests asynchronously with vLLM or a remote inference endpoint."""
+    @overload
+    def query(
+        self, requests: Request | Iterable[Request], *, streaming: Literal[True]
+    ) -> Iterator[list[QueryResult]]: ...
+
+    def query(self, requests, *, streaming=False):
+        """Return all predictions or yield one result per request in input order."""
+        if isinstance(requests, Request):
+            requests = [requests]
         if self.local_processor is None:
-            return await self.engine.aquery(requests)
-        if not hasattr(self.engine, "aprocess"):
-            message = "aquery requires backend='vllm'"
+            results = self.engine.query(requests)
+        else:
+            encoded = self.processor.encode(iter(requests))
+            scores = self.engine.process(encoded.inputs)
+            results = self.processor.decode(scores, encoded)
+
+        return results if streaming else list(results)
+
+    @overload
+    def aquery(
+        self, requests: Request | Iterable[Request], *, streaming: Literal[False] = False
+    ) -> Coroutine[object, object, list[list[QueryResult]]]: ...
+
+    @overload
+    def aquery(
+        self, requests: Request | Iterable[Request], *, streaming: Literal[True]
+    ) -> AsyncIterator[list[QueryResult]]: ...
+
+    def aquery(self, requests, *, streaming=False):
+        """An async iterator yields ordered predictions. Awaiting returns the full list."""
+        if self.local_processor is not None and not hasattr(self.engine, "aprocess"):
+            message = "aquery requires vLLM or a remote endpoint"
             raise RuntimeError(message)
-        encoded = self.processor.encode(requests)
-        scores = self.engine.aprocess(encoded.inputs)
-        return [result async for result in self.processor.adecode(scores, encoded)]
+        if isinstance(requests, Request):
+            requests = [requests]
+        if self.local_processor is None:
+            results = self.engine.aquery(requests)
+        else:
+            encoded = self.processor.encode(iter(requests))
+            scores = self.engine.aprocess(encoded.inputs)
+            results = self.processor.adecode(scores, encoded)
+
+        return results if streaming else collect_results(results)
 
     def evaluate(
         self,

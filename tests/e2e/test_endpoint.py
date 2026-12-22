@@ -138,7 +138,7 @@ def test_remote_queries_do_not_follow_redirects(serve_locally):
     client = RemoteInferenceClient("https://endpoint.test", "token")
     try:
         with pytest.raises(aiohttp.ClientResponseError, match="307"):
-            client.query([])
+            list(client.query([Request(state="S", queries=[Query(text="Q", options=["A", "B"])])]))
     finally:
         client.close()
 
@@ -172,6 +172,9 @@ def test_async_requests_overlap_and_keep_their_order(serve_locally):
         results = await asyncio.gather(*(model.aquery(r) for r in requests))
         assert [result[0][0].choice for result in results] == ["0", "1", "2"]
         assert cast("AsyncModel", server.model).peak == 3
+        streamed = [result async for result in model.aquery(iter(requests), streaming=True)]
+        assert streamed == results[0] + results[1] + results[2]
+        assert list(model.query(iter(requests), streaming=True)) == streamed
         model.engine.close()
 
     asyncio.run(query_concurrently())
@@ -196,7 +199,7 @@ def test_client_transport_failure_keeps_shutdown_unconfirmed(
     client = RemoteInferenceClient("https://endpoint.test", "token")
     try:
         with pytest.raises(aiohttp.ClientConnectionError, match="connection lost"):
-            client.query([])
+            list(client.query([Request(state="S", queries=[Query(text="Q", options=["A", "B"])])]))
         with pytest.raises(aiohttp.ClientConnectionError, match="connection lost"):
             client.stop()
         assert client.shutdown_requested is False
@@ -346,3 +349,147 @@ def test_provider_failure_does_not_exit_the_http_server(monkeypatch):
     monkeypatch.setattr(uvicorn, "Server", Server)
     serve_endpoint(b"", "secret", stop_deployment=shutdown)
     assert shutdown.call_count == 2
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_remote_posts_overlap_and_return_in_order(serve_locally, monkeypatch, asynchronous):
+    monkeypatch.setenv("SOCIAL_JEV_HTTP_BATCH_SIZE", "2")
+    monkeypatch.setenv("SOCIAL_JEV_HTTP_CONCURRENCY", "2")
+    app = FastAPI()
+    # Only the remote engine sees tokenized prompts.
+    monkeypatch.setenv("SOCIAL_JEV_MAX_OUTSTANDING_TOKENS", "unused")
+    final_post_started = asyncio.Event()
+    received = []
+
+    @app.post("/query")
+    async def query(requests: list[Request]):
+        states = [request.state for request in requests]
+        received.append(states)
+        if states[0] == "0":
+            await asyncio.wait_for(final_post_started.wait(), timeout=5)
+        if states[0] == "4":
+            final_post_started.set()
+        return [[{"choice": state, "probabilities": {state: 1}}] for state in states]
+
+    serve_locally(app)
+    model = SocialJev.from_endpoint("https://endpoint.test", token="token")
+    requests = [
+        Request(state=str(i), queries=[Query(text="Q", options=["A", "B"])]) for i in range(5)
+    ]
+    try:
+        results = asyncio.run(model.aquery(requests)) if asynchronous else model.query(requests)
+        assert [result[0].choice for result in results] == ["0", "1", "2", "3", "4"]
+        assert sorted(received) == [["0", "1"], ["2", "3"], ["4"]]
+    finally:
+        model.engine.close()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_closing_remote_iterator_cancels_pending_posts(monkeypatch, asynchronous):
+    monkeypatch.setenv("SOCIAL_JEV_HTTP_BATCH_SIZE", "1")
+    monkeypatch.setenv("SOCIAL_JEV_HTTP_CONCURRENCY", "2")
+    client = RemoteInferenceClient("https://endpoint.test", "token")
+    second_post_started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def submit(requests):
+        if requests[0].state == "first":
+            await asyncio.wait_for(second_post_started.wait(), timeout=5)
+            return [["first"]]
+        second_post_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr(client, "submit_requests", submit)
+    requests = [
+        Request(state=state, queries=[Query(text="Q", options=["A", "B"])])
+        for state in ("first", "second")
+    ]
+
+    async def first_prediction():
+        predictions = client.aquery(iter(requests))
+        assert await anext(predictions) == ["first"]
+        await predictions.aclose()
+
+    try:
+        if asynchronous:
+            asyncio.run(first_prediction())
+        else:
+            predictions = client.query(iter(requests))
+            assert next(predictions) == ["first"]
+            predictions.close()
+        assert cancelled.is_set()
+        assert client.submissions.outstanding_requests == 0
+    finally:
+        client.close()
+
+
+@pytest.fixture
+def remote_stream(monkeypatch):
+    monkeypatch.setenv("SOCIAL_JEV_HTTP_BATCH_SIZE", "1")
+    model = SocialJev.from_endpoint("https://endpoint.test", token="token")
+    requests = [
+        Request(state=state, queries=[Query(text="Q", options=["A", "B"])])
+        for state in ("first", "second", "pending")
+    ]
+    pending_started = asyncio.Event()
+    events = []
+
+    async def submit(batch):
+        state = batch[0].state
+        if state == "pending":
+            pending_started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                events.append("cancel")
+        await asyncio.wait_for(pending_started.wait(), timeout=5)
+        return [[state]]
+
+    async def shutdown(method, path, **_kwargs):
+        assert (method, path) == ("POST", "stop")
+        events.append("stop")
+
+    monkeypatch.setattr(model.engine, "submit_requests", submit)
+    monkeypatch.setattr(model.engine.client, "request", shutdown)
+
+    try:
+        yield model, requests, events
+    finally:
+        model.engine.close()
+
+
+def test_remote_stream_resumes_after_break_and_cleanup_survives_stop(remote_stream):
+    model, requests, events = remote_stream
+    stream = model.query(requests, streaming=True)
+    for result in stream:
+        assert result == ["first"]
+        break
+    assert next(stream) == ["second"]
+    assert not events
+    model.stop()
+    stream.close()
+    assert events == ["cancel", "stop"]
+    assert model.engine.submissions.outstanding_requests == 0
+    assert not model.engine.thread.is_alive()
+
+
+def test_async_remote_stream_resumes_after_break_and_cleanup_survives_stop(remote_stream):
+    model, requests, events = remote_stream
+
+    async def consume():
+        stream = model.aquery(requests, streaming=True)
+        async for result in stream:
+            assert result == ["first"]
+            break
+        assert await anext(stream) == ["second"]
+        assert not events
+        model.stop()
+        await stream.aclose()
+
+    asyncio.run(consume())
+    assert events == ["cancel", "stop"]
+    assert model.engine.submissions.outstanding_requests == 0
+    assert not model.engine.thread.is_alive()

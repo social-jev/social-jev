@@ -19,13 +19,11 @@ import aiohttp
 import msgspec
 import orjson
 
-from ..http import HttpClient
-from ..submission import Submission, SubmissionManager
+from ..http import HttpClient, http_batches
+from ..submission import SubmissionManager
 from .engine import VLLMEngine
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator
-
     from ..data import TokenizedSample
 
 
@@ -71,7 +69,7 @@ class OnlineVLLM(VLLMEngine):
 
     submission_settings = (*VLLMEngine.submission_settings, "HTTP_BATCH_SIZE", "HTTP_CONCURRENCY")
 
-    def __init__(self, model, *, splitting_strategy="option", submissions=None, **settings):
+    def __init__(self, model, *, splitting_strategy="state", submissions=None, **settings):
         super().__init__(
             splitting_strategy,
             submissions or SubmissionManager.from_environment(self.submission_settings),
@@ -130,34 +128,9 @@ class OnlineVLLM(VLLMEngine):
             else:
                 return
 
-    def prompt_batches(
-        self, inputs: Iterable[TokenizedSample]
-    ) -> Iterator[tuple[list[TokenizedSample], int]]:
-        """Group whole prompts by count and token budget."""
-        batch = []
-        num_tokens = 0
-        for prompt in inputs:
-            if (
-                batch
-                and self.submissions.max_outstanding_tokens is not None
-                and num_tokens + len(prompt) > self.submissions.max_outstanding_tokens
-            ):
-                yield batch, num_tokens
-                batch = []
-                num_tokens = 0
-            batch.append(prompt)
-            num_tokens += len(prompt)
-            if len(batch) == self.submissions.prompts_per_request:
-                yield batch, num_tokens
-                batch = []
-                num_tokens = 0
-        if batch:
-            yield batch, num_tokens
-
     @override
     def prepare_requests(self, prompts):
-        for batch, token_count in self.prompt_batches(prompts):
-            yield [Submission(payload=batch, prompt_count=len(batch), token_count=token_count)]
+        return http_batches(prompts, self.submissions, tokenized=True)
 
     @override
     async def submit(self, prompts) -> list[float]:
