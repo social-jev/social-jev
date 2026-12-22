@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import socket
 from concurrent.futures import ThreadPoolExecutor
@@ -23,6 +24,7 @@ from torch.distributed.checkpoint.state_dict import (
     set_model_state_dict,
 )
 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
+from torch.distributed.tensor import DTensor
 from torchtitan.components.checkpoint import CheckpointManager
 from torchtitan.components.dataloader import BaseDataLoader
 from torchtitan.components.loss import CrossEntropyLoss
@@ -265,6 +267,45 @@ class TrainingCheckpointManager(CheckpointManager):
 # --- Training execution ------------------------------------------------------
 
 
+def num_params_with_grad(module: torch.nn.Module) -> int:
+    return sum(p.numel() for p in module.parameters() if p.grad is not None)
+
+
+def compute_grad_norm(module: torch.nn.Module) -> torch.Tensor:
+    grads = [p.grad for p in module.parameters() if p.grad is not None]
+    norm = torch.nn.utils.get_total_norm(grads)
+    return norm.full_tensor() if isinstance(norm, DTensor) else norm
+
+
+def clip_gradients(
+    model, max_norm: float, *, log_metrics: bool
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Clip jointly and report pre-clipping norms for components with gradients."""
+    num_head_params = num_params_with_grad(model.decision_head) if log_metrics else 0
+    num_backbone_params = num_params_with_grad(model.backbone) if log_metrics else 0
+    head_norm = (
+        compute_grad_norm(model.decision_head) if num_head_params and num_backbone_params else None
+    )
+    norm = dist_utils.clip_grad_norm_(list(model.parameters()), max_norm)
+    if not log_metrics:
+        return norm, {}
+
+    total_grad_norm = norm.item()
+    head_grad_norm = total_grad_norm if head_norm is None else head_norm.item()
+    metrics = {}
+    if num_head_params:
+        metrics["grad_norm/head"] = head_grad_norm
+        metrics["grad_rms/head"] = head_grad_norm / math.sqrt(num_head_params)
+    if num_backbone_params:
+        # Reuse the joint norm to avoid a second reduction over the entire backbone.
+        backbone_grad_norm = total_grad_norm
+        if head_norm is not None:
+            backbone_grad_norm = math.sqrt(max(total_grad_norm**2 - head_grad_norm**2, 0.0))
+        metrics["grad_norm/backbone"] = backbone_grad_norm
+        metrics["grad_rms/backbone"] = backbone_grad_norm / math.sqrt(num_backbone_params)
+    return norm, metrics
+
+
 class TitanTrainer(TorchTitanTrainer):
     """Run TorchTitan with one loss item per query."""
 
@@ -337,7 +378,9 @@ class TitanTrainer(TorchTitanTrainer):
             total += loss.detach()
             self.ntokens_seen += batch.input_ids.numel()
             self.metrics_processor.ntokens_since_last_log += batch.input_ids.numel()
-        norm = dist_utils.clip_grad_norm_(list(model.parameters()), self.config.training.max_norm)
+        norm, gradient_metrics = clip_gradients(
+            model, self.config.training.max_norm, log_metrics=should_log
+        )
         self.optimizers.step()
         self.lr_schedulers.step()
         if should_log:
@@ -345,6 +388,7 @@ class TitanTrainer(TorchTitanTrainer):
             mean = dist_utils.dist_sum(total, mesh)
             maximum = dist_utils.dist_max(total * count / sum(len(y) for _, y in batches), mesh)
             extras = {"train/loss": mean, **self.lr_schedulers.get_metrics()}
+            extras.update(gradient_metrics)
             extras.update(metadata_metrics(observations, "train", group))
             self.metrics_processor.log(self.step, mean, maximum, float(norm.item()), extras)
 

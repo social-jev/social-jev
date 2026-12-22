@@ -48,3 +48,11 @@ Transport
 
 Results are ordered first by document, then by query for that document. The
 probabilities above are illustrative.
+
+## Training metrics
+
+On logging steps, `metrics.jsonl` records the global `grad_norm` and the
+pre-clipping L2 norm and RMS for each active component (`grad_norm/head`,
+`grad_rms/head`, `grad_norm/backbone`, `grad_rms/backbone`). RMS divides the
+norm by the square root of the number of scalar parameters with gradients.
+Frozen components are omitted. Clipping still applies to the whole model.
