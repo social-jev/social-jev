@@ -307,10 +307,12 @@ def test_transformers_consumes_bounded_batches_for_every_input(
         predictions = model.query(iter(inputs), streaming=True)
         assert not batch_sizes
         assert next(predictions) == expected[0]
-        # Scoring can run ahead while the caller consumes the first prediction.
         required = len(first_result_batches)
         assert batch_sizes[:required] == first_result_batches
-        assert len(batch_sizes) <= required + model.engine.queue.max_undelivered_submissions
+        # The handoff containing the last required score can drain a full buffer.
+        # The queue can refill it while the decoder yields the first prediction.
+        capacity = model.engine.queue.max_undelivered_submissions
+        assert len(batch_sizes) <= (required - 1) + capacity + capacity
         assert list(predictions) == expected[1:]
         assert batch_sizes == expected_batches
     finally:
