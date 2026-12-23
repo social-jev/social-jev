@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import warnings
 from abc import ABC, abstractmethod
 from collections import OrderedDict, deque
@@ -21,6 +20,7 @@ import torch
 from torch.nn.utils.rnn import pad_sequence
 
 from .attention import AttentionLayout, message_spans
+from .engine import InferenceEngine
 from .types import OptionLabels, QueryLabel, QueryResult, Request
 
 if TYPE_CHECKING:
@@ -715,19 +715,6 @@ class CollateStep[T: Batch](Step[T]):
 # --- Entry points ------------------------------------------------------------
 
 
-def batch_size_from_environment(name: str) -> int:
-    value = os.getenv(name, "64")
-    if not value.isdecimal() or int(value) < 1:
-        message = f"Set {name} to a positive integer."
-        raise ValueError(message)
-    return int(value)
-
-
-def submission_batch_size(max_outstanding_prompts: int) -> int:
-    size = batch_size_from_environment("SOCIAL_JEV_SUBMISSION_BATCH_SIZE")
-    return min(size, max_outstanding_prompts)
-
-
 def packed_batches(
     parent: Step[Sample],
     tokenizer: PreTrainedTokenizerBase,
@@ -755,23 +742,21 @@ class Processor:
         []
     """
 
-    def __init__(  # noqa: PLR0913 -- Model capacity is independent of both batch sizes.
+    def __init__(
         self,
         tokenizer: PreTrainedTokenizerBase,
         *,
         splitting_strategy: Literal["option", "state"] = "option",
         max_model_len: int | None = None,
-        tokenization_batch_size: int = 64,
-        batch_size: int = 1,
-        max_tokens: int | None = None,
+        inference_config: InferenceEngine.Config | None = None,
     ):
         """Store immutable preparation settings; each encode builds its own chain."""
         self.tokenizer = tokenizer
         self.splitting_strategy = splitting_strategy
         self.max_model_len = max_model_len
-        self.tokenization_batch_size = tokenization_batch_size
-        self.batch_size = batch_size
-        self.max_tokens = max_tokens
+        self.inference_config = inference_config or InferenceEngine.Config(
+            submission_batch_size=1, max_concurrent_submissions=1
+        )
 
     @staticmethod
     def template() -> str:
@@ -791,13 +776,19 @@ class Processor:
 
         formatted = FormatStep(requests if isinstance(requests, list) else record_requests())
         tokenized = TokenizeStep(
-            formatted, self.tokenizer, batch_size=self.tokenization_batch_size, cache_messages=True
+            formatted,
+            self.tokenizer,
+            batch_size=self.inference_config.tokenization_batch_size,
+            cache_messages=True,
         )
         split = SplitStep(
             tokenized, split_on=self.splitting_strategy, max_model_len=self.max_model_len
         )
         batches = CollateStep(
-            split, batch_size=self.batch_size, batch_type=PromptBatch, max_tokens=self.max_tokens
+            split,
+            batch_size=self.inference_config.submission_batch_size,
+            batch_type=PromptBatch,
+            max_tokens=self.inference_config.max_outstanding_tokens,
         )
         return Encoded(batches, requests if isinstance(requests, list) else pending_requests)
 

@@ -19,9 +19,9 @@ import aiohttp
 import msgspec
 import orjson
 
+from ..engine import InferenceEngine
 from ..http import HttpClient
-from ..queue import InferenceQueue, Submission
-from .engine import VLLMEngine
+from . import SUBMISSION_SETTINGS
 
 if TYPE_CHECKING:
     from ..data import TokenizedSample
@@ -55,7 +55,7 @@ def cli_arguments(settings: dict) -> list[str]:
     return arguments
 
 
-class OnlineVLLM(VLLMEngine):
+class OnlineVLLM(InferenceEngine):
     """Launch a managed vLLM HTTP server for synchronous or asynchronous inference.
 
     Args:
@@ -68,13 +68,11 @@ class OnlineVLLM(VLLMEngine):
     """
 
     max_model_len = None
-    submission_settings = (*VLLMEngine.submission_settings, "HTTP_CONCURRENCY")
+    submission_settings = (*SUBMISSION_SETTINGS, "MAX_CONCURRENT_SUBMISSIONS")
 
-    def __init__(self, model, *, splitting_strategy="state", queue_config=None, **settings):
-        super().__init__(
-            splitting_strategy,
-            queue_config or InferenceQueue.Config.from_environment(self.submission_settings),
-        )
+    def __init__(self, model, *, splitting_strategy="state", inference_config=None, **settings):
+        self.splitting_strategy = splitting_strategy
+        super().__init__(inference_config or self.Config.from_environment(self.submission_settings))
         if importlib.util.find_spec("vllm") is None:
             message = 'Install the optional backend with uv pip install "social-jev[vllm]" on Linux'
             raise ImportError(message)
@@ -88,6 +86,7 @@ class OnlineVLLM(VLLMEngine):
         if self.splitting_strategy == "state":
             settings["io_processor_plugin"] = "social_jev"
         settings["served_model_name"] = "social-jev"
+        settings.setdefault("host", "127.0.0.1")
         arguments = [str(model), *cli_arguments(settings)]
         parsed = make_arg_parser(FlexibleArgumentParser()).parse_args(arguments)
         host = parsed.host
@@ -128,11 +127,6 @@ class OnlineVLLM(VLLMEngine):
                 time.sleep(0.1)
             else:
                 return
-
-    @override
-    def prepare_requests(self, batches):
-        while (batch := batches.next()) is not None:
-            yield [Submission(batch.prompts, len(batch.prompts), batch.num_tokens)]
 
     @override
     async def submit_prompts(self, prompts) -> list[float]:

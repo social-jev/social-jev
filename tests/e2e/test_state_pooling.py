@@ -28,7 +28,6 @@ from social_jev.data import (
     PromptBatch,
     TokenizedSample,
     TrainingBatch,
-    submission_batch_size,
 )
 from social_jev.vllm import engine_settings, resolve_attention_backend, state_pooling_params
 from social_jev.vllm.server import cli_arguments
@@ -259,7 +258,7 @@ def test_local_state_pooling_transport(monkeypatch):
 
     engine = offline.OfflineVLLM.__new__(offline.OfflineVLLM)
     monkeypatch.setenv("SOCIAL_JEV_MAX_OUTSTANDING_PROMPTS", "2")
-    config = offline.InferenceQueue.Config.from_environment(engine.submission_settings)
+    config = engine.Config.from_environment(engine.submission_settings)
     engine.request_ids = count()
     engine.llm = Engine()
     engine.splitting_strategy = "state"
@@ -272,7 +271,7 @@ def test_local_state_pooling_transport(monkeypatch):
     parent = Mock()
     parent.next.side_effect = lambda: next(source, None)
     batches = engine.prepare_requests(
-        CollateStep(parent, submission_batch_size(config.max_outstanding_prompts), PromptBatch)
+        CollateStep(parent, config.submission_batch_size, PromptBatch)
     )
     requests = next(batches)
     assert len(requests) == 2
