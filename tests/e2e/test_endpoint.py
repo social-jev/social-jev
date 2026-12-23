@@ -13,6 +13,7 @@ import cloudpickle
 import pytest
 import uvicorn
 from fastapi import FastAPI
+from fastapi import Request as HttpRequest
 from fastapi.responses import RedirectResponse
 from fastapi.testclient import TestClient
 
@@ -33,7 +34,7 @@ from social_jev.integrations.utils import (
 @pytest.fixture
 def serve_locally(monkeypatch):
     """Only the destination changes. The client sends real HTTP to the local app."""
-    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,endpoint.test")
     session = aiohttp.ClientSession
     servers = []
 
@@ -59,13 +60,22 @@ def serve_locally(monkeypatch):
         thread.join(timeout=5)
 
 
+async def check_query_modes(client, requests, expected):
+    results = await client.aquery(iter(requests))
+    assert results == expected
+    assert list(client.query(iter(requests), streaming=True)) == expected
+    assert [row async for row in client.aquery(requests, streaming=True)] == expected
+
+
 def test_endpoint_decorator_queries_and_evaluation_match_local_model(
     checkpoint, monkeypatch, tmp_path, capsys, serve_locally
 ):
     local = SocialJev.from_pretrained(checkpoint)
     query = Query(text="Q", options=["A", "B"])
     requests = [Request(state="S", queries=[query, query]), Request(state="R", queries=[query])]
+
     expected = local.query(requests)
+    asyncio.run(check_query_modes(local, requests, expected))
     local.stop()
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     shutdown = Mock()
@@ -97,6 +107,7 @@ def test_endpoint_decorator_queries_and_evaluation_match_local_model(
     model = load_model(checkpoint)
     assert "Endpoint ready: https://endpoint.test" in capsys.readouterr().out
     assert model.query(requests) == expected
+    asyncio.run(check_query_modes(model, requests, expected))
     assert model.evaluate(data=[{"state": "S", "label": 0}], queries=query).scores == {
         "accuracy": float(expected[0][0].choice == "A")
     }
@@ -353,10 +364,11 @@ def test_provider_failure_does_not_exit_the_http_server(monkeypatch):
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 def test_remote_posts_overlap_and_return_in_order(serve_locally, monkeypatch, asynchronous):
-    monkeypatch.setenv("SOCIAL_JEV_HTTP_BATCH_SIZE", "2")
-    monkeypatch.setenv("SOCIAL_JEV_HTTP_CONCURRENCY", "2")
+    monkeypatch.setenv("SOCIAL_JEV_SUBMISSION_BATCH_SIZE", "2")
+    monkeypatch.setenv("SOCIAL_JEV_MAX_CONCURRENT_SUBMISSIONS", "2")
     app = FastAPI()
     # Only the remote engine sees tokenized prompts.
+    monkeypatch.setenv("SOCIAL_JEV_TOKENIZATION_BATCH_SIZE", "unused")
     monkeypatch.setenv("SOCIAL_JEV_MAX_OUTSTANDING_TOKENS", "unused")
     final_post_started = asyncio.Event()
     received = []
@@ -386,8 +398,8 @@ def test_remote_posts_overlap_and_return_in_order(serve_locally, monkeypatch, as
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 def test_closing_remote_iterator_cancels_pending_posts(monkeypatch, asynchronous):
-    monkeypatch.setenv("SOCIAL_JEV_HTTP_BATCH_SIZE", "1")
-    monkeypatch.setenv("SOCIAL_JEV_HTTP_CONCURRENCY", "2")
+    monkeypatch.setenv("SOCIAL_JEV_SUBMISSION_BATCH_SIZE", "1")
+    monkeypatch.setenv("SOCIAL_JEV_MAX_CONCURRENT_SUBMISSIONS", "2")
     client = RemoteInferenceClient("https://endpoint.test", "token")
     second_post_started = asyncio.Event()
     cancelled = asyncio.Event()
@@ -402,7 +414,7 @@ def test_closing_remote_iterator_cancels_pending_posts(monkeypatch, asynchronous
         finally:
             cancelled.set()
 
-    monkeypatch.setattr(client, "submit_requests", submit)
+    monkeypatch.setattr(client.queue, "submit_fn", submit)
     requests = [
         Request(state=state, queries=[Query(text="Q", options=["A", "B"])])
         for state in ("first", "second")
@@ -421,14 +433,14 @@ def test_closing_remote_iterator_cancels_pending_posts(monkeypatch, asynchronous
             assert next(predictions) == ["first"]
             predictions.close()
         assert cancelled.is_set()
-        assert client.submissions.outstanding_requests == 0
+        assert client.queue.outstanding_requests == 0
     finally:
         client.close()
 
 
 @pytest.fixture
 def remote_stream(monkeypatch):
-    monkeypatch.setenv("SOCIAL_JEV_HTTP_BATCH_SIZE", "1")
+    monkeypatch.setenv("SOCIAL_JEV_SUBMISSION_BATCH_SIZE", "1")
     model = SocialJev.from_endpoint("https://endpoint.test", token="token")
     requests = [
         Request(state=state, queries=[Query(text="Q", options=["A", "B"])])
@@ -452,7 +464,7 @@ def remote_stream(monkeypatch):
         assert (method, path) == ("POST", "stop")
         events.append("stop")
 
-    monkeypatch.setattr(model.engine, "submit_requests", submit)
+    monkeypatch.setattr(model.engine.queue, "submit_fn", submit)
     monkeypatch.setattr(model.engine.client, "request", shutdown)
 
     try:
@@ -472,8 +484,8 @@ def test_remote_stream_resumes_after_break_and_cleanup_survives_stop(remote_stre
     model.stop()
     stream.close()
     assert events == ["cancel", "stop"]
-    assert model.engine.submissions.outstanding_requests == 0
-    assert not model.engine.thread.is_alive()
+    assert model.engine.queue.outstanding_requests == 0
+    assert not model.engine.queue.thread.is_alive()
 
 
 def test_async_remote_stream_resumes_after_break_and_cleanup_survives_stop(remote_stream):
@@ -491,5 +503,63 @@ def test_async_remote_stream_resumes_after_break_and_cleanup_survives_stop(remot
 
     asyncio.run(consume())
     assert events == ["cancel", "stop"]
-    assert model.engine.submissions.outstanding_requests == 0
-    assert not model.engine.thread.is_alive()
+    assert model.engine.queue.outstanding_requests == 0
+    assert not model.engine.queue.thread.is_alive()
+
+
+def test_remote_proxy_settings_do_not_enable_destination_credentials(
+    monkeypatch, tmp_path, serve_locally
+):
+    credentials = tmp_path / ".netrc"
+    credentials.write_text("default login dummy password dummy\n")
+    credentials.chmod(0o600)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("NETRC", str(credentials))
+    monkeypatch.setenv("https_proxy", "http://proxy.invalid:1234")
+    external = HttpClient("https://outside.test", use_environment_proxy=True)
+    assert external.proxy == "http://proxy.invalid:1234"
+    app = FastAPI()
+    received = []
+
+    @app.get("/ready")
+    async def ready(request: HttpRequest):
+        received.append((request.headers.get("authorization"), request.headers.get("x-api-key")))
+        return {"ready": True}
+
+    serve_locally(app)
+    client = RemoteInferenceClient("https://endpoint.test", "test")
+    try:
+        assert client.client.proxy is None
+        client.wait_until_ready(timeout=5)
+        assert received == [(None, "test")]
+    finally:
+        client.close()
+
+
+def test_proxy_connect_does_not_receive_endpoint_api_key(monkeypatch):
+    async def check_proxy_headers():
+        received = []
+
+        async def proxy(reader, writer):
+            received.append(await reader.readuntil(b"\r\n\r\n"))
+            # Stop at CONNECT so the test never contacts the destination.
+            writer.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+            await writer.drain()
+            writer.close()
+
+        async with await asyncio.start_server(proxy, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            monkeypatch.setenv("https_proxy", f"http://127.0.0.1:{port}")
+            client = HttpClient(
+                "https://outside.test", headers={"X-Api-Key": "dummy"}, use_environment_proxy=True
+            )
+            try:
+                with pytest.raises(aiohttp.ClientHttpProxyError):
+                    await client.request("GET", "ready", timeout=5)
+            finally:
+                await client.close()
+
+        assert received[0].startswith(b"CONNECT outside.test:443 ")
+        assert b"x-api-key:" not in received[0].lower()
+
+    asyncio.run(check_proxy_headers())

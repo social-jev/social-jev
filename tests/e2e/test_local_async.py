@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from social_jev import Query, Request, SocialJev
+from social_jev.engine import InferenceEngine
 from social_jev.transformers import TransformersEngine
 
 
@@ -31,7 +32,11 @@ def test_local_queries_share_engine_and_keep_results_with_their_call(  # noqa: C
         Request(state="S S", queries=[Query(text="R", options=["C", "B", "A"])]),
     ]
     expected = [reference.query(item) for item in items]
-    samples = {tuple(sample.ids): sample for sample in reference.processor.encode(items).inputs}
+    samples = {
+        tuple(sample.ids): sample
+        for batch in iter(reference.processor.encode(items).inputs.next, None)
+        for sample in batch.prompts
+    }
     reference.stop()
     seen = set()
     active = set()
@@ -42,6 +47,7 @@ def test_local_queries_share_engine_and_keep_results_with_their_call(  # noqa: C
         def __init__(self, args):
             self.model = TransformersEngine(args.model)
             self.args = args
+            self.model_config = SimpleNamespace(max_model_len=256)
             self.hold = False
 
         @classmethod
@@ -62,7 +68,7 @@ def test_local_queries_share_engine_and_keep_results_with_their_call(  # noqa: C
                 await asyncio.sleep(0.01)
                 overlap.append(len(active))
                 sample = samples[tuple(prompt["prompt_token_ids"])]
-                score = next(self.model.process([sample]))
+                [score] = self.model.process_batch([sample])
                 yield SimpleNamespace(
                     finished=True, outputs=SimpleNamespace(data=torch.tensor(score))
                 )
@@ -90,6 +96,7 @@ def test_local_queries_share_engine_and_keep_results_with_their_call(  # noqa: C
     )
     # Import this adapter against the substituted optional dependency for this test only.
     monkeypatch.delitem(sys.modules, "social_jev.vllm.offline", raising=False)
+    monkeypatch.setenv("SOCIAL_JEV_MAX_OUTSTANDING_PROMPTS", "2")
     model = SocialJev.from_pretrained(
         checkpoint, backend="vllm", splitting_strategy="option", tensor_parallel_size=2
     )
@@ -120,6 +127,8 @@ def test_local_queries_share_engine_and_keep_results_with_their_call(  # noqa: C
             await pending
 
     try:
+        assert model.processor.inference_config is model.engine.queue.inference_config
+        assert model.processor.inference_config.submission_batch_size == 2
         assert model.query(items[0]) == expected[0]
         assert list(model.query(iter(items), streaming=True)) == expected[0] + expected[1]
         assert model.query([]) == []
@@ -129,18 +138,18 @@ def test_local_queries_share_engine_and_keep_results_with_their_call(  # noqa: C
     finally:
         model.stop()
         monkeypatch.delitem(sys.modules, "social_jev.vllm.offline", raising=False)
-    assert not model.engine.thread.is_alive()
-    assert model.engine.loop.is_closed()
+    assert not model.engine.queue.thread.is_alive()
+    assert model.engine.queue.loop.is_closed()
 
 
 @pytest.mark.parametrize("factor", [2, 3])
 def test_preparing_prompts_together_does_not_tie_their_completion(monkeypatch, factor):
-    from social_jev.submission import Submission, SubmissionManager  # noqa: PLC0415
+    from social_jev.queue import InferenceQueue, Submission  # noqa: PLC0415
 
     monkeypatch.setenv("SOCIAL_JEV_MAX_OUTSTANDING_PROMPTS", "2")
     monkeypatch.setenv("SOCIAL_JEV_MAX_OUTSTANDING_TOKENS", "8")
     monkeypatch.setenv("SOCIAL_JEV_RESULT_BUFFER_FACTOR", str(factor))
-    submissions = SubmissionManager.from_environment(
+    config = InferenceEngine.Config.from_environment(
         ("MAX_OUTSTANDING_PROMPTS", "MAX_OUTSTANDING_TOKENS", "RESULT_BUFFER_FACTOR")
     )
     buffer_full = asyncio.Event()
@@ -156,20 +165,21 @@ def test_preparing_prompts_together_does_not_tie_their_completion(monkeypatch, f
 
     async def run():
         prepared = iter([[Submission(prompt_id, 1, 4) for prompt_id in range(6)]])
-        responses = submissions.ordered_results(prepared, submit)
+        queue = InferenceQueue(config, submit_fn=submit)
+        responses = queue.ordered_results(prepared)
         async with asyncio.timeout(5):
             scores = [score async for batch in responses for score in batch]
         assert scores == submitted == list(range(6))
-        assert submissions.outstanding_tokens == 0
+        assert queue.outstanding_tokens == 0
 
     asyncio.run(run())
 
 
 def test_shutdown_cancels_concurrent_calls_and_rejects_new_work():
-    from social_jev.submission import Submission, SubmissionManager  # noqa: PLC0415
+    from social_jev.queue import InferenceQueue, Submission  # noqa: PLC0415
 
     async def run():
-        manager = SubmissionManager(max_outstanding_prompts=2, result_buffer_factor=2)
+        config = InferenceEngine.Config(max_outstanding_prompts=2)
         both_running = asyncio.Event()
         active = set()
 
@@ -182,15 +192,17 @@ def test_shutdown_cancels_concurrent_calls_and_rejects_new_work():
             finally:
                 active.remove(prompt)
 
+        queue = InferenceQueue(config, submit_fn=submit)
+
         def results(prompt):
-            return manager.ordered_results(iter([[Submission(prompt, 1, 4)]]), submit)
+            return queue.ordered_results(iter([[Submission(prompt, 1, 4)]]))
 
         calls = [asyncio.create_task(anext(results(prompt))) for prompt in range(2)]
         async with asyncio.timeout(5):
             await both_running.wait()
-            await manager.cancel_pending_submissions()
+            await queue.cancel_pending_submissions()
             assert not active
-            assert manager.outstanding_tokens == 0
+            assert queue.outstanding_tokens == 0
             for call in calls:
                 with pytest.raises(asyncio.CancelledError):
                     await call

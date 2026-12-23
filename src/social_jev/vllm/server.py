@@ -19,9 +19,9 @@ import aiohttp
 import msgspec
 import orjson
 
-from ..http import HttpClient, http_batches
-from ..submission import SubmissionManager
-from .engine import VLLMEngine
+from ..engine import InferenceEngine
+from ..http import HttpClient
+from . import SUBMISSION_SETTINGS
 
 if TYPE_CHECKING:
     from ..data import TokenizedSample
@@ -55,7 +55,7 @@ def cli_arguments(settings: dict) -> list[str]:
     return arguments
 
 
-class OnlineVLLM(VLLMEngine):
+class OnlineVLLM(InferenceEngine):
     """Launch a managed vLLM HTTP server for synchronous or asynchronous inference.
 
     Args:
@@ -67,13 +67,12 @@ class OnlineVLLM(VLLMEngine):
         >>> server.stop()  # doctest: +SKIP
     """
 
-    submission_settings = (*VLLMEngine.submission_settings, "HTTP_BATCH_SIZE", "HTTP_CONCURRENCY")
+    max_model_len = None
+    submission_settings = (*SUBMISSION_SETTINGS, "MAX_CONCURRENT_SUBMISSIONS")
 
-    def __init__(self, model, *, splitting_strategy="state", submissions=None, **settings):
-        super().__init__(
-            splitting_strategy,
-            submissions or SubmissionManager.from_environment(self.submission_settings),
-        )
+    def __init__(self, model, *, splitting_strategy="state", inference_config=None, **settings):
+        self.splitting_strategy = splitting_strategy
+        super().__init__(inference_config or self.Config.from_environment(self.submission_settings))
         if importlib.util.find_spec("vllm") is None:
             message = 'Install the optional backend with uv pip install "social-jev[vllm]" on Linux'
             raise ImportError(message)
@@ -87,6 +86,7 @@ class OnlineVLLM(VLLMEngine):
         if self.splitting_strategy == "state":
             settings["io_processor_plugin"] = "social_jev"
         settings["served_model_name"] = "social-jev"
+        settings.setdefault("host", "127.0.0.1")
         arguments = [str(model), *cli_arguments(settings)]
         parsed = make_arg_parser(FlexibleArgumentParser()).parse_args(arguments)
         host = parsed.host
@@ -104,7 +104,7 @@ class OnlineVLLM(VLLMEngine):
             *arguments,
         ]
         self.server_process = subprocess.Popen(command, start_new_session=True)
-        self.start_event_loop()
+        self.queue.start()
         self.client = HttpClient(self.url)
         try:
             self.wait_ready()
@@ -121,7 +121,7 @@ class OnlineVLLM(VLLMEngine):
             try:
                 asyncio.run_coroutine_threadsafe(
                     self.client.request("GET", "health", timeout=1, expected_status=HTTPStatus.OK),
-                    self.loop,
+                    self.queue.loop,
                 ).result()
             except (aiohttp.ClientError, TimeoutError):
                 time.sleep(0.1)
@@ -129,11 +129,7 @@ class OnlineVLLM(VLLMEngine):
                 return
 
     @override
-    def prepare_requests(self, prompts):
-        return http_batches(prompts, self.submissions, tokenized=True)
-
-    @override
-    async def submit(self, prompts) -> list[float]:
+    async def submit_prompts(self, prompts) -> list[float]:
         if self.splitting_strategy == "state":
             return await self.submit_states(prompts)
         return await self.submit_options(prompts)
@@ -143,14 +139,7 @@ class OnlineVLLM(VLLMEngine):
             {
                 "model": "social-jev",
                 "task": "plugin",
-                "data": [
-                    {
-                        "ids": sample.ids,
-                        "message_boundaries": sample.message_boundaries,
-                        "roles": sample.roles,
-                    }
-                    for sample in samples
-                ],
+                "data": [sample.to_dict() for sample in samples],
             }
         )
         response = await self.client.request("POST", "pooling", body=body)
@@ -168,19 +157,10 @@ class OnlineVLLM(VLLMEngine):
         entries = sorted(orjson.loads(response)["data"], key=lambda entry: entry["index"])
         return [entry["data"][0] for entry in entries]
 
-    async def shutdown(self):
-        await self.submissions.cancel_pending_submissions()
-        await self.client.close()
-
     @override
     def stop(self):
-        """Close connections and stop only the owned server and workers."""
         try:
-            if self.loop.is_running():
-                try:
-                    asyncio.run_coroutine_threadsafe(self.shutdown(), self.loop).result()
-                finally:
-                    self.stop_event_loop()
+            self.queue.close(self.client.close)
         finally:
             if self.server_process.poll() is None:
                 os.killpg(self.server_process.pid, signal.SIGTERM)
