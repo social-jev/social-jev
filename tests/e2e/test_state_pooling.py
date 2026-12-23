@@ -290,7 +290,8 @@ def test_state_layout_is_built_at_submission(checkpoint, monkeypatch):
     model = SocialJev.from_pretrained(checkpoint)
     request = Request(state="S", queries=[Query(text=q, options=["A", "B"]) for q in ("Q", "R")])
     processor = Processor(model.processor.tokenizer, splitting_strategy="state")
-    [sample] = processor.encode(request).inputs
+    [batch] = iter(processor.encode(request).inputs.next, None)
+    [sample] = batch.prompts
     assert isinstance(sample, TokenizedSample)
     assert sample.attention_layout is None
     params = state_pooling_params(sample, "flex")
@@ -334,7 +335,7 @@ def test_scheduled_states_preserve_masks_positions_and_raw_scores(checkpoint, st
         encoded = processor.encode(passages)
         # Request slots can be non-contiguous and differ from incoming request order.
         schedule = [1, 0, 2]
-        samples = list(encoded.inputs)
+        samples = [prompt for batch in iter(encoded.inputs.next, None) for prompt in batch.prompts]
         ids = [samples[i].ids for i in schedule]
         lengths = list(map(len, ids))
         n = sum(lengths)
@@ -383,7 +384,11 @@ def test_scheduled_states_preserve_masks_positions_and_raw_scores(checkpoint, st
             ] = True
         mask = (visible & present) | full_table[tile[:, None], tile[None, :]]
         ordered = [passages[i] for i in schedule]
-        candidates = list(baseline.processor.encode(ordered).inputs)
+        candidates = [
+            prompt
+            for batch in iter(baseline.processor.encode(ordered).inputs.next, None)
+            for prompt in batch.prompts
+        ]
         packed_ids = torch.tensor([token for sequence in ids for token in sequence])
         for end, expected in zip(layout.option_positions, candidates, strict=True):
             allowed = mask[0, 0, end]
@@ -403,7 +408,7 @@ def test_scheduled_states_preserve_masks_positions_and_raw_scores(checkpoint, st
         assert [len(row) for row in scores] == [2, 5, 64]
         flat = torch.cat(scores).tolist()
         assert flat == pytest.approx(
-            list(baseline.engine.process(baseline.processor.encode(ordered).batches)), abs=1e-5
+            list(baseline.engine.process(baseline.processor.encode(ordered).inputs)), abs=1e-5
         )
         if replacement == "A":
             original = flat

@@ -58,7 +58,11 @@ def test_candidates_are_isolated_and_processor_is_reentrant(checkpoint):
     processor = model.processor
 
     def encode_request(request):
-        return list(processor.encode(request).inputs)
+        return [
+            prompt
+            for batch in iter(processor.encode(request).inputs.next, None)
+            for prompt in batch.prompts
+        ]
 
     with ThreadPoolExecutor(max_workers=2) as executor:
         submissions = list(executor.map(encode_request, requests()))
@@ -82,7 +86,7 @@ def test_tokenization_refill_reads_only_the_configured_requests(checkpoint, monk
     source = iter(requests())
     first, second = requests()
     encoded = model.processor.encode(source)
-    assert next(encoded.inputs).ids == next(model.processor.encode(first).inputs).ids
+    assert encoded.inputs.next() == model.processor.encode(first).inputs.next()
     assert next(source) == second
     model.stop()
 
@@ -149,9 +153,10 @@ def test_processor_batches_tokenization_and_preserves_candidate_ids(
     monkeypatch.setattr(processor.tokenizer, "apply_chat_template", tokenize)
     inputs = processor.encode(items).inputs
     assert not tokenizer_calls
-    assert next(inputs).ids == expected[0]
+    prompts = (prompt for batch in iter(inputs.next, None) for prompt in batch.prompts)
+    assert next(prompts).ids == expected[0]
     assert len(tokenizer_calls) == 1
-    assert [sample.ids for sample in inputs] == expected[1:]
+    assert [sample.ids for sample in prompts] == expected[1:]
     first_call, second_call = tokenizer_calls
     assert [message["role"] for message in first_call[:64]] == ["state"] * 64
     assert len(first_call) == 64 + (65 + 66 if overflow else 2 + 3)
@@ -187,7 +192,7 @@ def test_packed_transformers_matches_independent_candidates(checkpoint):
     model = SocialJev.from_pretrained(checkpoint)
     items = requests()
     encoded = model.processor.encode(items)
-    expected = list(model.processor.decode(model.engine.process(encoded.batches), encoded))
+    expected = list(model.processor.decode(model.engine.process(encoded.inputs), encoded))
 
     batch = packed_batches(
         FormatStep(items), model.processor.tokenizer, seq_len=256, local_batch_size=1

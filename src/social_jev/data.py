@@ -10,7 +10,6 @@ from collections import OrderedDict, deque
 from collections.abc import Generator
 from contextlib import aclosing
 from dataclasses import dataclass, field, replace
-from functools import cached_property
 from importlib.resources import files
 from itertools import chain, islice
 from math import isclose
@@ -360,15 +359,9 @@ class PromptBatch:
 class Encoded:
     """Candidate inputs and their document/question output grouping."""
 
-    batches: CollateStep[PromptBatch]
+    inputs: CollateStep[PromptBatch]
     requests: list[Request] | deque[Request]
     """Original requests used to reconstruct nested results."""
-
-    @cached_property
-    def inputs(self) -> Iterator[TokenizedSample]:
-        """Read the same single-use stream one prompt at a time."""
-        while (batch := self.batches.next()) is not None:
-            yield from batch.prompts
 
     def results(self, scores: Iterable[float]) -> Iterator[list[QueryResult]]:
         """Normalize option scores and yield answers in request order."""

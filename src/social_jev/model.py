@@ -432,7 +432,7 @@ class SocialJev:
             results = self.engine.query(requests)
         else:
             encoded = self.processor.encode(iter(requests))
-            scores = self.engine.process(encoded.batches)
+            scores = self.engine.process(encoded.inputs)
             results = self.processor.decode(scores, encoded)
 
         return results if streaming else list(results)
@@ -458,7 +458,7 @@ class SocialJev:
             results = self.engine.aquery(requests)
         else:
             encoded = self.processor.encode(iter(requests))
-            scores = self.engine.aprocess(encoded.batches)
+            scores = self.engine.aprocess(encoded.inputs)
             results = self.processor.adecode(scores, encoded)
 
         return results if streaming else collect_results(results)

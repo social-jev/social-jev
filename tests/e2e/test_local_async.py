@@ -31,7 +31,11 @@ def test_local_queries_share_engine_and_keep_results_with_their_call(  # noqa: C
         Request(state="S S", queries=[Query(text="R", options=["C", "B", "A"])]),
     ]
     expected = [reference.query(item) for item in items]
-    samples = {tuple(sample.ids): sample for sample in reference.processor.encode(items).inputs}
+    samples = {
+        tuple(sample.ids): sample
+        for batch in iter(reference.processor.encode(items).inputs.next, None)
+        for sample in batch.prompts
+    }
     reference.stop()
     seen = set()
     active = set()
