@@ -368,6 +368,7 @@ def test_remote_posts_overlap_and_return_in_order(serve_locally, monkeypatch, as
     monkeypatch.setenv("SOCIAL_JEV_MAX_CONCURRENT_SUBMISSIONS", "2")
     app = FastAPI()
     # Only the remote engine sees tokenized prompts.
+    monkeypatch.setenv("SOCIAL_JEV_TOKENIZATION_BATCH_SIZE", "unused")
     monkeypatch.setenv("SOCIAL_JEV_MAX_OUTSTANDING_TOKENS", "unused")
     final_post_started = asyncio.Event()
     received = []

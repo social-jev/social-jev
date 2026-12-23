@@ -20,7 +20,7 @@ import cloudpickle
 import orjson
 from pydantic import TypeAdapter
 
-from social_jev.data import submission_batch_size
+from social_jev.engine import InferenceEngine
 from social_jev.http import HttpClient
 from social_jev.queue import InferenceQueue, Submission
 from social_jev.types import QueryResult, Request
@@ -155,6 +155,7 @@ class RemoteInferenceClient:
     """A local client for a remotely hosted SocialJev model."""
 
     submission_settings = (
+        "SUBMISSION_BATCH_SIZE",
         "MAX_OUTSTANDING_PROMPTS",
         "RESULT_BUFFER_FACTOR",
         "MAX_CONCURRENT_SUBMISSIONS",
@@ -166,8 +167,7 @@ class RemoteInferenceClient:
             message = "Remote endpoints require HTTPS"
             raise ValueError(message)
         # HF Jobs consumes Authorization before forwarding requests.
-        config = InferenceQueue.Config.from_environment(self.submission_settings)
-        self.batch_size = submission_batch_size(config.max_outstanding_prompts)
+        config = InferenceEngine.Config.from_environment(self.submission_settings)
         self.queue = InferenceQueue(config=config, submit_fn=self.submit_requests)
         self.client = HttpClient(
             self.endpoint, headers={"X-Api-Key": token}, use_environment_proxy=True
@@ -183,7 +183,7 @@ class RemoteInferenceClient:
         return QUERY_RESULTS.validate_json(response)
 
     def prepare_requests(self, requests):
-        for batch in batched(requests, self.batch_size):
+        for batch in batched(requests, self.queue.config.submission_batch_size):
             yield [Submission(payload=list(batch), prompt_count=len(batch), token_count=0)]
 
     def query(self, requests):

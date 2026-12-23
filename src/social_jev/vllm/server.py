@@ -21,7 +21,6 @@ import orjson
 
 from ..engine import InferenceEngine
 from ..http import HttpClient
-from ..queue import InferenceQueue
 from . import SUBMISSION_SETTINGS
 
 if TYPE_CHECKING:
@@ -71,11 +70,9 @@ class OnlineVLLM(InferenceEngine):
     max_model_len = None
     submission_settings = (*SUBMISSION_SETTINGS, "MAX_CONCURRENT_SUBMISSIONS")
 
-    def __init__(self, model, *, splitting_strategy="state", queue_config=None, **settings):
+    def __init__(self, model, *, splitting_strategy="state", inference_config=None, **settings):
         self.splitting_strategy = splitting_strategy
-        super().__init__(
-            queue_config or InferenceQueue.Config.from_environment(self.submission_settings),
-        )
+        super().__init__(inference_config or self.Config.from_environment(self.submission_settings))
         if importlib.util.find_spec("vllm") is None:
             message = 'Install the optional backend with uv pip install "social-jev[vllm]" on Linux'
             raise ImportError(message)

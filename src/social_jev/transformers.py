@@ -11,7 +11,6 @@ import torch
 from .data import InferenceBatch, TokenizedSample
 from .engine import InferenceEngine
 from .model import SocialJevModel
-from .queue import InferenceQueue
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
@@ -27,8 +26,16 @@ class TransformersEngine(InferenceEngine):
         >>> engine = TransformersEngine(model)  # doctest: +SKIP
     """
 
-    def __init__(self, model, **kwargs):
-        super().__init__(InferenceQueue.Config(max_concurrent_submissions=1))
+    @classmethod
+    def inference_config(cls, batch_size: int):
+        return cls.Config.from_environment(
+            ("TOKENIZATION_BATCH_SIZE",),
+            submission_batch_size=batch_size,
+            max_concurrent_submissions=1,
+        )
+
+    def __init__(self, model, *, inference_config=None, **kwargs):
+        super().__init__(inference_config or self.inference_config(1))
         self.forward_lock = Lock()
         self.model = SocialJevModel.from_pretrained(model, **kwargs).eval()
         self.tokenizer = cast("PreTrainedTokenizerBase", self.model.tokenizer)

@@ -13,7 +13,7 @@ from vllm.v1.engine.async_llm import AsyncLLM  # ty: ignore[unresolved-import]
 
 from ..data import TokenizedSample
 from ..engine import InferenceEngine
-from ..queue import InferenceQueue, Submission
+from ..queue import Submission
 from . import SUBMISSION_SETTINGS, state_pooling_params
 
 
@@ -31,11 +31,9 @@ class OfflineVLLM(InferenceEngine):
 
     submission_settings = SUBMISSION_SETTINGS
 
-    def __init__(self, model, *, splitting_strategy="state", queue_config=None, **settings):
+    def __init__(self, model, *, splitting_strategy="state", inference_config=None, **settings):
         self.splitting_strategy = splitting_strategy
-        super().__init__(
-            queue_config or InferenceQueue.Config.from_environment(self.submission_settings),
-        )
+        super().__init__(inference_config or self.Config.from_environment(self.submission_settings))
         self.attention_backend = settings["hf_overrides"].get("state_split_attention_backend")
         settings["pooler_config"] = PoolerConfig(**settings["pooler_config"])
         self.pooling_params = PoolingParams(task="embed")
