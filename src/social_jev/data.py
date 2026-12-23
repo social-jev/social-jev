@@ -205,9 +205,22 @@ class TokenizedSample:
             message = f"Prompt has {len(self)} tokens, exceeding model capacity of {max_model_len}."
             raise ValueError(message)
 
+    def to_dict(self) -> dict:
+        """Return the fields needed to reconstruct an inference prompt."""
+        return {
+            "ids": self.ids,
+            "message_boundaries": self.message_boundaries,
+            "roles": self.roles,
+        }
+
     @classmethod
-    def from_pooling(cls, ids, boundaries, roles, *, max_model_len):
-        sample = cls(ids, boundaries, roles)
+    def from_dict(cls, data: dict, *, max_model_len: int) -> TokenizedSample:
+        """Reconstruct an inference prompt within the model's context limit."""
+        sample = cls(
+            ids=data["ids"],
+            message_boundaries=data["message_boundaries"],
+            roles=data["roles"],
+        )
         sample.validate_length(max_model_len)
         return sample
 
