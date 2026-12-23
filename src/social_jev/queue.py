@@ -22,10 +22,10 @@ class InferenceQueue:
 
     @dataclass(frozen=True, kw_only=True)
     class Config:
-        max_outstanding_prompts: int = 2048
-        max_outstanding_tokens: int | None = 2**21
+        max_outstanding_prompts: int | None = None
+        max_outstanding_tokens: int | None = None
         result_buffer_factor: int = 2
-        http_concurrency: int | None = 32
+        max_concurrent_requests: int | None = None
 
         def __post_init__(self):
             for setting in fields(self):
@@ -36,27 +36,28 @@ class InferenceQueue:
 
         @classmethod
         def from_environment(cls, settings):
-            limits: dict = {}
+            defaults = {
+                "MAX_OUTSTANDING_PROMPTS": 2048,
+                "MAX_OUTSTANDING_TOKENS": 2**21,
+                "MAX_CONCURRENT_REQUESTS": 32,
+                "RESULT_BUFFER_FACTOR": cls.result_buffer_factor,
+            }
+            limits = {}
             for setting in settings:
                 name = f"SOCIAL_JEV_{setting}"
-                value = os.getenv(name)
-                if value is not None:
-                    if not value.isdecimal():
-                        message = f"Set {name} to a positive integer. Got {value!r}."
-                        raise ValueError(message)
-                    limits[setting.lower()] = int(value)
-            if "HTTP_CONCURRENCY" not in settings:
-                limits["http_concurrency"] = None
-            if "MAX_OUTSTANDING_TOKENS" not in settings:
-                limits["max_outstanding_tokens"] = None
+                value = os.getenv(name, str(defaults[setting]))
+                if not value.isdecimal():
+                    message = f"Set {name} to a positive integer. Got {value!r}."
+                    raise ValueError(message)
+                limits[setting.lower()] = int(value)
             return cls(**limits)
 
     def __init__(self, config: InferenceQueue.Config, submit_fn):
         self.config = config
         self.submit_fn = submit_fn
+        limits = (config.max_concurrent_requests, config.max_outstanding_prompts)
         self.max_concurrent_requests = min(
-            config.http_concurrency or config.max_outstanding_prompts,
-            config.max_outstanding_prompts,
+            (limit for limit in limits if limit is not None), default=1
         )
         self.max_undelivered_submissions = (
             config.result_buffer_factor * self.max_concurrent_requests
@@ -105,7 +106,10 @@ class InferenceQueue:
         # One oversized prompt can run alone.
         while (
             self.outstanding_requests >= self.max_concurrent_requests
-            or self.outstanding_prompts + prompt_count > self.config.max_outstanding_prompts
+            or (
+                self.config.max_outstanding_prompts is not None
+                and self.outstanding_prompts + prompt_count > self.config.max_outstanding_prompts
+            )
             or (
                 self.config.max_outstanding_tokens is not None
                 and self.outstanding_tokens

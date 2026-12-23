@@ -4,20 +4,20 @@ from __future__ import annotations
 
 import asyncio
 from threading import Lock
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, cast, override
 
 import torch
 
-from .data import CollateStep, InferenceBatch, PromptBatch, TokenizedSample
+from .data import InferenceBatch, TokenizedSample
+from .engine import InferenceEngine
 from .model import SocialJevModel
+from .queue import InferenceQueue
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterator
-
     from transformers import PreTrainedTokenizerBase
 
 
-class TransformersEngine:
+class TransformersEngine(InferenceEngine):
     """Run candidate sequences in bounded padded batches.
 
     Args:
@@ -28,45 +28,36 @@ class TransformersEngine:
     """
 
     def __init__(self, model, **kwargs):
+        super().__init__(InferenceQueue.Config(max_concurrent_requests=1))
         self.forward_lock = Lock()
         self.model = SocialJevModel.from_pretrained(model, **kwargs).eval()
         self.tokenizer = cast("PreTrainedTokenizerBase", self.model.tokenizer)
         self.max_model_len = self.model.config.backbone_config.max_position_embeddings
         self.pad_id = self.tokenizer.pad_token_id
+        self.queue.start()
 
-    def process(self, batches: CollateStep[PromptBatch]) -> Iterator[float]:
-        """Lists and one-shot sources use the same bounded forward passes."""
-        for scores in self.score_batches(batches):
-            yield from scores
-
-    async def aprocess(self, batches: CollateStep[PromptBatch]) -> AsyncIterator[list[float]]:
-        score_batches = self.score_batches(batches)
-
-        def next_scores():
-            return next(score_batches, None)
-
-        while True:
-            scores = await asyncio.to_thread(next_scores)
-            if scores is None:
-                return
-            yield scores
-
-    def score_batches(self, batches: CollateStep[PromptBatch]) -> Iterator[list[float]]:
-        while (batch := batches.next()) is not None:
-            # Concurrent callers share one model and its forward-pass memory budget.
-            with self.forward_lock:
-                scores = self.process_batch(batch.prompts)
-            yield scores
+    @override
+    async def submit_prompts(self, prompts) -> list[float]:
+        return await asyncio.to_thread(self.process_batch, prompts)
 
     @torch.inference_mode()
     def process_batch(self, inputs: list[TokenizedSample]) -> list[float]:
-        assert self.model is not None
-        batch = InferenceBatch.from_inputs([sample.ids for sample in inputs], self.pad_id).to(
-            self.model.device
-        )
-        return self.model(batch).squeeze(-1).float().tolist()
+        # Cancelling an asyncio task cannot interrupt a forward pass already running in PyTorch.
+        with self.forward_lock:
+            if self.queue.stopping:
+                message = "Inference has stopped"
+                raise RuntimeError(message)
+            assert self.model is not None
+            batch = InferenceBatch.from_inputs([sample.ids for sample in inputs], self.pad_id).to(
+                self.model.device
+            )
+            return self.model(batch).squeeze(-1).float().tolist()
 
-    def stop(self):
-        """Release the model weights."""
+    async def release_model(self):
         with self.forward_lock:
             self.model = None
+
+    @override
+    def stop(self):
+        """Wait for an active forward pass before releasing the model weights."""
+        self.queue.close(self.release_model)

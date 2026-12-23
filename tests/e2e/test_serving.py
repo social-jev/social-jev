@@ -320,7 +320,7 @@ def prompt_with_length(token_id, length=4):
 
 @pytest.mark.parametrize("strategy", ["option", "state"])
 def test_http_batches_refill_before_the_first_response(monkeypatch, strategy):
-    monkeypatch.setenv("SOCIAL_JEV_HTTP_CONCURRENCY", "2")
+    monkeypatch.setenv("SOCIAL_JEV_MAX_CONCURRENT_REQUESTS", "2")
     client = submission_server(strategy)
     batch_sizes = []
     last_batch_started = asyncio.Event()
@@ -356,7 +356,7 @@ def test_http_batches_refill_before_the_first_response(monkeypatch, strategy):
     ("setting", "value"),
     [
         ("SUBMISSION_BATCH_SIZE", "0"),
-        ("HTTP_CONCURRENCY", "-1"),
+        ("MAX_CONCURRENT_REQUESTS", "-1"),
         ("MAX_OUTSTANDING_TOKENS", "invalid"),
         ("MAX_OUTSTANDING_PROMPTS", "0"),
         ("RESULT_BUFFER_FACTOR", "0"),
@@ -385,7 +385,7 @@ def test_http_batches_preserve_whole_prompts(monkeypatch):
 
 @pytest.mark.parametrize(("concurrency", "budget"), [(2, 100), (4, 8)])
 def test_concurrent_calls_share_http_limits(monkeypatch, concurrency, budget):
-    monkeypatch.setenv("SOCIAL_JEV_HTTP_CONCURRENCY", str(concurrency))
+    monkeypatch.setenv("SOCIAL_JEV_MAX_CONCURRENT_REQUESTS", str(concurrency))
     monkeypatch.setenv("SOCIAL_JEV_MAX_OUTSTANDING_TOKENS", str(budget))
     client = submission_server()
     active_requests = 0
@@ -415,7 +415,7 @@ def test_concurrent_calls_share_http_limits(monkeypatch, concurrency, budget):
 
 @pytest.mark.parametrize("cancel", [True, False], ids=["cancelled", "failed"])
 def test_http_capacity_released_after_interruption(monkeypatch, cancel):
-    monkeypatch.setenv("SOCIAL_JEV_HTTP_CONCURRENCY", "1")
+    monkeypatch.setenv("SOCIAL_JEV_MAX_CONCURRENT_REQUESTS", "1")
     monkeypatch.setenv("SOCIAL_JEV_MAX_OUTSTANDING_TOKENS", "4")
     client = submission_server()
     started = asyncio.Event()
@@ -447,7 +447,7 @@ def test_http_capacity_released_after_interruption(monkeypatch, cancel):
 
 def test_cancelled_submission_stops_only_its_own_call(monkeypatch):
     monkeypatch.setenv("SOCIAL_JEV_SUBMISSION_BATCH_SIZE", "1")
-    monkeypatch.setenv("SOCIAL_JEV_HTTP_CONCURRENCY", "3")
+    monkeypatch.setenv("SOCIAL_JEV_MAX_CONCURRENT_REQUESTS", "3")
     engine = submission_server()
     other_call_started = asyncio.Event()
     finish_other_call = asyncio.Event()
@@ -552,7 +552,7 @@ def test_preparation_and_decoding_overlap_http(monkeypatch, strategy):  # noqa: 
 @pytest.mark.parametrize("strategy", ["state", "option"])
 def test_streaming_from_one_shot_inputs(checkpoint, monkeypatch, strategy):
     monkeypatch.setenv("SOCIAL_JEV_SUBMISSION_BATCH_SIZE", "3")
-    monkeypatch.setenv("SOCIAL_JEV_HTTP_CONCURRENCY", "2")
+    monkeypatch.setenv("SOCIAL_JEV_MAX_CONCURRENT_REQUESTS", "2")
     client = submission_server(strategy)
     client.queue.start()
     processor = SocialJev.from_pretrained(checkpoint).processor
@@ -593,7 +593,7 @@ def test_streaming_from_one_shot_inputs(checkpoint, monkeypatch, strategy):
 
 
 def test_cancel_stream_releases_http_capacity(checkpoint, monkeypatch):
-    monkeypatch.setenv("SOCIAL_JEV_HTTP_CONCURRENCY", "1")
+    monkeypatch.setenv("SOCIAL_JEV_MAX_CONCURRENT_REQUESTS", "1")
     client = submission_server("option")
     processor = SocialJev.from_pretrained(checkpoint).processor
     model = SocialJev(processor, client)

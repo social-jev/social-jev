@@ -19,9 +19,10 @@ import aiohttp
 import msgspec
 import orjson
 
+from ..engine import InferenceEngine
 from ..http import HttpClient
-from ..queue import InferenceQueue, Submission
-from .engine import VLLMEngine
+from ..queue import InferenceQueue
+from . import SUBMISSION_SETTINGS
 
 if TYPE_CHECKING:
     from ..data import TokenizedSample
@@ -55,7 +56,7 @@ def cli_arguments(settings: dict) -> list[str]:
     return arguments
 
 
-class OnlineVLLM(VLLMEngine):
+class OnlineVLLM(InferenceEngine):
     """Launch a managed vLLM HTTP server for synchronous or asynchronous inference.
 
     Args:
@@ -68,11 +69,11 @@ class OnlineVLLM(VLLMEngine):
     """
 
     max_model_len = None
-    submission_settings = (*VLLMEngine.submission_settings, "HTTP_CONCURRENCY")
+    submission_settings = (*SUBMISSION_SETTINGS, "MAX_CONCURRENT_REQUESTS")
 
     def __init__(self, model, *, splitting_strategy="state", queue_config=None, **settings):
+        self.splitting_strategy = splitting_strategy
         super().__init__(
-            splitting_strategy,
             queue_config or InferenceQueue.Config.from_environment(self.submission_settings),
         )
         if importlib.util.find_spec("vllm") is None:
@@ -129,11 +130,6 @@ class OnlineVLLM(VLLMEngine):
                 time.sleep(0.1)
             else:
                 return
-
-    @override
-    def prepare_requests(self, batches):
-        while (batch := batches.next()) is not None:
-            yield [Submission(batch.prompts, len(batch.prompts), batch.num_tokens)]
 
     @override
     async def submit_prompts(self, prompts) -> list[float]:

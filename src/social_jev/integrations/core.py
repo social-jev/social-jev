@@ -157,7 +157,7 @@ class RemoteInferenceClient:
     submission_settings = (
         "MAX_OUTSTANDING_PROMPTS",
         "RESULT_BUFFER_FACTOR",
-        "HTTP_CONCURRENCY",
+        "MAX_CONCURRENT_REQUESTS",
     )
 
     def __init__(self, endpoint: str, token: str):
