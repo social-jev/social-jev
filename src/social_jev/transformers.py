@@ -41,7 +41,14 @@ class TransformersEngine:
 
     async def aprocess(self, batches: CollateStep[PromptBatch]) -> AsyncIterator[list[float]]:
         score_batches = self.score_batches(batches)
-        while (scores := await asyncio.to_thread(lambda: next(score_batches, None))) is not None:
+
+        def next_scores():
+            return next(score_batches, None)
+
+        while True:
+            scores = await asyncio.to_thread(next_scores)
+            if scores is None:
+                return
             yield scores
 
     def score_batches(self, batches: CollateStep[PromptBatch]) -> Iterator[list[float]]:
