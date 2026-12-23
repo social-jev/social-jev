@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import threading
 from collections import deque
-from dataclasses import dataclass, fields
 from functools import partial
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
+
+if TYPE_CHECKING:
+    from .engine import InferenceEngine
 
 
 class Submission[T](NamedTuple):
@@ -20,48 +21,16 @@ class Submission[T](NamedTuple):
 class InferenceQueue:
     """Calls share capacity. Each call retains its own result order."""
 
-    @dataclass(frozen=True, kw_only=True)
-    class Config:
-        max_outstanding_prompts: int | None = None
-        max_outstanding_tokens: int | None = None
-        result_buffer_factor: int = 2
-        max_concurrent_submissions: int | None = None
-
-        def __post_init__(self):
-            if self.max_concurrent_submissions is None and self.max_outstanding_prompts is None:
-                message = "Set max_concurrent_submissions or max_outstanding_prompts."
-                raise ValueError(message)
-            for setting in fields(self):
-                value = getattr(self, setting.name)
-                if value is not None and value <= 0:
-                    message = f"Set SOCIAL_JEV_{setting.name.upper()} to a positive integer."
-                    raise ValueError(message)
-
-        @classmethod
-        def from_environment(cls, settings):
-            defaults = {
-                "MAX_OUTSTANDING_PROMPTS": 2048,
-                "MAX_OUTSTANDING_TOKENS": 2**21,
-                "MAX_CONCURRENT_SUBMISSIONS": 32,
-                "RESULT_BUFFER_FACTOR": cls.result_buffer_factor,
-            }
-            limits = {}
-            for setting in settings:
-                name = f"SOCIAL_JEV_{setting}"
-                value = os.getenv(name, str(defaults[setting]))
-                if not value.isdecimal():
-                    message = f"Set {name} to a positive integer. Got {value!r}."
-                    raise ValueError(message)
-                limits[setting.lower()] = int(value)
-            return cls(**limits)
-
-    def __init__(self, config: InferenceQueue.Config, submit_fn):
-        self.config = config
+    def __init__(self, inference_config: InferenceEngine.Config, submit_fn):
+        self.inference_config = inference_config
         self.submit_fn = submit_fn
-        limits = (config.max_concurrent_submissions, config.max_outstanding_prompts)
+        limits = (
+            inference_config.max_concurrent_submissions,
+            inference_config.max_outstanding_prompts,
+        )
         self.max_concurrent_submissions = min(limit for limit in limits if limit is not None)
         self.max_undelivered_submissions = (
-            config.result_buffer_factor * self.max_concurrent_submissions
+            inference_config.result_buffer_factor * self.max_concurrent_submissions
         )
         self.outstanding_requests = 0
         self.outstanding_prompts = 0
@@ -108,13 +77,15 @@ class InferenceQueue:
         while (
             self.outstanding_requests >= self.max_concurrent_submissions
             or (
-                self.config.max_outstanding_prompts is not None
-                and self.outstanding_prompts + prompt_count > self.config.max_outstanding_prompts
+                self.inference_config.max_outstanding_prompts is not None
+                and self.outstanding_prompts + prompt_count
+                > self.inference_config.max_outstanding_prompts
             )
             or (
-                self.config.max_outstanding_tokens is not None
+                self.inference_config.max_outstanding_tokens is not None
                 and self.outstanding_tokens
-                and self.outstanding_tokens + token_count > self.config.max_outstanding_tokens
+                and self.outstanding_tokens + token_count
+                > self.inference_config.max_outstanding_tokens
             )
         ):
             self.capacity_changed.clear()
