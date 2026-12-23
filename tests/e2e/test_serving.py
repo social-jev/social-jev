@@ -540,9 +540,7 @@ def test_preparation_and_decoding_overlap_http(monkeypatch, strategy):  # noqa: 
         encoded = Encoded(prompt_batches(client, prompts()), requests)
         async with asyncio.timeout(10):
             client.queue.loop = asyncio.get_running_loop()
-            results = Processor.__new__(Processor).adecode(
-                client.aprocess(encoded.batches), encoded
-            )
+            results = Processor.__new__(Processor).adecode(client.aprocess(encoded.inputs), encoded)
             first = await anext(results)
             assert first[0].choice == "B"
             allow_last_response.set()
