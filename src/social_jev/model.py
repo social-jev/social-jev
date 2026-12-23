@@ -18,7 +18,13 @@ from transformers import (
 )
 
 from .attention import AttentionMask
-from .data import InferenceBatch, Processor, TrainingBatch
+from .data import (
+    InferenceBatch,
+    Processor,
+    TrainingBatch,
+    batch_size_from_environment,
+    submission_batch_size,
+)
 from .evaluation import evaluate
 from .metrics import accuracy
 from .types import OptimizationResult, Request
@@ -318,13 +324,8 @@ class SocialJev:
         ):
             message = "Use backend='vllm' to configure vLLM splitting and attention."
             raise ValueError(message)
-        if backend == "transformers" and "batch_size" in kwargs:
-            batch_size = kwargs["batch_size"]
-            if type(batch_size) is not int or batch_size < 1:
-                message = "batch_size must be a positive integer"
-                raise ValueError(message)
         if backend == "vllm":
-            from .submission import SubmissionManager  # noqa: PLC0415
+            from .queue import InferenceQueue  # noqa: PLC0415
             from .vllm import engine_settings  # noqa: PLC0415
 
             kwargs = engine_settings(
@@ -339,10 +340,17 @@ class SocialJev:
 
                 engine_class = OfflineVLLM
 
-            kwargs["submissions"] = SubmissionManager.from_environment(
-                engine_class.submission_settings
-            )
-        tokenization_batch_size = Processor.tokenization_batch_size_from_environment()
+            queue_config = InferenceQueue.Config.from_environment(engine_class.submission_settings)
+            kwargs["queue_config"] = queue_config
+            batch_size = submission_batch_size(queue_config.max_outstanding_prompts)
+            max_tokens = queue_config.max_outstanding_tokens
+        else:
+            batch_size = kwargs.pop("batch_size", 1)
+            if type(batch_size) is not int or batch_size < 1:
+                message = "batch_size must be a positive integer"
+                raise ValueError(message)
+            max_tokens = None
+        tokenization_batch_size = batch_size_from_environment("SOCIAL_JEV_TOKENIZATION_BATCH_SIZE")
         if isinstance(model, Path):
             model = model.expanduser().resolve()
         else:
@@ -367,6 +375,8 @@ class SocialJev:
         processor = Processor(
             cast("PreTrainedTokenizerBase", tokenizer),
             tokenization_batch_size=tokenization_batch_size,
+            batch_size=batch_size,
+            max_tokens=max_tokens,
             splitting_strategy=splitting_strategy,
             max_model_len=engine.max_model_len,
         )
@@ -423,7 +433,7 @@ class SocialJev:
             results = self.engine.query(requests)
         else:
             encoded = self.processor.encode(iter(requests))
-            scores = self.engine.process(encoded.inputs)
+            scores = self.engine.process(encoded.batches)
             results = self.processor.decode(scores, encoded)
 
         return results if streaming else list(results)
@@ -446,7 +456,7 @@ class SocialJev:
             results = self.engine.aquery(requests)
         else:
             encoded = self.processor.encode(iter(requests))
-            scores = self.engine.aprocess(encoded.inputs)
+            scores = self.engine.aprocess(encoded.batches)
             results = self.processor.adecode(scores, encoded)
 
         return results if streaming else collect_results(results)

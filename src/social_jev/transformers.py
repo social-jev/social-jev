@@ -3,17 +3,16 @@
 from __future__ import annotations
 
 import asyncio
-from itertools import batched
 from threading import Lock
 from typing import TYPE_CHECKING, cast
 
 import torch
 
-from .data import InferenceBatch, TokenizedSample
+from .data import CollateStep, InferenceBatch, PromptBatch, TokenizedSample
 from .model import SocialJevModel
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterable, Iterator
+    from collections.abc import AsyncIterator, Iterator
 
     from transformers import PreTrainedTokenizerBase
 
@@ -23,41 +22,37 @@ class TransformersEngine:
 
     Args:
         model: Self-contained checkpoint path or Hugging Face repository.
-        batch_size: Maximum number of option sequences per forward pass.
 
     Examples:
         >>> engine = TransformersEngine(model)  # doctest: +SKIP
-        >>> list(engine.process([]))  # doctest: +SKIP
-        []
     """
 
-    def __init__(self, model, *, batch_size: int = 1, **kwargs):
-        self.batch_size = batch_size
+    def __init__(self, model, **kwargs):
         self.forward_lock = Lock()
         self.model = SocialJevModel.from_pretrained(model, **kwargs).eval()
         self.tokenizer = cast("PreTrainedTokenizerBase", self.model.tokenizer)
         self.max_model_len = self.model.config.backbone_config.max_position_embeddings
         self.pad_id = self.tokenizer.pad_token_id
 
-    def process(self, inputs: Iterable[TokenizedSample]) -> Iterator[float]:
+    def process(self, batches: CollateStep[PromptBatch]) -> Iterator[float]:
         """Lists and one-shot sources use the same bounded forward passes."""
-        for scores in self.score_batches(inputs):
+        for scores in self.score_batches(batches):
             yield from scores
 
-    async def aprocess(self, inputs: Iterable[TokenizedSample]) -> AsyncIterator[list[float]]:
-        batches = self.score_batches(inputs)
-        while (scores := await asyncio.to_thread(lambda: next(batches, None))) is not None:
+    async def aprocess(self, batches: CollateStep[PromptBatch]) -> AsyncIterator[list[float]]:
+        score_batches = self.score_batches(batches)
+        while (scores := await asyncio.to_thread(lambda: next(score_batches, None))) is not None:
             yield scores
 
-    def score_batches(self, inputs: Iterable[TokenizedSample]) -> Iterator[list[float]]:
-        for batch in batched(inputs, self.batch_size):
+    def score_batches(self, batches: CollateStep[PromptBatch]) -> Iterator[list[float]]:
+        while (batch := batches.next()) is not None:
             # Concurrent callers share one model and its forward-pass memory budget.
             with self.forward_lock:
-                scores = self.process_batch(batch)
+                scores = self.process_batch(batch.prompts)
             yield scores
 
     @torch.inference_mode()
-    def process_batch(self, inputs: tuple[TokenizedSample, ...]) -> list[float]:
+    def process_batch(self, inputs: list[TokenizedSample]) -> list[float]:
         assert self.model is not None
         batch = InferenceBatch.from_inputs([sample.ids for sample in inputs], self.pad_id).to(
             self.model.device

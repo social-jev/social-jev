@@ -17,7 +17,7 @@ class Submission[T](NamedTuple):
     token_count: int
 
 
-class SubmissionManager:
+class InferenceQueue:
     """Calls share capacity. Each call retains its own result order."""
 
     @dataclass(frozen=True, kw_only=True)
@@ -25,7 +25,6 @@ class SubmissionManager:
         max_outstanding_prompts: int = 2048
         max_outstanding_tokens: int | None = 2**21
         result_buffer_factor: int = 2
-        submission_batch_size: int = 64
         http_concurrency: int | None = 32
 
         def __post_init__(self):
@@ -52,15 +51,9 @@ class SubmissionManager:
                 limits["max_outstanding_tokens"] = None
             return cls(**limits)
 
-    @classmethod
-    def from_environment(cls, settings):
-        return cls(cls.Config.from_environment(settings))
-
-    def __init__(self, config: SubmissionManager.Config):
+    def __init__(self, config: InferenceQueue.Config, submit_fn):
         self.config = config
-        self.submission_batch_size = min(
-            config.submission_batch_size, config.max_outstanding_prompts
-        )
+        self.submit_fn = submit_fn
         self.max_concurrent_requests = min(
             config.http_concurrency or config.max_outstanding_prompts,
             config.max_outstanding_prompts,
@@ -75,26 +68,6 @@ class SubmissionManager:
         self.active_submissions: set[asyncio.Task] = set()
         self.stopping = False
         self.shutdown_lock = threading.Lock()
-
-    def batches(self, inputs, *, tokenized: bool):
-        """Bound each preparation step before allocating layouts or HTTP bodies."""
-        batch = []
-        token_count = 0
-        token_limit = self.config.max_outstanding_tokens
-        for prompt in inputs:
-            prompt_tokens = len(prompt) if tokenized else 0
-            if batch and token_limit is not None and token_count + prompt_tokens > token_limit:
-                yield batch, token_count
-                batch = []
-                token_count = 0
-            batch.append(prompt)
-            token_count += prompt_tokens
-            if len(batch) == self.submission_batch_size:
-                yield batch, token_count
-                batch = []
-                token_count = 0
-        if batch:
-            yield batch, token_count
 
     def start(self):
         self.loop = asyncio.new_event_loop()
@@ -172,7 +145,7 @@ class SubmissionManager:
         submission_task.add_done_callback(self.active_submissions.discard)
         return submission_task
 
-    async def ordered_results(self, prepared_requests, submit):
+    async def ordered_results(self, prepared_requests):
         """Each preparation step can supply several independently submitted requests."""
         submitted_requests = deque()
         submission_available = asyncio.Event()
@@ -187,7 +160,7 @@ class SubmissionManager:
                         await self.acquire_submission_capacity(
                             request.prompt_count, request.token_count
                         )
-                        submission = group.create_task(submit(request.payload))
+                        submission = group.create_task(self.submit_fn(request.payload))
                         # Waiting for ordered delivery to free capacity would let one
                         # slow request block new work even after other requests finish.
                         submission.add_done_callback(
@@ -255,8 +228,9 @@ class SubmissionManager:
                 return None
             return asyncio.run_coroutine_threadsafe(close(), self.loop)
 
-    def results(self, responses):
+    def submit(self, requests):
         """One transfer between threads carries all consecutive available results."""
+        responses = self.ordered_results(requests)
         try:
             while (batch := self.next_response(responses).result()) is not None:
                 yield from batch
@@ -265,7 +239,8 @@ class SubmissionManager:
             if cleanup is not None:
                 cleanup.result()
 
-    async def async_batches(self, responses):
+    async def asubmit(self, requests):
+        responses = self.ordered_results(requests)
         try:
             while (batch := await asyncio.wrap_future(self.next_response(responses))) is not None:
                 yield batch

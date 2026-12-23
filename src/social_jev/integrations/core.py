@@ -8,6 +8,7 @@ import os
 from abc import ABC, abstractmethod
 from contextlib import ExitStack, aclosing, asynccontextmanager
 from functools import wraps
+from itertools import batched
 from pathlib import Path
 from secrets import compare_digest, token_urlsafe
 from time import monotonic, sleep
@@ -19,8 +20,9 @@ import cloudpickle
 import orjson
 from pydantic import TypeAdapter
 
-from social_jev.http import HttpClient, http_batches
-from social_jev.submission import SubmissionManager
+from social_jev.data import submission_batch_size
+from social_jev.http import HttpClient
+from social_jev.queue import InferenceQueue, Submission
 from social_jev.types import QueryResult, Request
 
 from .utils import delete_authentication_token
@@ -155,7 +157,6 @@ class RemoteInferenceClient:
     submission_settings = (
         "MAX_OUTSTANDING_PROMPTS",
         "RESULT_BUFFER_FACTOR",
-        "SUBMISSION_BATCH_SIZE",
         "HTTP_CONCURRENCY",
     )
 
@@ -165,27 +166,29 @@ class RemoteInferenceClient:
             message = "Remote endpoints require HTTPS"
             raise ValueError(message)
         # HF Jobs consumes Authorization before forwarding requests.
-        self.submissions = SubmissionManager.from_environment(self.submission_settings)
+        config = InferenceQueue.Config.from_environment(self.submission_settings)
+        self.batch_size = submission_batch_size(config.max_outstanding_prompts)
+        self.queue = InferenceQueue(config=config, submit_fn=self.submit_requests)
         self.client = HttpClient(self.endpoint, headers={"X-Api-Key": token}, trust_env=True)
         self.shutdown_requested = False
         # As with the vLLM client, one loop owns reusable HTTP connections even
         # when query() and aquery() are called from different caller loops.
-        self.submissions.start()
+        self.queue.start()
 
     async def submit_requests(self, requests):
         body = orjson.dumps(REQUEST_LIST.dump_python(requests))
         response = await self.client.request("POST", "query", body=body)
         return QUERY_RESULTS.validate_json(response)
 
-    def ordered_predictions(self, requests):
-        batches = http_batches(requests, self.submissions, tokenized=False)
-        return self.submissions.ordered_results(batches, self.submit_requests)
+    def prepare_requests(self, requests):
+        for batch in batched(requests, self.batch_size):
+            yield [Submission(payload=list(batch), prompt_count=len(batch), token_count=0)]
 
     def query(self, requests):
-        return self.submissions.results(self.ordered_predictions(requests))
+        return self.queue.submit(self.prepare_requests(requests))
 
     async def aquery(self, requests):
-        responses = self.submissions.async_batches(self.ordered_predictions(requests))
+        responses = self.queue.asubmit(self.prepare_requests(requests))
         async with aclosing(responses):
             async for predictions in responses:
                 for prediction in predictions:
@@ -196,7 +199,7 @@ class RemoteInferenceClient:
         while monotonic() < deadline:
             try:
                 response = asyncio.run_coroutine_threadsafe(
-                    self.client.request("GET", "ready", timeout=10), self.submissions.loop
+                    self.client.request("GET", "ready", timeout=10), self.queue.loop
                 ).result()
             except aiohttp.ClientResponseError as error:
                 if error.status not in {502, 503, 504}:
@@ -214,22 +217,22 @@ class RemoteInferenceClient:
 
     def close(self) -> None:
         """Close local HTTP resources without stopping the remote deployment."""
-        self.submissions.close(self.client.close)
+        self.queue.close(self.client.close)
 
     async def request_shutdown(self):
-        await self.submissions.cancel_pending_submissions()
+        await self.queue.cancel_pending_submissions()
         try:
             await self.client.request("POST", "stop", timeout=30)
         except (aiohttp.ClientError, TimeoutError):
             # A failed stop may leave the deployment running. Allow a retry.
-            self.submissions.stopping = False
+            self.queue.stopping = False
             raise
 
     def stop(self) -> None:
         """Request shutdown without claiming that the provider has finished stopping."""
         if self.shutdown_requested:
             return
-        asyncio.run_coroutine_threadsafe(self.request_shutdown(), self.submissions.loop).result()
+        asyncio.run_coroutine_threadsafe(self.request_shutdown(), self.queue.loop).result()
         self.shutdown_requested = True
         self.close()
         print("Shutdown requested.", flush=True)

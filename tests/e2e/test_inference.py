@@ -184,7 +184,7 @@ def test_packed_transformers_matches_independent_candidates(checkpoint):
     model = SocialJev.from_pretrained(checkpoint)
     items = requests()
     encoded = model.processor.encode(items)
-    expected = list(model.processor.decode(model.engine.process(encoded.inputs), encoded))
+    expected = list(model.processor.decode(model.engine.process(encoded.batches), encoded))
 
     batch = packed_batches(
         FormatStep(items), model.processor.tokenizer, seq_len=256, local_batch_size=1
