@@ -9,11 +9,13 @@ from social_jev.attention import AttentionMask
 from social_jev.data import (
     CollateStep,
     PackAndPadStep,
+    PromptBatch,
     Sample,
     SampleStep,
     SplitStep,
     Step,
     TokenizedSample,
+    TrainingBatch,
 )
 
 
@@ -190,7 +192,7 @@ def test_collation_aligns_labels_and_positions_including_partial_batch():
         ),
     ]
     packed = PackAndPadStep(Source(samples), 6, 99)
-    batches = CollateStep(packed, local_batch_size=3)
+    batches = CollateStep(packed, batch_size=3, batch_type=TrainingBatch)
     batch = batches.next()
     assert batch is not None
     assert batch.input_ids.shape == (2, 6)
@@ -206,7 +208,9 @@ def test_collation_aligns_labels_and_positions_including_partial_batch():
 def test_packed_attention_preserves_examples_and_isolates_options_and_samples():
     roles = ["state", "query", "example", "example", "option", "option", "state", "query", "option"]
     source = Source([tokenized([1] * len(roles), roles)])
-    batch = CollateStep(PackAndPadStep(source, 10, 99), local_batch_size=1).next()
+    batch = CollateStep(
+        PackAndPadStep(source, 10, 99), batch_size=1, batch_type=TrainingBatch
+    ).next()
     assert batch is not None
     mask = create_mask(AttentionMask(batch).value.mask_mod, 1, 1, 10, 10, device="cpu")
     visible = [
@@ -227,3 +231,16 @@ def test_packed_attention_preserves_examples_and_isolates_options_and_samples():
     torch.testing.assert_close(mask[0, 0], expected)
     assert batch.position_ids.dtype == torch.long
     assert batch.position_ids.tolist() == [[0, 1, 2, 2, 3, 3, 0, 1, 2, 0]]
+
+
+def test_prompt_collation_keeps_the_first_prompt_that_does_not_fit():
+    prompts = [tokenized([n], ["state"]) for n in (4, 4, 6, 3, 2, 14, 1)]
+    source = Source(prompts)
+    batches = CollateStep(source, batch_size=3, batch_type=PromptBatch, max_tokens=12)
+    first = batches.next()
+    assert first is not None
+    assert first.prompts == prompts[:2]
+    assert source.reads == 3
+    remaining = list(iter(batches.next, None))
+    assert [batch.num_tokens for batch in remaining] == [11, 14, 1]
+    assert [prompt for batch in remaining for prompt in batch.prompts] == prompts[2:]

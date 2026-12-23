@@ -19,8 +19,8 @@ import aiohttp
 import msgspec
 import orjson
 
-from ..http import HttpClient, http_batches
-from ..submission import SubmissionManager
+from ..http import HttpClient
+from ..queue import InferenceQueue, Submission
 from .engine import VLLMEngine
 
 if TYPE_CHECKING:
@@ -69,10 +69,10 @@ class OnlineVLLM(VLLMEngine):
 
     submission_settings = (*VLLMEngine.submission_settings, "HTTP_CONCURRENCY")
 
-    def __init__(self, model, *, splitting_strategy="state", submissions=None, **settings):
+    def __init__(self, model, *, splitting_strategy="state", queue_config=None, **settings):
         super().__init__(
             splitting_strategy,
-            submissions or SubmissionManager.from_environment(self.submission_settings),
+            queue_config or InferenceQueue.Config.from_environment(self.submission_settings),
         )
         if importlib.util.find_spec("vllm") is None:
             message = 'Install the optional backend with uv pip install "social-jev[vllm]" on Linux'
@@ -104,7 +104,7 @@ class OnlineVLLM(VLLMEngine):
             *arguments,
         ]
         self.server_process = subprocess.Popen(command, start_new_session=True)
-        self.submissions.start()
+        self.queue.start()
         self.client = HttpClient(self.url)
         try:
             self.wait_ready()
@@ -121,7 +121,7 @@ class OnlineVLLM(VLLMEngine):
             try:
                 asyncio.run_coroutine_threadsafe(
                     self.client.request("GET", "health", timeout=1, expected_status=HTTPStatus.OK),
-                    self.submissions.loop,
+                    self.queue.loop,
                 ).result()
             except (aiohttp.ClientError, TimeoutError):
                 time.sleep(0.1)
@@ -129,11 +129,12 @@ class OnlineVLLM(VLLMEngine):
                 return
 
     @override
-    def prepare_requests(self, prompts):
-        return http_batches(prompts, self.submissions, tokenized=True)
+    def prepare_requests(self, batches):
+        while (batch := batches.next()) is not None:
+            yield [Submission(batch.prompts, len(batch.prompts), batch.num_tokens)]
 
     @override
-    async def submit(self, prompts) -> list[float]:
+    async def submit_prompts(self, prompts) -> list[float]:
         if self.splitting_strategy == "state":
             return await self.submit_states(prompts)
         return await self.submit_options(prompts)
@@ -171,7 +172,7 @@ class OnlineVLLM(VLLMEngine):
     @override
     def stop(self):
         try:
-            self.submissions.close(self.client.close)
+            self.queue.close(self.client.close)
         finally:
             if self.server_process.poll() is None:
                 os.killpg(self.server_process.pid, signal.SIGTERM)

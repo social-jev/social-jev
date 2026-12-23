@@ -4,14 +4,6 @@ from http import HTTPStatus
 
 import aiohttp
 
-from .submission import Submission
-
-
-def http_batches(inputs, submissions, *, tokenized: bool):
-    """Both endpoints accept complete inputs. Only /pooling knows the token count."""
-    for batch, token_count in submissions.batches(inputs, tokenized=tokenized):
-        yield [Submission(payload=batch, prompt_count=len(batch), token_count=token_count)]
-
 
 class HttpClient:
     """One connection pool per inference client, owned by its event loop."""
