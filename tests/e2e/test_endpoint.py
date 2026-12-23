@@ -534,3 +534,32 @@ def test_remote_proxy_settings_do_not_enable_destination_credentials(
         assert received == [(None, "test")]
     finally:
         client.close()
+
+
+def test_proxy_connect_does_not_receive_endpoint_api_key(monkeypatch):
+    async def check_proxy_headers():
+        received = []
+
+        async def proxy(reader, writer):
+            received.append(await reader.readuntil(b"\r\n\r\n"))
+            # Stop at CONNECT so the test never contacts the destination.
+            writer.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+            await writer.drain()
+            writer.close()
+
+        async with await asyncio.start_server(proxy, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            monkeypatch.setenv("https_proxy", f"http://127.0.0.1:{port}")
+            client = HttpClient(
+                "https://outside.test", headers={"X-Api-Key": "dummy"}, use_environment_proxy=True
+            )
+            try:
+                with pytest.raises(aiohttp.ClientHttpProxyError):
+                    await client.request("GET", "ready", timeout=5)
+            finally:
+                await client.close()
+
+        assert received[0].startswith(b"CONNECT outside.test:443 ")
+        assert b"x-api-key:" not in received[0].lower()
+
+    asyncio.run(check_proxy_headers())
