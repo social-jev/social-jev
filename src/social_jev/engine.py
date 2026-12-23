@@ -1,34 +1,28 @@
-"""Shared vLLM execution for direct calls and local HTTP serving."""
+"""Shared submission and ordered scoring for local inference engines."""
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING
 
-from ..queue import InferenceQueue
+from .queue import InferenceQueue, Submission
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterator
 
-    from ..data import CollateStep, PromptBatch
+    from .data import CollateStep, PromptBatch
 
 
-class VLLMEngine(ABC):
+class InferenceEngine(ABC):
     """Preparation can run ahead while completed scores return in input order."""
 
-    submission_settings = (
-        "MAX_OUTSTANDING_PROMPTS",
-        "MAX_OUTSTANDING_TOKENS",
-        "RESULT_BUFFER_FACTOR",
-    )
-
-    def __init__(self, splitting_strategy: str, config: InferenceQueue.Config):
-        self.splitting_strategy = splitting_strategy
+    def __init__(self, config: InferenceQueue.Config):
         self.queue = InferenceQueue(config=config, submit_fn=self.submit_prompts)
 
-    @abstractmethod
     def prepare_requests(self, batches):
-        """Each prepared request carries its prompt count and token count."""
+        """Submit each batch together by default."""
+        while (batch := batches.next()) is not None:
+            yield [Submission(batch.prompts, len(batch.prompts), batch.num_tokens)]
 
     @abstractmethod
     async def submit_prompts(self, prompts, /) -> list[float]:

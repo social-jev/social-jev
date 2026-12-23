@@ -723,9 +723,9 @@ def batch_size_from_environment(name: str) -> int:
     return int(value)
 
 
-def submission_batch_size(max_outstanding_prompts: int) -> int:
+def submission_batch_size(max_outstanding_prompts: int | None) -> int:
     size = batch_size_from_environment("SOCIAL_JEV_SUBMISSION_BATCH_SIZE")
-    return min(size, max_outstanding_prompts)
+    return size if max_outstanding_prompts is None else min(size, max_outstanding_prompts)
 
 
 def packed_batches(
