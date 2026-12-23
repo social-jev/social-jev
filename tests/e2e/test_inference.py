@@ -319,7 +319,7 @@ def test_transformers_consumes_bounded_batches_for_every_input(
 
 def test_transformers_prepares_the_next_batch_during_inference(checkpoint, monkeypatch):
     monkeypatch.setenv("SOCIAL_JEV_TOKENIZATION_BATCH_SIZE", "1")
-    monkeypatch.setenv("SOCIAL_JEV_MAX_CONCURRENT_REQUESTS", "8")
+    monkeypatch.setenv("SOCIAL_JEV_MAX_CONCURRENT_SUBMISSIONS", "8")
     model = SocialJev.from_pretrained(checkpoint, batch_size=2)
     first_forward = Event()
     second_prepared = Event()
@@ -341,7 +341,7 @@ def test_transformers_prepares_the_next_batch_during_inference(checkpoint, monke
     monkeypatch.setattr(model.engine, "prepare_requests", observe_preparation)
     model.engine.model.register_forward_pre_hook(wait_for_preparation)
     try:
-        assert model.engine.queue.max_concurrent_requests == 1
+        assert model.engine.queue.max_concurrent_submissions == 1
         assert len(model.query([requests()[1]] * 2)) == 2
     finally:
         model.stop()

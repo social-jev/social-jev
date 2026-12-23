@@ -364,7 +364,7 @@ def test_provider_failure_does_not_exit_the_http_server(monkeypatch):
 @pytest.mark.parametrize("asynchronous", [False, True])
 def test_remote_posts_overlap_and_return_in_order(serve_locally, monkeypatch, asynchronous):
     monkeypatch.setenv("SOCIAL_JEV_SUBMISSION_BATCH_SIZE", "2")
-    monkeypatch.setenv("SOCIAL_JEV_MAX_CONCURRENT_REQUESTS", "2")
+    monkeypatch.setenv("SOCIAL_JEV_MAX_CONCURRENT_SUBMISSIONS", "2")
     app = FastAPI()
     # Only the remote engine sees tokenized prompts.
     monkeypatch.setenv("SOCIAL_JEV_MAX_OUTSTANDING_TOKENS", "unused")
@@ -397,7 +397,7 @@ def test_remote_posts_overlap_and_return_in_order(serve_locally, monkeypatch, as
 @pytest.mark.parametrize("asynchronous", [False, True])
 def test_closing_remote_iterator_cancels_pending_posts(monkeypatch, asynchronous):
     monkeypatch.setenv("SOCIAL_JEV_SUBMISSION_BATCH_SIZE", "1")
-    monkeypatch.setenv("SOCIAL_JEV_MAX_CONCURRENT_REQUESTS", "2")
+    monkeypatch.setenv("SOCIAL_JEV_MAX_CONCURRENT_SUBMISSIONS", "2")
     client = RemoteInferenceClient("https://endpoint.test", "token")
     second_post_started = asyncio.Event()
     cancelled = asyncio.Event()

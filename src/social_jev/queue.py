@@ -25,9 +25,12 @@ class InferenceQueue:
         max_outstanding_prompts: int | None = None
         max_outstanding_tokens: int | None = None
         result_buffer_factor: int = 2
-        max_concurrent_requests: int | None = None
+        max_concurrent_submissions: int | None = None
 
         def __post_init__(self):
+            if self.max_concurrent_submissions is None and self.max_outstanding_prompts is None:
+                message = "Set max_concurrent_submissions or max_outstanding_prompts."
+                raise ValueError(message)
             for setting in fields(self):
                 value = getattr(self, setting.name)
                 if value is not None and value <= 0:
@@ -39,7 +42,7 @@ class InferenceQueue:
             defaults = {
                 "MAX_OUTSTANDING_PROMPTS": 2048,
                 "MAX_OUTSTANDING_TOKENS": 2**21,
-                "MAX_CONCURRENT_REQUESTS": 32,
+                "MAX_CONCURRENT_SUBMISSIONS": 32,
                 "RESULT_BUFFER_FACTOR": cls.result_buffer_factor,
             }
             limits = {}
@@ -55,12 +58,10 @@ class InferenceQueue:
     def __init__(self, config: InferenceQueue.Config, submit_fn):
         self.config = config
         self.submit_fn = submit_fn
-        limits = (config.max_concurrent_requests, config.max_outstanding_prompts)
-        self.max_concurrent_requests = min(
-            (limit for limit in limits if limit is not None), default=1
-        )
+        limits = (config.max_concurrent_submissions, config.max_outstanding_prompts)
+        self.max_concurrent_submissions = min(limit for limit in limits if limit is not None)
         self.max_undelivered_submissions = (
-            config.result_buffer_factor * self.max_concurrent_requests
+            config.result_buffer_factor * self.max_concurrent_submissions
         )
         self.outstanding_requests = 0
         self.outstanding_prompts = 0
@@ -105,7 +106,7 @@ class InferenceQueue:
     async def acquire_submission_capacity(self, prompt_count: int, token_count: int):
         # One oversized prompt can run alone.
         while (
-            self.outstanding_requests >= self.max_concurrent_requests
+            self.outstanding_requests >= self.max_concurrent_submissions
             or (
                 self.config.max_outstanding_prompts is not None
                 and self.outstanding_prompts + prompt_count > self.config.max_outstanding_prompts

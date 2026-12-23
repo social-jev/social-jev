@@ -69,7 +69,7 @@ class OnlineVLLM(InferenceEngine):
     """
 
     max_model_len = None
-    submission_settings = (*SUBMISSION_SETTINGS, "MAX_CONCURRENT_REQUESTS")
+    submission_settings = (*SUBMISSION_SETTINGS, "MAX_CONCURRENT_SUBMISSIONS")
 
     def __init__(self, model, *, splitting_strategy="state", queue_config=None, **settings):
         self.splitting_strategy = splitting_strategy
