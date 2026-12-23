@@ -167,8 +167,10 @@ class RemoteInferenceClient:
             message = "Remote endpoints require HTTPS"
             raise ValueError(message)
         # HF Jobs consumes Authorization before forwarding requests.
-        config = InferenceEngine.Config.from_environment(self.submission_settings)
-        self.queue = InferenceQueue(config=config, submit_fn=self.submit_requests)
+        inference_config = InferenceEngine.Config.from_environment(self.submission_settings)
+        self.queue = InferenceQueue(
+            inference_config=inference_config, submit_fn=self.submit_requests
+        )
         self.client = HttpClient(
             self.endpoint, headers={"X-Api-Key": token}, use_environment_proxy=True
         )
@@ -183,7 +185,7 @@ class RemoteInferenceClient:
         return QUERY_RESULTS.validate_json(response)
 
     def prepare_requests(self, requests):
-        for batch in batched(requests, self.queue.config.submission_batch_size):
+        for batch in batched(requests, self.queue.inference_config.submission_batch_size):
             yield [Submission(payload=list(batch), prompt_count=len(batch), token_count=0)]
 
     def query(self, requests):

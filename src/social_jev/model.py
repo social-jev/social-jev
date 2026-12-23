@@ -338,7 +338,9 @@ class SocialJev:
 
                 engine_class = OfflineVLLM
 
-            config = InferenceEngine.Config.from_environment(engine_class.submission_settings)
+            inference_config = InferenceEngine.Config.from_environment(
+                engine_class.submission_settings
+            )
         else:
             from .transformers import TransformersEngine  # noqa: PLC0415
 
@@ -346,7 +348,7 @@ class SocialJev:
             if type(batch_size) is not int or batch_size < 1:
                 message = "batch_size must be a positive integer"
                 raise ValueError(message)
-            config = TransformersEngine.inference_config(batch_size)
+            inference_config = TransformersEngine.inference_config(batch_size)
         if isinstance(model, Path):
             model = model.expanduser().resolve()
         else:
@@ -360,15 +362,15 @@ class SocialJev:
                 "revision"
             )
         if backend == "transformers":
-            engine = TransformersEngine(model, inference_config=config, **kwargs)
+            engine = TransformersEngine(model, inference_config=inference_config, **kwargs)
             tokenizer = engine.tokenizer
         else:
             model = str(model)
             tokenizer = AutoTokenizer.from_pretrained(model, revision=kwargs.get("revision"))
-            engine = engine_class(model, inference_config=config, **kwargs)
+            engine = engine_class(model, inference_config=inference_config, **kwargs)
         processor = Processor(
             cast("PreTrainedTokenizerBase", tokenizer),
-            config=config,
+            inference_config=inference_config,
             splitting_strategy=splitting_strategy,
             max_model_len=engine.max_model_len,
         )

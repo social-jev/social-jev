@@ -748,13 +748,13 @@ class Processor:
         *,
         splitting_strategy: Literal["option", "state"] = "option",
         max_model_len: int | None = None,
-        config: InferenceEngine.Config | None = None,
+        inference_config: InferenceEngine.Config | None = None,
     ):
         """Store immutable preparation settings; each encode builds its own chain."""
         self.tokenizer = tokenizer
         self.splitting_strategy = splitting_strategy
         self.max_model_len = max_model_len
-        self.config = config or InferenceEngine.Config(
+        self.inference_config = inference_config or InferenceEngine.Config(
             submission_batch_size=1, max_concurrent_submissions=1
         )
 
@@ -778,7 +778,7 @@ class Processor:
         tokenized = TokenizeStep(
             formatted,
             self.tokenizer,
-            batch_size=self.config.tokenization_batch_size,
+            batch_size=self.inference_config.tokenization_batch_size,
             cache_messages=True,
         )
         split = SplitStep(
@@ -786,9 +786,9 @@ class Processor:
         )
         batches = CollateStep(
             split,
-            batch_size=self.config.submission_batch_size,
+            batch_size=self.inference_config.submission_batch_size,
             batch_type=PromptBatch,
-            max_tokens=self.config.max_outstanding_tokens,
+            max_tokens=self.inference_config.max_outstanding_tokens,
         )
         return Encoded(batches, requests if isinstance(requests, list) else pending_requests)
 

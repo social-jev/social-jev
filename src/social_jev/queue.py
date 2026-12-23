@@ -21,13 +21,16 @@ class Submission[T](NamedTuple):
 class InferenceQueue:
     """Calls share capacity. Each call retains its own result order."""
 
-    def __init__(self, config: InferenceEngine.Config, submit_fn):
-        self.config = config
+    def __init__(self, inference_config: InferenceEngine.Config, submit_fn):
+        self.inference_config = inference_config
         self.submit_fn = submit_fn
-        limits = (config.max_concurrent_submissions, config.max_outstanding_prompts)
+        limits = (
+            inference_config.max_concurrent_submissions,
+            inference_config.max_outstanding_prompts,
+        )
         self.max_concurrent_submissions = min(limit for limit in limits if limit is not None)
         self.max_undelivered_submissions = (
-            config.result_buffer_factor * self.max_concurrent_submissions
+            inference_config.result_buffer_factor * self.max_concurrent_submissions
         )
         self.outstanding_requests = 0
         self.outstanding_prompts = 0
@@ -74,13 +77,15 @@ class InferenceQueue:
         while (
             self.outstanding_requests >= self.max_concurrent_submissions
             or (
-                self.config.max_outstanding_prompts is not None
-                and self.outstanding_prompts + prompt_count > self.config.max_outstanding_prompts
+                self.inference_config.max_outstanding_prompts is not None
+                and self.outstanding_prompts + prompt_count
+                > self.inference_config.max_outstanding_prompts
             )
             or (
-                self.config.max_outstanding_tokens is not None
+                self.inference_config.max_outstanding_tokens is not None
                 and self.outstanding_tokens
-                and self.outstanding_tokens + token_count > self.config.max_outstanding_tokens
+                and self.outstanding_tokens + token_count
+                > self.inference_config.max_outstanding_tokens
             )
         ):
             self.capacity_changed.clear()

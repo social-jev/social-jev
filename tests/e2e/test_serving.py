@@ -289,7 +289,7 @@ def prompt_batches(engine, prompts):
     source = iter(prompts)
     parent = Mock()
     parent.next.side_effect = lambda: next(source, None)
-    config = engine.queue.config
+    config = engine.queue.inference_config
     return CollateStep(
         parent,
         batch_size=config.submission_batch_size,
@@ -582,7 +582,7 @@ def test_streaming_from_one_shot_inputs(checkpoint, monkeypatch, strategy):
     client.queue.start()
     processor = Processor(
         PreTrainedTokenizerFast.from_pretrained(checkpoint),
-        config=client.queue.config,
+        inference_config=client.queue.inference_config,
         splitting_strategy=strategy,
     )
     model = SocialJev(processor, client)
@@ -623,7 +623,8 @@ def test_cancel_stream_releases_http_capacity(checkpoint, monkeypatch):
     monkeypatch.setenv("SOCIAL_JEV_MAX_CONCURRENT_SUBMISSIONS", "1")
     client = submission_server("option")
     processor = Processor(
-        PreTrainedTokenizerFast.from_pretrained(checkpoint), config=client.queue.config
+        PreTrainedTokenizerFast.from_pretrained(checkpoint),
+        inference_config=client.queue.inference_config,
     )
     model = SocialJev(processor, client)
     request = Request(state="S", queries=[Query(text="Q", options=["A", "B"])])

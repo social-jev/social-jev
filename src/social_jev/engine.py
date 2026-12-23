@@ -64,8 +64,10 @@ class InferenceEngine(ABC):
                 limits[setting.lower()] = int(value)
             return cls(**(limits | overrides))
 
-    def __init__(self, config: InferenceEngine.Config):
-        self.queue = InferenceQueue(config=config, submit_fn=self.submit_prompts)
+    def __init__(self, inference_config: InferenceEngine.Config):
+        self.queue = InferenceQueue(
+            inference_config=inference_config, submit_fn=self.submit_prompts
+        )
 
     def prepare_requests(self, batches):
         """Submit each batch together by default."""

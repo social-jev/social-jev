@@ -127,8 +127,8 @@ def test_local_queries_share_engine_and_keep_results_with_their_call(  # noqa: C
             await pending
 
     try:
-        assert model.processor.config is model.engine.queue.config
-        assert model.processor.config.submission_batch_size == 2
+        assert model.processor.inference_config is model.engine.queue.inference_config
+        assert model.processor.inference_config.submission_batch_size == 2
         assert model.query(items[0]) == expected[0]
         assert list(model.query(iter(items), streaming=True)) == expected[0] + expected[1]
         assert model.query([]) == []
