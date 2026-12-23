@@ -22,7 +22,13 @@ from social_jev.attention import (
     AttentionMask,
     flex_attention_layout,
 )
-from social_jev.data import Processor, TokenizedSample, TrainingBatch
+from social_jev.data import (
+    CollateStep,
+    Processor,
+    PromptBatch,
+    TokenizedSample,
+    TrainingBatch,
+)
 from social_jev.vllm import engine_settings, resolve_attention_backend, state_pooling_params
 from social_jev.vllm.server import cli_arguments
 
@@ -251,6 +257,8 @@ def test_local_state_pooling_transport(monkeypatch):
             yield SimpleNamespace(finished=True, outputs=SimpleNamespace(data=torch.tensor(scores)))
 
     engine = offline.OfflineVLLM.__new__(offline.OfflineVLLM)
+    monkeypatch.setenv("SOCIAL_JEV_MAX_OUTSTANDING_PROMPTS", "2")
+    config = engine.Config.from_environment(engine.submission_settings)
     engine.request_ids = count()
     engine.llm = Engine()
     engine.splitting_strategy = "state"
@@ -259,8 +267,19 @@ def test_local_state_pooling_transport(monkeypatch):
         TokenizedSample([1, 2, 3, 4], [0, 1, 2, 3], ["state", "query", "option", "option"])
     ] * 2
     engine.attention_backend = "flex"
-    requests = next(engine.prepare_requests(prompts))
-    assert [asyncio.run(engine.submit(request)) for request, _, _ in requests] == [[3, 4], [3, 4]]
+    source = iter(prompts * 2)
+    parent = Mock()
+    parent.next.side_effect = lambda: next(source, None)
+    batches = engine.prepare_requests(
+        CollateStep(parent, config.submission_batch_size, PromptBatch)
+    )
+    requests = next(batches)
+    assert len(requests) == 2
+    assert len(next(batches)) == 2
+    assert [asyncio.run(engine.submit_prompts(request)) for request, _, _ in requests] == [
+        [3, 4],
+        [3, 4],
+    ]
     assert submitted_params[0] is not submitted_params[1]
     assert not hasattr(engine.pooling_params, "extra_kwargs")
 
@@ -270,7 +289,8 @@ def test_state_layout_is_built_at_submission(checkpoint, monkeypatch):
     model = SocialJev.from_pretrained(checkpoint)
     request = Request(state="S", queries=[Query(text=q, options=["A", "B"]) for q in ("Q", "R")])
     processor = Processor(model.processor.tokenizer, splitting_strategy="state")
-    [sample] = processor.encode(request).inputs
+    [batch] = iter(processor.encode(request).inputs.next, None)
+    [sample] = batch.prompts
     assert isinstance(sample, TokenizedSample)
     assert sample.attention_layout is None
     params = state_pooling_params(sample, "flex")
@@ -314,7 +334,7 @@ def test_scheduled_states_preserve_masks_positions_and_raw_scores(checkpoint, st
         encoded = processor.encode(passages)
         # Request slots can be non-contiguous and differ from incoming request order.
         schedule = [1, 0, 2]
-        samples = list(encoded.inputs)
+        samples = [prompt for batch in iter(encoded.inputs.next, None) for prompt in batch.prompts]
         ids = [samples[i].ids for i in schedule]
         lengths = list(map(len, ids))
         n = sum(lengths)
@@ -362,7 +382,12 @@ def test_scheduled_states_preserve_masks_positions_and_raw_scores(checkpoint, st
                 row, layout.attention_layout.full_kv_indices[0, 0, row, :full_count].long()
             ] = True
         mask = (visible & present) | full_table[tile[:, None], tile[None, :]]
-        candidates = list(baseline.processor.encode([passages[i] for i in schedule]).inputs)
+        ordered = [passages[i] for i in schedule]
+        candidates = [
+            prompt
+            for batch in iter(baseline.processor.encode(ordered).inputs.next, None)
+            for prompt in batch.prompts
+        ]
         packed_ids = torch.tensor([token for sequence in ids for token in sequence])
         for end, expected in zip(layout.option_positions, candidates, strict=True):
             allowed = mask[0, 0, end]
@@ -381,7 +406,9 @@ def test_scheduled_states_preserve_masks_positions_and_raw_scores(checkpoint, st
 
         assert [len(row) for row in scores] == [2, 5, 64]
         flat = torch.cat(scores).tolist()
-        assert flat == pytest.approx(list(baseline.engine.process(candidates)), abs=1e-5)
+        assert flat == pytest.approx(
+            list(baseline.engine.process(baseline.processor.encode(ordered).inputs)), abs=1e-5
+        )
         if replacement == "A":
             original = flat
         else:

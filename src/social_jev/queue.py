@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import threading
 from collections import deque
-from dataclasses import dataclass, fields
 from functools import partial
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
+
+if TYPE_CHECKING:
+    from .engine import InferenceEngine
 
 
 class Submission[T](NamedTuple):
@@ -17,54 +18,19 @@ class Submission[T](NamedTuple):
     token_count: int
 
 
-class SubmissionManager:
+class InferenceQueue:
     """Calls share capacity. Each call retains its own result order."""
 
-    @dataclass(frozen=True, kw_only=True)
-    class Config:
-        max_outstanding_prompts: int = 2048
-        max_outstanding_tokens: int | None = 2**21
-        result_buffer_factor: int = 2
-        http_batch_size: int = 64
-        http_concurrency: int | None = 32
-
-        def __post_init__(self):
-            for setting in fields(self):
-                value = getattr(self, setting.name)
-                if value is not None and value <= 0:
-                    message = f"Set SOCIAL_JEV_{setting.name.upper()} to a positive integer."
-                    raise ValueError(message)
-
-        @classmethod
-        def from_environment(cls, settings):
-            limits: dict = {}
-            for setting in settings:
-                name = f"SOCIAL_JEV_{setting}"
-                value = os.getenv(name)
-                if value is not None:
-                    if not value.isdecimal():
-                        message = f"Set {name} to a positive integer. Got {value!r}."
-                        raise ValueError(message)
-                    limits[setting.lower()] = int(value)
-            if "HTTP_CONCURRENCY" not in settings:
-                limits["http_concurrency"] = None
-            if "MAX_OUTSTANDING_TOKENS" not in settings:
-                limits["max_outstanding_tokens"] = None
-            return cls(**limits)
-
-    @classmethod
-    def from_environment(cls, settings):
-        return cls(cls.Config.from_environment(settings))
-
-    def __init__(self, config: SubmissionManager.Config):
-        self.config = config
-        self.prompts_per_request = min(config.http_batch_size, config.max_outstanding_prompts)
-        self.max_concurrent_requests = min(
-            config.http_concurrency or config.max_outstanding_prompts,
-            config.max_outstanding_prompts,
+    def __init__(self, inference_config: InferenceEngine.Config, submit_fn):
+        self.inference_config = inference_config
+        self.submit_fn = submit_fn
+        limits = (
+            inference_config.max_concurrent_submissions,
+            inference_config.max_outstanding_prompts,
         )
+        self.max_concurrent_submissions = min(limit for limit in limits if limit is not None)
         self.max_undelivered_submissions = (
-            config.result_buffer_factor * self.max_concurrent_requests
+            inference_config.result_buffer_factor * self.max_concurrent_submissions
         )
         self.outstanding_requests = 0
         self.outstanding_prompts = 0
@@ -109,12 +75,17 @@ class SubmissionManager:
     async def acquire_submission_capacity(self, prompt_count: int, token_count: int):
         # One oversized prompt can run alone.
         while (
-            self.outstanding_requests >= self.max_concurrent_requests
-            or self.outstanding_prompts + prompt_count > self.config.max_outstanding_prompts
+            self.outstanding_requests >= self.max_concurrent_submissions
             or (
-                self.config.max_outstanding_tokens is not None
+                self.inference_config.max_outstanding_prompts is not None
+                and self.outstanding_prompts + prompt_count
+                > self.inference_config.max_outstanding_prompts
+            )
+            or (
+                self.inference_config.max_outstanding_tokens is not None
                 and self.outstanding_tokens
-                and self.outstanding_tokens + token_count > self.config.max_outstanding_tokens
+                and self.outstanding_tokens + token_count
+                > self.inference_config.max_outstanding_tokens
             )
         ):
             self.capacity_changed.clear()
@@ -150,7 +121,7 @@ class SubmissionManager:
         submission_task.add_done_callback(self.active_submissions.discard)
         return submission_task
 
-    async def ordered_results(self, prepared_requests, submit):
+    async def ordered_results(self, prepared_requests):
         """Each preparation step can supply several independently submitted requests."""
         submitted_requests = deque()
         submission_available = asyncio.Event()
@@ -165,7 +136,7 @@ class SubmissionManager:
                         await self.acquire_submission_capacity(
                             request.prompt_count, request.token_count
                         )
-                        submission = group.create_task(submit(request.payload))
+                        submission = group.create_task(self.submit_fn(request.payload))
                         # Waiting for ordered delivery to free capacity would let one
                         # slow request block new work even after other requests finish.
                         submission.add_done_callback(
@@ -233,8 +204,9 @@ class SubmissionManager:
                 return None
             return asyncio.run_coroutine_threadsafe(close(), self.loop)
 
-    def results(self, responses):
+    def submit(self, requests):
         """One transfer between threads carries all consecutive available results."""
+        responses = self.ordered_results(requests)
         try:
             while (batch := self.next_response(responses).result()) is not None:
                 yield from batch
@@ -243,7 +215,8 @@ class SubmissionManager:
             if cleanup is not None:
                 cleanup.result()
 
-    async def async_batches(self, responses):
+    async def asubmit(self, requests):
+        responses = self.ordered_results(requests)
         try:
             while (batch := await asyncio.wrap_future(self.next_response(responses))) is not None:
                 yield batch

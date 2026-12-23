@@ -332,9 +332,10 @@ class Telemetry:
 def candidate_lengths(model: SocialJev, requests: list[Request]) -> list[int]:
     """Measure complete candidates before timing and reject oversized passages."""
     lengths = [
-        len(ids)
-        for batch in batched(requests, 128)
-        for ids in model.processor.encode(list(batch)).inputs
+        len(prompt)
+        for request_batch in batched(requests, 128)
+        for batch in iter(model.processor.encode(list(request_batch)).inputs.next, None)
+        for prompt in batch.prompts
     ]
     if max(lengths) > MAX_MODEL_LEN:
         message = f"Longest candidate is {max(lengths)} tokens; max_model_len is {MAX_MODEL_LEN}"

@@ -35,7 +35,7 @@ class StateSplitIOProcessor(IOProcessor):
         super().__init__(vllm_config, renderer)
         config = vllm_config.model_config
         self.backend = config.hf_config.state_split_attention_backend
-        self.max_length = config.max_model_len
+        self.max_model_len = config.max_model_len
         # vLLM requests the tokens and pooling parameters in separate calls.
         # Keep the parameters local to each asynchronous request so concurrent
         # requests cannot overwrite one another's attention layouts.
@@ -46,9 +46,10 @@ class StateSplitIOProcessor(IOProcessor):
         return [self.parse_state(state) for state in data]
 
     def parse_state(self, data):
-        ids, ends, roles = data["ids"], data["message_boundaries"], data["roles"]
+        sample = TokenizedSample.from_dict(data, max_model_len=self.max_model_len)
+        ids, ends, roles = sample.ids, sample.message_boundaries, sample.roles
         if (
-            not 0 < len(ids) <= self.max_length
+            not ids
             or len(ends) != len(roles)
             or not fullmatch(r"state(?: query(?: option)+)+", " ".join(roles))
             or any(type(end) is not int for end in ends)
@@ -57,7 +58,7 @@ class StateSplitIOProcessor(IOProcessor):
         ):
             message = "Supply one complete tokenized state with matching roles and boundaries."
             raise ValueError(message)
-        return TokenizedSample(ids, ends, roles)
+        return sample
 
     @override
     def pre_process(self, prompt, request_id=None, **kwargs):

@@ -1,6 +1,6 @@
-import asyncio
 import json
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
+from threading import Event
 
 import pytest
 import torch
@@ -58,7 +58,11 @@ def test_candidates_are_isolated_and_processor_is_reentrant(checkpoint):
     processor = model.processor
 
     def encode_request(request):
-        return list(processor.encode(request).inputs)
+        return [
+            prompt
+            for batch in iter(processor.encode(request).inputs.next, None)
+            for prompt in batch.prompts
+        ]
 
     with ThreadPoolExecutor(max_workers=2) as executor:
         submissions = list(executor.map(encode_request, requests()))
@@ -73,6 +77,17 @@ def test_candidates_are_isolated_and_processor_is_reentrant(checkpoint):
             assert text.count("option") == 1
             assert ids[-1] == processor.tokenizer.convert_tokens_to_ids("<|im_end|>")
     assert list(processor.decode([], processor.encode([]))) == []
+    model.stop()
+
+
+def test_tokenization_refill_reads_only_the_configured_requests(checkpoint, monkeypatch):
+    monkeypatch.setenv("SOCIAL_JEV_TOKENIZATION_BATCH_SIZE", "1")
+    model = SocialJev.from_pretrained(checkpoint)
+    source = iter(requests())
+    first, second = requests()
+    encoded = model.processor.encode(source)
+    assert encoded.inputs.next() == model.processor.encode(first).inputs.next()
+    assert next(source) == second
     model.stop()
 
 
@@ -98,8 +113,6 @@ def test_context_limit_and_execution_modes_fail_clearly(checkpoint):
     model = SocialJev.from_pretrained(checkpoint)
     with pytest.raises(ValueError, match="capacity"):
         model.query(Request(state="S " * 300, queries=requests()[0].queries))
-    with pytest.raises(RuntimeError, match="aquery requires"):
-        asyncio.run(model.aquery(requests()))
     with pytest.raises(ValueError, match="Choose"):
         SocialJev.from_pretrained(checkpoint, serve=True)
     model.stop()
@@ -138,9 +151,10 @@ def test_processor_batches_tokenization_and_preserves_candidate_ids(
     monkeypatch.setattr(processor.tokenizer, "apply_chat_template", tokenize)
     inputs = processor.encode(items).inputs
     assert not tokenizer_calls
-    assert next(inputs).ids == expected[0]
+    prompts = (prompt for batch in iter(inputs.next, None) for prompt in batch.prompts)
+    assert next(prompts).ids == expected[0]
     assert len(tokenizer_calls) == 1
-    assert [sample.ids for sample in inputs] == expected[1:]
+    assert [sample.ids for sample in prompts] == expected[1:]
     first_call, second_call = tokenizer_calls
     assert [message["role"] for message in first_call[:64]] == ["state"] * 64
     assert len(first_call) == 64 + (65 + 66 if overflow else 2 + 3)
@@ -293,8 +307,79 @@ def test_transformers_consumes_bounded_batches_for_every_input(
         predictions = model.query(iter(inputs), streaming=True)
         assert not batch_sizes
         assert next(predictions) == expected[0]
-        assert batch_sizes == first_result_batches
+        required = len(first_result_batches)
+        assert batch_sizes[:required] == first_result_batches
+        # The handoff containing the last required score can drain a full buffer.
+        # The queue can refill it while the decoder yields the first prediction.
+        capacity = model.engine.queue.max_undelivered_submissions
+        assert len(batch_sizes) <= (required - 1) + capacity + capacity
         assert list(predictions) == expected[1:]
         assert batch_sizes == expected_batches
     finally:
         model.stop()
+
+
+def test_transformers_prepares_the_next_batch_during_inference(checkpoint, monkeypatch):
+    monkeypatch.setenv("SOCIAL_JEV_TOKENIZATION_BATCH_SIZE", "1")
+    monkeypatch.setenv("SOCIAL_JEV_MAX_CONCURRENT_SUBMISSIONS", "8")
+    monkeypatch.setenv("SOCIAL_JEV_SUBMISSION_BATCH_SIZE", "unused")
+    model = SocialJev.from_pretrained(checkpoint, batch_size=2)
+    first_forward = Event()
+    second_prepared = Event()
+    prepare_requests = model.engine.prepare_requests
+
+    def observe_preparation(batches):
+        submissions = prepare_requests(batches)
+        yield next(submissions)
+        assert first_forward.wait(5)
+        second_batch = next(submissions)
+        second_prepared.set()
+        yield second_batch
+        yield from submissions
+
+    def wait_for_preparation(_model, _inputs):
+        first_forward.set()
+        assert second_prepared.wait(5)
+
+    monkeypatch.setattr(model.engine, "prepare_requests", observe_preparation)
+    model.engine.model.register_forward_pre_hook(wait_for_preparation)
+    try:
+        assert model.processor.inference_config is model.engine.queue.inference_config
+        assert model.processor.inference_config.submission_batch_size == 2
+        assert model.engine.queue.max_concurrent_submissions == 1
+        assert len(model.query([requests()[1]] * 2)) == 2
+    finally:
+        model.stop()
+
+
+def test_transformers_shutdown_waits_for_active_forward(checkpoint, monkeypatch):
+    model = SocialJev.from_pretrained(checkpoint)
+    forward_started = Event()
+    release_started = Event()
+    finish_forward = Event()
+    release_model = model.engine.release_model
+
+    def pause_forward(_model, _inputs):
+        forward_started.set()
+        assert finish_forward.wait(5)
+
+    async def observe_release():
+        release_started.set()
+        await release_model()
+
+    model.engine.model.register_forward_pre_hook(pause_forward)
+    monkeypatch.setattr(model.engine, "release_model", observe_release)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        pending = executor.submit(model.query, requests())
+        try:
+            assert forward_started.wait(5)
+            shutdown = executor.submit(model.stop)
+            assert release_started.wait(5)
+            assert model.engine.model is not None
+        finally:
+            finish_forward.set()
+        shutdown.result(timeout=5)
+        assert model.engine.model is None
+        assert not model.engine.queue.thread.is_alive()
+        with pytest.raises(CancelledError):
+            pending.result(timeout=5)
