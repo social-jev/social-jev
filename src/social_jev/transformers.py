@@ -28,7 +28,7 @@ class TransformersEngine(InferenceEngine):
     """
 
     def __init__(self, model, **kwargs):
-        super().__init__(InferenceQueue.Config(max_concurrent_requests=1))
+        super().__init__(InferenceQueue.Config(max_concurrent_submissions=1))
         self.forward_lock = Lock()
         self.model = SocialJevModel.from_pretrained(model, **kwargs).eval()
         self.tokenizer = cast("PreTrainedTokenizerBase", self.model.tokenizer)
