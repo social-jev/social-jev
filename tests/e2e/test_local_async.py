@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from social_jev import Query, Request, SocialJev
+from social_jev.engine import InferenceEngine
 from social_jev.transformers import TransformersEngine
 
 
@@ -126,7 +127,8 @@ def test_local_queries_share_engine_and_keep_results_with_their_call(  # noqa: C
             await pending
 
     try:
-        assert model.processor.batch_size == 2
+        assert model.processor.inference_config is model.engine.queue.inference_config
+        assert model.processor.inference_config.submission_batch_size == 2
         assert model.query(items[0]) == expected[0]
         assert list(model.query(iter(items), streaming=True)) == expected[0] + expected[1]
         assert model.query([]) == []
@@ -147,7 +149,7 @@ def test_preparing_prompts_together_does_not_tie_their_completion(monkeypatch, f
     monkeypatch.setenv("SOCIAL_JEV_MAX_OUTSTANDING_PROMPTS", "2")
     monkeypatch.setenv("SOCIAL_JEV_MAX_OUTSTANDING_TOKENS", "8")
     monkeypatch.setenv("SOCIAL_JEV_RESULT_BUFFER_FACTOR", str(factor))
-    config = InferenceQueue.Config.from_environment(
+    config = InferenceEngine.Config.from_environment(
         ("MAX_OUTSTANDING_PROMPTS", "MAX_OUTSTANDING_TOKENS", "RESULT_BUFFER_FACTOR")
     )
     buffer_full = asyncio.Event()
@@ -177,7 +179,7 @@ def test_shutdown_cancels_concurrent_calls_and_rejects_new_work():
     from social_jev.queue import InferenceQueue, Submission  # noqa: PLC0415
 
     async def run():
-        config = InferenceQueue.Config(max_outstanding_prompts=2)
+        config = InferenceEngine.Config(max_outstanding_prompts=2)
         both_running = asyncio.Event()
         active = set()
 

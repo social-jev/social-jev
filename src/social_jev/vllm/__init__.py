@@ -7,6 +7,8 @@ from ..attention import AttentionLayout
 from ..data import TokenizedSample
 
 SUBMISSION_SETTINGS = (
+    "TOKENIZATION_BATCH_SIZE",
+    "SUBMISSION_BATCH_SIZE",
     "MAX_OUTSTANDING_PROMPTS",
     "MAX_OUTSTANDING_TOKENS",
     "RESULT_BUFFER_FACTOR",
