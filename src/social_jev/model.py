@@ -22,9 +22,8 @@ from .data import (
     InferenceBatch,
     Processor,
     TrainingBatch,
-    batch_size_from_environment,
-    submission_batch_size,
 )
+from .engine import InferenceEngine
 from .evaluation import evaluate
 from .metrics import accuracy
 from .types import OptimizationResult, Request
@@ -325,7 +324,6 @@ class SocialJev:
             message = "Use backend='vllm' to configure vLLM splitting and attention."
             raise ValueError(message)
         if backend == "vllm":
-            from .queue import InferenceQueue  # noqa: PLC0415
             from .vllm import engine_settings  # noqa: PLC0415
 
             kwargs = engine_settings(
@@ -340,17 +338,17 @@ class SocialJev:
 
                 engine_class = OfflineVLLM
 
-            queue_config = InferenceQueue.Config.from_environment(engine_class.submission_settings)
-            kwargs["queue_config"] = queue_config
-            batch_size = submission_batch_size(queue_config.max_outstanding_prompts)
-            max_tokens = queue_config.max_outstanding_tokens
+            inference_config = InferenceEngine.Config.from_environment(
+                engine_class.submission_settings
+            )
         else:
+            from .transformers import TransformersEngine  # noqa: PLC0415
+
             batch_size = kwargs.pop("batch_size", 1)
             if type(batch_size) is not int or batch_size < 1:
                 message = "batch_size must be a positive integer"
                 raise ValueError(message)
-            max_tokens = None
-        tokenization_batch_size = batch_size_from_environment("SOCIAL_JEV_TOKENIZATION_BATCH_SIZE")
+            inference_config = TransformersEngine.inference_config(batch_size)
         if isinstance(model, Path):
             model = model.expanduser().resolve()
         else:
@@ -364,20 +362,17 @@ class SocialJev:
                 "revision"
             )
         if backend == "transformers":
-            from .transformers import TransformersEngine  # noqa: PLC0415
-
-            engine = TransformersEngine(model, **kwargs)
+            engine = TransformersEngine(model, inference_config=inference_config, **kwargs)
             tokenizer = engine.tokenizer
         else:
             model = str(model)
             tokenizer = AutoTokenizer.from_pretrained(model, revision=kwargs.get("revision"))
-            engine = engine_class(model, **kwargs)
+            engine = engine_class(model, inference_config=inference_config, **kwargs)
         processor = Processor(
             cast("PreTrainedTokenizerBase", tokenizer),
-            tokenization_batch_size=tokenization_batch_size,
-            batch_size=batch_size,
-            max_tokens=max_tokens,
+            inference_config=inference_config,
             splitting_strategy=splitting_strategy,
+            max_model_len=engine.max_model_len,
         )
         return cls(processor, engine)
 
@@ -449,9 +444,6 @@ class SocialJev:
 
     def aquery(self, requests, *, streaming=False):
         """An async iterator yields ordered predictions. Awaiting returns the full list."""
-        if self.local_processor is not None and not hasattr(self.engine, "aprocess"):
-            message = "aquery requires vLLM or a remote endpoint"
-            raise RuntimeError(message)
         if isinstance(requests, Request):
             requests = [requests]
         if self.local_processor is None:

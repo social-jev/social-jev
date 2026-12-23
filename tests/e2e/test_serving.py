@@ -14,6 +14,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 from aiohttp import test_utils, web
+from transformers import PreTrainedTokenizerFast
 
 from social_jev import Processor, Query, Request, SocialJev
 from social_jev.data import (
@@ -22,8 +23,8 @@ from social_jev.data import (
     PromptBatch,
     TokenizedSample,
     TokenizeStep,
-    submission_batch_size,
 )
+from social_jev.engine import InferenceEngine
 from social_jev.http import HttpClient
 from social_jev.queue import InferenceQueue
 from social_jev.vllm import server, state_pooling_params
@@ -144,7 +145,9 @@ def test_async_requests_keep_loop_responsive_and_stop_owned_server(  # noqa: C90
         assert command[command.index("--tensor-parallel-size") + 1] == "4"
         assert command[command.index("--pipeline-parallel-size") + 1] == "2"
         assert model.engine.url == f"http://127.0.0.1:{port}"
-        assert ("--host" in command) is explicit_address
+        assert command[command.index("--host") + 1] == (
+            "0.0.0.0" if explicit_address else "127.0.0.1"
+        )
         assert ("--port" in command) is explicit_address
         assert command[command.index("--served-model-name") + 1] == "social-jev"
         assert ("--gpu-memory-utilization" in command) is explicit_address
@@ -286,10 +289,10 @@ def prompt_batches(engine, prompts):
     source = iter(prompts)
     parent = Mock()
     parent.next.side_effect = lambda: next(source, None)
-    config = engine.queue.config
+    config = engine.queue.inference_config
     return CollateStep(
         parent,
-        batch_size=submission_batch_size(config.max_outstanding_prompts),
+        batch_size=config.submission_batch_size,
         batch_type=PromptBatch,
         max_tokens=config.max_outstanding_tokens,
     )
@@ -303,7 +306,7 @@ async def submit_prompts(engine, prompts):
 def submission_server(strategy="option"):
     client = server.OnlineVLLM.__new__(server.OnlineVLLM)
     client.splitting_strategy = strategy
-    config = InferenceQueue.Config.from_environment(server.OnlineVLLM.submission_settings)
+    config = InferenceEngine.Config.from_environment(server.OnlineVLLM.submission_settings)
     client.queue = InferenceQueue(config, submit_fn=client.submit_prompts)
     return client
 
@@ -318,7 +321,7 @@ def prompt_with_length(token_id, length=4):
 
 @pytest.mark.parametrize("strategy", ["option", "state"])
 def test_http_batches_refill_before_the_first_response(monkeypatch, strategy):
-    monkeypatch.setenv("SOCIAL_JEV_HTTP_CONCURRENCY", "2")
+    monkeypatch.setenv("SOCIAL_JEV_MAX_CONCURRENT_SUBMISSIONS", "2")
     client = submission_server(strategy)
     batch_sizes = []
     last_batch_started = asyncio.Event()
@@ -353,8 +356,9 @@ def test_http_batches_refill_before_the_first_response(monkeypatch, strategy):
 @pytest.mark.parametrize(
     ("setting", "value"),
     [
+        ("TOKENIZATION_BATCH_SIZE", "0"),
         ("SUBMISSION_BATCH_SIZE", "0"),
-        ("HTTP_CONCURRENCY", "-1"),
+        ("MAX_CONCURRENT_SUBMISSIONS", "-1"),
         ("MAX_OUTSTANDING_TOKENS", "invalid"),
         ("MAX_OUTSTANDING_PROMPTS", "0"),
         ("RESULT_BUFFER_FACTOR", "0"),
@@ -365,6 +369,29 @@ def test_invalid_http_limits_fail_before_server_startup(monkeypatch, setting, va
     monkeypatch.setenv(name, value)
     with pytest.raises(ValueError, match=name):
         SocialJev.from_pretrained("unused", backend="vllm", serve=True, attention_backend="flex")
+
+
+def test_preparation_limits_are_resolved_once(monkeypatch):
+    monkeypatch.setenv("SOCIAL_JEV_TOKENIZATION_BATCH_SIZE", "11")
+    monkeypatch.setenv("SOCIAL_JEV_SUBMISSION_BATCH_SIZE", "6")
+    monkeypatch.setenv("SOCIAL_JEV_MAX_OUTSTANDING_PROMPTS", "4")
+    config = InferenceEngine.Config.from_environment(server.OnlineVLLM.submission_settings)
+    monkeypatch.setenv("SOCIAL_JEV_SUBMISSION_BATCH_SIZE", "2")
+    assert config.submission_batch_size == 4
+    assert config.tokenization_batch_size == 11
+    assert config.max_concurrent_submissions == 32
+    assert config.max_outstanding_tokens == 2**21
+    assert (
+        InferenceEngine.Config.from_environment(
+            server.OnlineVLLM.submission_settings
+        ).submission_batch_size
+        == 2
+    )
+
+
+def test_queue_requires_a_submission_or_prompt_limit():
+    with pytest.raises(ValueError, match="max_concurrent_submissions or max_outstanding_prompts"):
+        InferenceEngine.Config()
 
 
 def test_http_batches_preserve_whole_prompts(monkeypatch):
@@ -383,7 +410,7 @@ def test_http_batches_preserve_whole_prompts(monkeypatch):
 
 @pytest.mark.parametrize(("concurrency", "budget"), [(2, 100), (4, 8)])
 def test_concurrent_calls_share_http_limits(monkeypatch, concurrency, budget):
-    monkeypatch.setenv("SOCIAL_JEV_HTTP_CONCURRENCY", str(concurrency))
+    monkeypatch.setenv("SOCIAL_JEV_MAX_CONCURRENT_SUBMISSIONS", str(concurrency))
     monkeypatch.setenv("SOCIAL_JEV_MAX_OUTSTANDING_TOKENS", str(budget))
     client = submission_server()
     active_requests = 0
@@ -413,7 +440,7 @@ def test_concurrent_calls_share_http_limits(monkeypatch, concurrency, budget):
 
 @pytest.mark.parametrize("cancel", [True, False], ids=["cancelled", "failed"])
 def test_http_capacity_released_after_interruption(monkeypatch, cancel):
-    monkeypatch.setenv("SOCIAL_JEV_HTTP_CONCURRENCY", "1")
+    monkeypatch.setenv("SOCIAL_JEV_MAX_CONCURRENT_SUBMISSIONS", "1")
     monkeypatch.setenv("SOCIAL_JEV_MAX_OUTSTANDING_TOKENS", "4")
     client = submission_server()
     started = asyncio.Event()
@@ -445,7 +472,7 @@ def test_http_capacity_released_after_interruption(monkeypatch, cancel):
 
 def test_cancelled_submission_stops_only_its_own_call(monkeypatch):
     monkeypatch.setenv("SOCIAL_JEV_SUBMISSION_BATCH_SIZE", "1")
-    monkeypatch.setenv("SOCIAL_JEV_HTTP_CONCURRENCY", "3")
+    monkeypatch.setenv("SOCIAL_JEV_MAX_CONCURRENT_SUBMISSIONS", "3")
     engine = submission_server()
     other_call_started = asyncio.Event()
     finish_other_call = asyncio.Event()
@@ -550,12 +577,14 @@ def test_preparation_and_decoding_overlap_http(monkeypatch, strategy):  # noqa: 
 @pytest.mark.parametrize("strategy", ["state", "option"])
 def test_streaming_from_one_shot_inputs(checkpoint, monkeypatch, strategy):
     monkeypatch.setenv("SOCIAL_JEV_SUBMISSION_BATCH_SIZE", "3")
-    monkeypatch.setenv("SOCIAL_JEV_HTTP_CONCURRENCY", "2")
+    monkeypatch.setenv("SOCIAL_JEV_MAX_CONCURRENT_SUBMISSIONS", "2")
     client = submission_server(strategy)
     client.queue.start()
-    processor = SocialJev.from_pretrained(checkpoint).processor
-    processor.splitting_strategy = strategy
-    processor.batch_size = 3
+    processor = Processor(
+        PreTrainedTokenizerFast.from_pretrained(checkpoint),
+        inference_config=client.queue.inference_config,
+        splitting_strategy=strategy,
+    )
     model = SocialJev(processor, client)
     request = Request(state="S", queries=[Query(text="Q", options=["A", "B"])])
     consumed = []
@@ -591,9 +620,12 @@ def test_streaming_from_one_shot_inputs(checkpoint, monkeypatch, strategy):
 
 
 def test_cancel_stream_releases_http_capacity(checkpoint, monkeypatch):
-    monkeypatch.setenv("SOCIAL_JEV_HTTP_CONCURRENCY", "1")
+    monkeypatch.setenv("SOCIAL_JEV_MAX_CONCURRENT_SUBMISSIONS", "1")
     client = submission_server("option")
-    processor = SocialJev.from_pretrained(checkpoint).processor
+    processor = Processor(
+        PreTrainedTokenizerFast.from_pretrained(checkpoint),
+        inference_config=client.queue.inference_config,
+    )
     model = SocialJev(processor, client)
     request = Request(state="S", queries=[Query(text="Q", options=["A", "B"])])
     submission_started = asyncio.Event()
@@ -655,3 +687,12 @@ def test_online_shutdown_drains_pending_submissions_before_closing_http(monkeypa
     assert client.queue.outstanding_requests == 0
     with pytest.raises(RuntimeError, match="stopped"):
         next(scores)
+
+
+def test_pooling_checks_the_resolved_context_limit_before_building_layouts(monkeypatch):
+    plugin = load_pooling_plugin(monkeypatch, "flex")
+    sample = plugin.parse_state(prompt_with_length(1, 256).to_dict())
+    assert len(sample) == 256
+    assert sample.attention_layout is None
+    with pytest.raises(ValueError, match=r"257 tokens.*256"):
+        plugin.parse_state(prompt_with_length(1, 257).to_dict())

@@ -244,3 +244,26 @@ def test_prompt_collation_keeps_the_first_prompt_that_does_not_fit():
     remaining = list(iter(batches.next, None))
     assert [batch.num_tokens for batch in remaining] == [11, 14, 1]
     assert [prompt for batch in remaining for prompt in batch.prompts] == prompts[2:]
+
+
+def test_context_capacity_applies_to_each_prompt_after_splitting():
+    sample = tokenized([180, 20, 50, 50], ["state", "query", "option", "option"])
+    assert [len(prompt) for prompt in sample.split(on="option", max_model_len=250)] == [250, 250]
+    with pytest.raises(ValueError, match=r"250 tokens.*249"):
+        list(sample.split(on="option", max_model_len=249))
+    with pytest.raises(ValueError, match=r"300 tokens.*256"):
+        list(sample.split(on="state", max_model_len=256))
+    assert sample.attention_layout is None
+
+
+def test_tokenized_sample_round_trip_only_preserves_inference_fields():
+    sample = tokenized([2, 1, 1, 1], ["state", "query", "option", "option"], [1])
+    data = sample.to_dict()
+    assert data == {
+        "ids": sample.ids,
+        "message_boundaries": sample.message_boundaries,
+        "roles": sample.roles,
+    }
+    assert TokenizedSample.from_dict(data, max_model_len=5) == TokenizedSample(
+        sample.ids, sample.message_boundaries, sample.roles
+    )

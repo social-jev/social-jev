@@ -20,7 +20,7 @@ import cloudpickle
 import orjson
 from pydantic import TypeAdapter
 
-from social_jev.data import submission_batch_size
+from social_jev.engine import InferenceEngine
 from social_jev.http import HttpClient
 from social_jev.queue import InferenceQueue, Submission
 from social_jev.types import QueryResult, Request
@@ -155,9 +155,10 @@ class RemoteInferenceClient:
     """A local client for a remotely hosted SocialJev model."""
 
     submission_settings = (
+        "SUBMISSION_BATCH_SIZE",
         "MAX_OUTSTANDING_PROMPTS",
         "RESULT_BUFFER_FACTOR",
-        "HTTP_CONCURRENCY",
+        "MAX_CONCURRENT_SUBMISSIONS",
     )
 
     def __init__(self, endpoint: str, token: str):
@@ -166,10 +167,13 @@ class RemoteInferenceClient:
             message = "Remote endpoints require HTTPS"
             raise ValueError(message)
         # HF Jobs consumes Authorization before forwarding requests.
-        config = InferenceQueue.Config.from_environment(self.submission_settings)
-        self.batch_size = submission_batch_size(config.max_outstanding_prompts)
-        self.queue = InferenceQueue(config=config, submit_fn=self.submit_requests)
-        self.client = HttpClient(self.endpoint, headers={"X-Api-Key": token}, trust_env=True)
+        inference_config = InferenceEngine.Config.from_environment(self.submission_settings)
+        self.queue = InferenceQueue(
+            inference_config=inference_config, submit_fn=self.submit_requests
+        )
+        self.client = HttpClient(
+            self.endpoint, headers={"X-Api-Key": token}, use_environment_proxy=True
+        )
         self.shutdown_requested = False
         # As with the vLLM client, one loop owns reusable HTTP connections even
         # when query() and aquery() are called from different caller loops.
@@ -181,7 +185,7 @@ class RemoteInferenceClient:
         return QUERY_RESULTS.validate_json(response)
 
     def prepare_requests(self, requests):
-        for batch in batched(requests, self.batch_size):
+        for batch in batched(requests, self.queue.inference_config.submission_batch_size):
             yield [Submission(payload=list(batch), prompt_count=len(batch), token_count=0)]
 
     def query(self, requests):
@@ -251,7 +255,6 @@ class RemoteInferenceServer:
         self.stop_deployment = stop_deployment
         self.model: SocialJev
         self.stopping = False
-        self.query_lock = asyncio.Lock()
 
         def authentication(x_api_key: str = Header(default="")):
             if not compare_digest(x_api_key.encode(), token.encode()):
@@ -287,12 +290,7 @@ class RemoteInferenceServer:
 
         if self.stopping:
             raise HTTPException(status_code=503, detail="Endpoint is stopping")
-        if hasattr(self.model.engine, "aprocess"):
-            results = await self.model.aquery(requests)
-        else:
-            async with self.query_lock:
-                results = await asyncio.to_thread(self.model.query, requests)
-        return results
+        return await self.model.aquery(requests)
 
     async def stop(self):
         from fastapi import HTTPException, Response  # noqa: PLC0415
