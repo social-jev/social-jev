@@ -402,7 +402,7 @@ def test_closing_remote_iterator_cancels_pending_posts(monkeypatch, asynchronous
         finally:
             cancelled.set()
 
-    monkeypatch.setattr(client, "submit_requests", submit)
+    monkeypatch.setattr(client.queue, "submit_fn", submit)
     requests = [
         Request(state=state, queries=[Query(text="Q", options=["A", "B"])])
         for state in ("first", "second")
@@ -421,7 +421,7 @@ def test_closing_remote_iterator_cancels_pending_posts(monkeypatch, asynchronous
             assert next(predictions) == ["first"]
             predictions.close()
         assert cancelled.is_set()
-        assert client.submissions.outstanding_requests == 0
+        assert client.queue.outstanding_requests == 0
     finally:
         client.close()
 
@@ -452,7 +452,7 @@ def remote_stream(monkeypatch):
         assert (method, path) == ("POST", "stop")
         events.append("stop")
 
-    monkeypatch.setattr(model.engine, "submit_requests", submit)
+    monkeypatch.setattr(model.engine.queue, "submit_fn", submit)
     monkeypatch.setattr(model.engine.client, "request", shutdown)
 
     try:
@@ -472,8 +472,8 @@ def test_remote_stream_resumes_after_break_and_cleanup_survives_stop(remote_stre
     model.stop()
     stream.close()
     assert events == ["cancel", "stop"]
-    assert model.engine.submissions.outstanding_requests == 0
-    assert not model.engine.submissions.thread.is_alive()
+    assert model.engine.queue.outstanding_requests == 0
+    assert not model.engine.queue.thread.is_alive()
 
 
 def test_async_remote_stream_resumes_after_break_and_cleanup_survives_stop(remote_stream):
@@ -491,5 +491,5 @@ def test_async_remote_stream_resumes_after_break_and_cleanup_survives_stop(remot
 
     asyncio.run(consume())
     assert events == ["cancel", "stop"]
-    assert model.engine.submissions.outstanding_requests == 0
-    assert not model.engine.submissions.thread.is_alive()
+    assert model.engine.queue.outstanding_requests == 0
+    assert not model.engine.queue.thread.is_alive()

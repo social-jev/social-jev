@@ -119,7 +119,7 @@ def reference_scores(scoring_checkpoint):
         return [
             list(
                 reference.engine.process(
-                    reference.processor.encode(scoring_passages(option)).inputs
+                    reference.processor.encode(scoring_passages(option)).batches
                 )
             )
             for option in ("A", "S S S")
@@ -165,7 +165,7 @@ def test_inference_scores_and_option_independence(
             passages = scoring_passages(option)
             inputs = list(model.processor.encode(passages).inputs)
             assert len(inputs) == (2 if splitting_strategy == "state" else 8)
-            scores = list(model.engine.process(inputs))
+            scores = list(model.engine.process(model.processor.encode(passages).batches))
             assert scores == pytest.approx(expected, abs=SCORE_TOLERANCE)
             if option == "A":
                 original = scores

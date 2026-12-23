@@ -12,7 +12,7 @@ from vllm.config import PoolerConfig  # ty: ignore[unresolved-import]
 from vllm.v1.engine.async_llm import AsyncLLM  # ty: ignore[unresolved-import]
 
 from ..data import TokenizedSample
-from ..submission import Submission, SubmissionManager
+from ..queue import InferenceQueue, Submission
 from . import state_pooling_params
 from .engine import VLLMEngine
 
@@ -29,21 +29,19 @@ class OfflineVLLM(VLLMEngine):
         >>> engine.stop()  # doctest: +SKIP
     """
 
-    def __init__(self, model, *, splitting_strategy="state", submissions=None, **settings):
+    def __init__(self, model, *, splitting_strategy="state", queue_config=None, **settings):
         super().__init__(
             splitting_strategy,
-            submissions or SubmissionManager.from_environment(self.submission_settings),
+            queue_config or InferenceQueue.Config.from_environment(self.submission_settings),
         )
         self.attention_backend = settings["hf_overrides"].get("state_split_attention_backend")
         settings["pooler_config"] = PoolerConfig(**settings["pooler_config"])
         self.pooling_params = PoolingParams(task="embed")
         self.request_ids = count()
         self.llm = None
-        self.submissions.start()
+        self.queue.start()
         try:
-            asyncio.run_coroutine_threadsafe(
-                self.start(model, settings), self.submissions.loop
-            ).result()
+            asyncio.run_coroutine_threadsafe(self.start(model, settings), self.queue.loop).result()
         except BaseException:
             self.stop()
             raise
@@ -54,16 +52,16 @@ class OfflineVLLM(VLLMEngine):
         self.max_model_len = self.llm.model_config.max_model_len
 
     @override
-    def prepare_requests(self, prompts):
+    def prepare_requests(self, batches):
         """Tokenization and layout construction run outside the vLLM event loop."""
-        for batch, _ in self.submissions.batches(prompts, tokenized=True):
+        while (batch := batches.next()) is not None:
             yield [
                 Submission(
                     payload=(prompt.ids, self.parameters(prompt)),
                     prompt_count=1,
                     token_count=len(prompt),
                 )
-                for prompt in batch
+                for prompt in batch.prompts
             ]
 
     def parameters(self, prompt: TokenizedSample):
@@ -72,7 +70,7 @@ class OfflineVLLM(VLLMEngine):
         return self.pooling_params
 
     @override
-    async def submit(self, request) -> list[float]:
+    async def submit_prompts(self, request) -> list[float]:
         token_ids, params = request
         assert self.llm is not None
         output = None
@@ -93,4 +91,4 @@ class OfflineVLLM(VLLMEngine):
 
     @override
     def stop(self):
-        self.submissions.close(self.release_model)
+        self.queue.close(self.release_model)
