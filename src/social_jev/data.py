@@ -10,11 +10,12 @@ from collections import OrderedDict, deque
 from collections.abc import Generator
 from contextlib import aclosing
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 from importlib.resources import files
 from itertools import chain, islice
 from math import isclose
 from random import Random
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, Protocol, Self
 
 import numpy as np
 import torch
@@ -356,14 +357,36 @@ class TrainingBatch:
         )
 
 
+class Batch(Protocol):
+    @classmethod
+    def from_samples(cls, samples: list[TokenizedSample]) -> Self: ...
+
+
+@dataclass
+class PromptBatch:
+    """Unpadded prompts for one inference preparation step."""
+
+    prompts: list[TokenizedSample]
+    num_tokens: int
+
+    @classmethod
+    def from_samples(cls, samples: list[TokenizedSample]) -> PromptBatch:
+        return cls(samples, sum(map(len, samples)))
+
+
 @dataclass
 class Encoded:
     """Candidate inputs and their document/question output grouping."""
 
-    inputs: Iterator[TokenizedSample]
-    """Unpadded prompts in submission order, one per option or state."""
+    batches: CollateStep[PromptBatch]
     requests: list[Request] | deque[Request]
     """Original requests used to reconstruct nested results."""
+
+    @cached_property
+    def inputs(self) -> Iterator[TokenizedSample]:
+        """Read the same single-use stream one prompt at a time."""
+        while (batch := self.batches.next()) is not None:
+            yield from batch.prompts
 
     def results(self, scores: Iterable[float]) -> Iterator[list[QueryResult]]:
         """Normalize option scores and yield answers in request order."""
@@ -647,24 +670,56 @@ class PackAndPadStep(Step[TokenizedSample]):
         return packed
 
 
-class CollateStep(Step[TrainingBatch]):
-    """Stack packed rows into a CPU batch, retaining a finite source's final rows."""
+class CollateStep[T: Batch](Step[T]):
+    """Collect complete samples in order, keeping the last partial batch."""
 
-    def __init__(self, parent: Step[TokenizedSample], local_batch_size: int):
+    def __init__(
+        self,
+        parent: Step[TokenizedSample],
+        batch_size: int,
+        batch_type: type[T],
+        max_tokens: int | None = None,
+    ):
         self.parent = parent
-        self.local_batch_size = local_batch_size
+        self.batch_size = batch_size
+        self.batch_type = batch_type
+        self.max_tokens = max_tokens
+        self.pending_sample: TokenizedSample | None = None
 
-    def next(self) -> TrainingBatch | None:
+    def next(self) -> T | None:
         samples = []
-        for _ in range(self.local_batch_size):
-            sample = self.parent.next()
+        num_tokens = 0
+        for _ in range(self.batch_size):
+            sample = self.pending_sample
+            self.pending_sample = None
+            if sample is None:
+                sample = self.parent.next()
             if sample is None:
                 break
+            if self.max_tokens is not None:
+                num_tokens += len(sample)
+                # A single oversized prompt runs alone. Never split a prompt.
+                if samples and num_tokens > self.max_tokens:
+                    self.pending_sample = sample
+                    break
             samples.append(sample)
-        return TrainingBatch.from_samples(samples) if samples else None
+        return self.batch_type.from_samples(samples) if samples else None
 
 
 # --- Entry points ------------------------------------------------------------
+
+
+def batch_size_from_environment(name: str) -> int:
+    value = os.getenv(name, "64")
+    if not value.isdecimal() or int(value) < 1:
+        message = f"Set {name} to a positive integer."
+        raise ValueError(message)
+    return int(value)
+
+
+def submission_batch_size(max_outstanding_prompts: int) -> int:
+    size = batch_size_from_environment("SOCIAL_JEV_SUBMISSION_BATCH_SIZE")
+    return min(size, max_outstanding_prompts)
 
 
 def packed_batches(
@@ -674,12 +729,12 @@ def packed_batches(
     seq_len: int,
     local_batch_size: int,
     pad: bool = True,
-) -> CollateStep:
+) -> CollateStep[TrainingBatch]:
     """Build packed batches for training and validation."""
     tokens = TokenizeStep(parent, tokenizer, batch_size=1, cache_messages=False)
     split = SplitStep(tokens, split_on="query", seq_len=seq_len)
     packed = PackAndPadStep(split, seq_len, tokenizer.pad_token_id, pad=pad)
-    return CollateStep(packed, local_batch_size)
+    return CollateStep(packed, batch_size=local_batch_size, batch_type=TrainingBatch)
 
 
 class Processor:
@@ -694,27 +749,23 @@ class Processor:
         []
     """
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 -- Model capacity is independent of both batch sizes.
         self,
         tokenizer: PreTrainedTokenizerBase,
         *,
         splitting_strategy: Literal["option", "state"] = "option",
         max_model_len: int | None = None,
         tokenization_batch_size: int = 64,
+        batch_size: int = 1,
+        max_tokens: int | None = None,
     ):
         """Store immutable preparation settings; each encode builds its own chain."""
         self.tokenizer = tokenizer
         self.splitting_strategy = splitting_strategy
         self.max_model_len = max_model_len
         self.tokenization_batch_size = tokenization_batch_size
-
-    @staticmethod
-    def tokenization_batch_size_from_environment() -> int:
-        value = os.getenv("SOCIAL_JEV_TOKENIZATION_BATCH_SIZE", "64")
-        if not value.isdecimal() or int(value) < 1:
-            message = "Set SOCIAL_JEV_TOKENIZATION_BATCH_SIZE to a positive integer."
-            raise ValueError(message)
-        return int(value)
+        self.batch_size = batch_size
+        self.max_tokens = max_tokens
 
     @staticmethod
     def template() -> str:
@@ -739,9 +790,10 @@ class Processor:
         split = SplitStep(
             tokenized, split_on=self.splitting_strategy, max_model_len=self.max_model_len
         )
-        return Encoded(
-            iter(split.next, None), requests if isinstance(requests, list) else pending_requests
+        batches = CollateStep(
+            split, batch_size=self.batch_size, batch_type=PromptBatch, max_tokens=self.max_tokens
         )
+        return Encoded(batches, requests if isinstance(requests, list) else pending_requests)
 
     @staticmethod
     def decode(scores: Iterable[float], encoded: Encoded) -> Iterator[list[QueryResult]]:

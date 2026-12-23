@@ -5,44 +5,41 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Iterable, Iterator
+from ..queue import InferenceQueue
 
-    from ..data import TokenizedSample
-    from ..submission import SubmissionManager
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator, Iterator
+
+    from ..data import CollateStep, PromptBatch
 
 
 class VLLMEngine(ABC):
     """Preparation can run ahead while completed scores return in input order."""
 
     submission_settings = (
-        "SUBMISSION_BATCH_SIZE",
         "MAX_OUTSTANDING_PROMPTS",
         "MAX_OUTSTANDING_TOKENS",
         "RESULT_BUFFER_FACTOR",
     )
 
-    def __init__(self, splitting_strategy: str, submissions: SubmissionManager):
+    def __init__(self, splitting_strategy: str, config: InferenceQueue.Config):
         self.splitting_strategy = splitting_strategy
-        self.submissions = submissions
+        self.queue = InferenceQueue(config=config, submit_fn=self.submit_prompts)
 
     @abstractmethod
-    def prepare_requests(self, prompts):
+    def prepare_requests(self, batches):
         """Each prepared request carries its prompt count and token count."""
 
     @abstractmethod
-    async def submit(self, request, /) -> list[float]:
+    async def submit_prompts(self, prompts, /) -> list[float]:
         """Each submission returns scores in prompt order."""
 
     @abstractmethod
     def stop(self):
         """Release the engine and its background event loop."""
 
-    def process_prompts_in_order(self, prompts):
-        return self.submissions.ordered_results(self.prepare_requests(prompts), self.submit)
+    def process(self, batches: CollateStep[PromptBatch]) -> Iterator[float]:
+        return self.queue.submit(self.prepare_requests(batches))
 
-    def process(self, inputs: Iterable[TokenizedSample]) -> Iterator[float]:
-        return self.submissions.results(self.process_prompts_in_order(inputs))
-
-    def aprocess(self, inputs: Iterable[TokenizedSample]) -> AsyncGenerator[list[float]]:
-        return self.submissions.async_batches(self.process_prompts_in_order(inputs))
+    def aprocess(self, batches: CollateStep[PromptBatch]) -> AsyncGenerator[list[float]]:
+        return self.queue.asubmit(self.prepare_requests(batches))
