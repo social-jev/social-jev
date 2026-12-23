@@ -46,7 +46,8 @@ class StateSplitIOProcessor(IOProcessor):
         return [self.parse_state(state) for state in data]
 
     def parse_state(self, data):
-        ids, ends, roles = data["ids"], data["message_boundaries"], data["roles"]
+        sample = TokenizedSample.from_dict(data, max_model_len=self.max_model_len)
+        ids, ends, roles = sample.ids, sample.message_boundaries, sample.roles
         if (
             not ids
             or len(ends) != len(roles)
@@ -57,7 +58,7 @@ class StateSplitIOProcessor(IOProcessor):
         ):
             message = "Supply one complete tokenized state with matching roles and boundaries."
             raise ValueError(message)
-        return TokenizedSample.from_pooling(ids, ends, roles, max_model_len=self.max_model_len)
+        return sample
 
     @override
     def pre_process(self, prompt, request_id=None, **kwargs):

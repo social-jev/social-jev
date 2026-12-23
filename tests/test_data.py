@@ -254,3 +254,16 @@ def test_context_capacity_applies_to_each_prompt_after_splitting():
     with pytest.raises(ValueError, match=r"300 tokens.*256"):
         list(sample.split(on="state", max_model_len=256))
     assert sample.attention_layout is None
+
+
+def test_tokenized_sample_round_trip_only_preserves_inference_fields():
+    sample = tokenized([2, 1, 1, 1], ["state", "query", "option", "option"], [1])
+    data = sample.to_dict()
+    assert data == {
+        "ids": sample.ids,
+        "message_boundaries": sample.message_boundaries,
+        "roles": sample.roles,
+    }
+    assert TokenizedSample.from_dict(data, max_model_len=5) == TokenizedSample(
+        sample.ids, sample.message_boundaries, sample.roles
+    )

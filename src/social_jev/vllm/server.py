@@ -146,14 +146,7 @@ class OnlineVLLM(VLLMEngine):
             {
                 "model": "social-jev",
                 "task": "plugin",
-                "data": [
-                    {
-                        "ids": sample.ids,
-                        "message_boundaries": sample.message_boundaries,
-                        "roles": sample.roles,
-                    }
-                    for sample in samples
-                ],
+                "data": [sample.to_dict() for sample in samples],
             }
         )
         response = await self.client.request("POST", "pooling", body=body)

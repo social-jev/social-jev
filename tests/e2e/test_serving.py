@@ -663,8 +663,8 @@ def test_online_shutdown_drains_pending_submissions_before_closing_http(monkeypa
 
 def test_pooling_checks_the_resolved_context_limit_before_building_layouts(monkeypatch):
     plugin = load_pooling_plugin(monkeypatch, "flex")
-    sample = plugin.parse_state(vars(prompt_with_length(1, 256)))
+    sample = plugin.parse_state(prompt_with_length(1, 256).to_dict())
     assert len(sample) == 256
     assert sample.attention_layout is None
     with pytest.raises(ValueError, match=r"257 tokens.*256"):
-        plugin.parse_state(vars(prompt_with_length(1, 257)))
+        plugin.parse_state(prompt_with_length(1, 257).to_dict())
