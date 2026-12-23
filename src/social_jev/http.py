@@ -39,14 +39,17 @@ class HttpClient:
     ) -> bytes:
         # The first request runs on the loop that will reuse these connections.
         if self.session is None:
-            self.session = aiohttp.ClientSession(base_url=self.endpoint, headers=self.headers)
+            self.session = aiohttp.ClientSession(base_url=self.endpoint)
 
+        headers = dict(self.headers or {})
+        if body is not None:
+            headers["Content-Type"] = "application/json"
         async with self.session.request(
             method,
             path,
             proxy=self.proxy,
             data=body,
-            headers={"Content-Type": "application/json"} if body is not None else None,
+            headers=headers,
             timeout=aiohttp.ClientTimeout(total=timeout),
             allow_redirects=False,
         ) as response:
