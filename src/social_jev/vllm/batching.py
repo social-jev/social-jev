@@ -2,15 +2,19 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
-from vllm.v1.worker.gpu.model_states.default import (  # ty: ignore[unresolved-import]
+from vllm.v1.worker.gpu.model_states.default import (
     DefaultModelState,
 )
 
 from ..attention import ATTENTION_LAYOUTS
 from .attention import BATCH_ATTENTION_LAYOUTS
+
+if TYPE_CHECKING:
+    from .pooling import ScalarPooler
 
 
 @dataclass
@@ -52,6 +56,7 @@ class StateSplitModelState(DefaultModelState):
 
     def __init__(self, vllm_config, model, encoder_cache, device):
         super().__init__(vllm_config, model, encoder_cache, device)
+        self.pooler: ScalarPooler = model.pooler
         self.request_layouts = {}
         self.build_batch_attention_layout = BATCH_ATTENTION_LAYOUTS[
             self.model_config.hf_config.state_split_attention_backend
@@ -84,7 +89,7 @@ class StateSplitModelState(DefaultModelState):
     def preprocess_state(self, input_batch, *args, **kwargs):
         super().preprocess_state(input_batch, *args, **kwargs)
         self.scheduled_input = input_batch
-        self.model.pooler.state_split_metadata = StateSplitMetadata.from_requests(
+        self.pooler.state_split_metadata = StateSplitMetadata.from_requests(
             self.request_layouts, input_batch, self.device, self.build_batch_attention_layout
         )
 
@@ -96,12 +101,13 @@ class StateSplitModelState(DefaultModelState):
         slot_mappings,
         attn_groups,
         kv_cache_config,
-        **kwargs,
+        for_capture=False,
+        ubatch_idx=0,
+        model_specific_attn_metadata=None,
     ):
-        del cudagraph_mode, block_tables, slot_mappings, kv_cache_config, kwargs
-        batch = (
-            self.model.pooler.state_split_metadata if input_batch is self.scheduled_input else None
-        )
+        del cudagraph_mode, block_tables, slot_mappings, kv_cache_config
+        del for_capture, ubatch_idx, model_specific_attn_metadata
+        batch = self.pooler.state_split_metadata if input_batch is self.scheduled_input else None
         return {
             name: batch for groups in attn_groups for group in groups for name in group.layer_names
         }

@@ -260,9 +260,9 @@ def test_local_state_pooling_transport(monkeypatch):
     monkeypatch.setenv("SOCIAL_JEV_MAX_OUTSTANDING_PROMPTS", "2")
     config = engine.Config.from_environment(engine.submission_settings)
     engine.request_ids = count()
-    engine.llm = Engine()
+    monkeypatch.setattr(engine, "llm", Engine(), raising=False)
     engine.splitting_strategy = "state"
-    engine.pooling_params = SimpleNamespace(task="embed")
+    monkeypatch.setattr(engine, "pooling_params", SimpleNamespace(task="embed"), raising=False)
     prompts = [
         TokenizedSample([1, 2, 3, 4], [0, 1, 2, 3], ["state", "query", "option", "option"])
     ] * 2
@@ -292,11 +292,8 @@ def test_state_layout_is_built_at_submission(checkpoint, monkeypatch):
     [batch] = iter(processor.encode(request).inputs.next, None)
     [sample] = batch.prompts
     assert isinstance(sample, TokenizedSample)
-    assert sample.attention_layout is None
     params = state_pooling_params(sample, "flex")
-    assert sample.attention_layout is not None
-    assert params.extra_kwargs["attention_layout"] == sample.attention_layout.visibility
-    assert sample.attention_layout.visibility == flex_attention_layout(
+    assert params.extra_kwargs["attention_layout"] == flex_attention_layout(
         sample.message_boundaries, sample.roles
     )
     assert list(map(len, sample.option_positions)) == [2, 2]
@@ -366,7 +363,7 @@ def test_scheduled_states_preserve_masks_positions_and_raw_scores(checkpoint, st
         )
         state.preprocess_state(batch)
         layers = [[SimpleNamespace(layer_names=["layer0", "layer1"])]]
-        metadata = state.prepare_attn(batch, None, (), None, layers, None)
+        metadata = state.prepare_attn(batch, None, (), None, layers, None, False, 0, None)
         layout = metadata["layer0"]
         assert layout is metadata["layer1"] is pooler.state_split_metadata
         for slot in slots:

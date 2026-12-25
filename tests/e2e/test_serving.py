@@ -278,7 +278,6 @@ def test_http_and_local_state_inputs_match(monkeypatch, backend):
                     scores = await submit_prompts(client, inputs)
                 assert sorted(batch_sizes) == [1, 64]
                 assert scores == expected_scores * 32 + [12, 13]
-                assert all(s.attention_layout is None for s in samples)
             finally:
                 await client.client.close()
 
@@ -693,6 +692,5 @@ def test_pooling_checks_the_resolved_context_limit_before_building_layouts(monke
     plugin = load_pooling_plugin(monkeypatch, "flex")
     sample = plugin.parse_state(prompt_with_length(1, 256).to_dict())
     assert len(sample) == 256
-    assert sample.attention_layout is None
     with pytest.raises(ValueError, match=r"257 tokens.*256"):
         plugin.parse_state(prompt_with_length(1, 257).to_dict())

@@ -21,7 +21,7 @@ def resolve_attention_backend(attention_backend):  # noqa: C901 -- keep backend 
         return "flex"
 
     try:
-        from vllm.vllm_flash_attn.flash_attn_interface import (  # noqa: PLC0415  # ty: ignore[unresolved-import]
+        from vllm.vllm_flash_attn.flash_attn_interface import (  # noqa: PLC0415
             is_fa_version_supported,
         )
     except ImportError:
@@ -107,17 +107,17 @@ def engine_settings(*, splitting_strategy="state", attention_backend="auto", **k
 
 def state_pooling_params(sample: TokenizedSample, attention_backend: str):
     """Prepare one complete passage for the local or HTTP engine."""
-    from vllm import PoolingParams  # noqa: PLC0415  # ty: ignore[unresolved-import]
+    from vllm import PoolingParams  # noqa: PLC0415
 
     # We measured that sending the full attention layout over HTTP took
     # longer than rebuilding it here from token IDs, message boundaries and
     # roles. Both local and remote inference therefore build the layout here
     # instead of in Processor.encode().
-    sample.attention_layout = AttentionLayout(sample, attention_backend)
+    layout = AttentionLayout(sample, attention_backend)
     return PoolingParams(
         task="embed",
         extra_kwargs={
-            "attention_layout": sample.attention_layout.visibility,
+            "attention_layout": layout.visibility,
             "position_ids": sample.position_ids.tobytes(),
             "option_positions": [end for query in sample.option_positions for end in query],
         },

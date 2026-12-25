@@ -5,7 +5,7 @@ from itertools import pairwise
 from re import fullmatch
 from typing import override
 
-from vllm.plugins.io_processors.interface import IOProcessor  # ty: ignore[unresolved-import]
+from vllm.plugins.io_processors.interface import IOProcessor
 
 from ..data import TokenizedSample
 from . import state_pooling_params
@@ -83,10 +83,10 @@ class StateSplitIOProcessor(IOProcessor):
 
 def register():
     """Make the fixed SocialJev architecture available to vLLM."""
-    from vllm import (  # ty: ignore[unresolved-import]  # noqa: PLC0415
+    from vllm import (  # noqa: PLC0415
         ModelRegistry,
     )
-    from vllm.v1.attention.backends.registry import (  # noqa: PLC0415  # ty: ignore[unresolved-import]
+    from vllm.v1.attention.backends.registry import (  # noqa: PLC0415
         AttentionBackendEnum,
         register_backend,
     )

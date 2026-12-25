@@ -253,7 +253,6 @@ def test_context_capacity_applies_to_each_prompt_after_splitting():
         list(sample.split(on="option", max_model_len=249))
     with pytest.raises(ValueError, match=r"300 tokens.*256"):
         list(sample.split(on="state", max_model_len=256))
-    assert sample.attention_layout is None
 
 
 def test_tokenized_sample_round_trip_only_preserves_inference_fields():

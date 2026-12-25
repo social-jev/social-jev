@@ -8,7 +8,7 @@
 
 import triton  # ty: ignore[unresolved-import]
 import triton.language as tl  # ty: ignore[unresolved-import]
-from vllm.v1.attention.backends.fa_utils import (  # ty: ignore[unresolved-import]
+from vllm.v1.attention.backends.fa_utils import (
     flash_attn_varlen_func,
 )
 

@@ -76,10 +76,10 @@ class OnlineVLLM(InferenceEngine):
         if importlib.util.find_spec("vllm") is None:
             message = 'Install the optional backend with uv pip install "social-jev[vllm]" on Linux'
             raise ImportError(message)
-        from vllm.entrypoints.common.cli_args import (  # noqa: PLC0415  # ty: ignore[unresolved-import]
+        from vllm.entrypoints.common.cli_args import (  # noqa: PLC0415
             make_arg_parser,
         )
-        from vllm.utils.argparse_utils import (  # noqa: PLC0415  # ty: ignore[unresolved-import]
+        from vllm.utils.argparse_utils import (  # noqa: PLC0415
             FlexibleArgumentParser,
         )
 
