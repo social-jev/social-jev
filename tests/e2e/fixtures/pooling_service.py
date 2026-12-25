@@ -16,8 +16,14 @@ lock = threading.Lock()
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path != "/v1/models":
+            self.send_error(404)
+            return
+        body = json.dumps({"data": [{"id": name} for name in sys.argv[3:]]}).encode()
         self.send_response(200)
+        self.send_header("Content-Type", "application/json")
         self.end_headers()
+        self.wfile.write(body)
 
     def do_POST(self):
         payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
