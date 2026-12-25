@@ -1,10 +1,6 @@
 {
   "params": {
-    "model": "social-jev/social-jev-0.6B-preview",
     "documents": 100000,
-    "dataset": "HuggingFaceFW/fineweb",
-    "subset": "sample-10BT",
-    "max_chars": 12000,
     "query": {
       "text": "Does this passage discuss education policy?",
       "options": [
@@ -12,44 +8,56 @@
         "Yes"
       ]
     },
-    "batch_size": 128,
-    "concurrency": 16,
-    "gpu_memory_utilization": 0.9,
-    "max_model_len": 8192,
-    "max_num_batched_tokens": 32768,
+    "gpu": "GPU-df7e6943-5c9a-6162-b8c0-42c81ef97348, NVIDIA H100 80GB HBM3, 81559",
+    "splitting_strategy": "state",
+    "inference_config": {
+      "tokenization_batch_size": 64,
+      "submission_batch_size": 64,
+      "max_outstanding_prompts": 2048,
+      "max_outstanding_tokens": 2097152,
+      "result_buffer_factor": 2,
+      "max_concurrent_submissions": 32
+    },
     "telemetry_interval_seconds": 1,
-    "input_sequence_tokens": {
-      "min": 51,
-      "median": 417.0,
-      "max": 5477,
-      "total": 123580360
-    },
     "versions": {
-      "social-jev": "0.1.0a2",
-      "vllm": "0.31.0"
+      "social-jev": "0.1.0a4",
+      "vllm": "0.33.0",
+      "transformers": "5.18.0",
+      "torch": "2.14.0",
+      "datasets": "5.1.0"
     },
-    "gpu": "GPU-55d714f0-dc86-3e39-9712-5b0155a1d890, NVIDIA GH200 120GB, 97871"
+    "max_chars": 12000,
+    "dataset": "HuggingFaceFW/fineweb",
+    "subset": "sample-10BT",
+    "backend": "vllm",
+    "serve": true,
+    "attention_backend": "fa4",
+    "max_model_len": 32768,
+    "max_num_batched_tokens": 32768,
+    "gpu_memory_utilization": 0.9,
+    "model": "social-jev/social-jev-0.6B-preview"
   },
   "results": {
-    "elapsed_seconds": 224.40409834706225,
-    "documents_per_second": 445.6246598729249,
-    "classifications_per_second": 445.6246598729249,
-    "batch_latency_median_seconds": 4.531933612539433,
-    "batch_latency_p95_seconds": 5.138941167853773,
-    "input_tokens": 123580360,
-    "computed_tokens": 62737368,
-    "cached_tokens": 60842992,
+    "elapsed_seconds": 154.296587476,
+    "classifications": 100000,
+    "documents_per_second": 648.1024735271897,
+    "classifications_per_second": 648.1024735271897,
+    "completed_prompts": 100000,
+    "input_tokens": 62290180,
+    "computed_tokens": 62290180,
+    "cached_tokens": 0,
     "preemptions": 0,
-    "input_tokens_per_second": 550704.5589197361,
-    "computed_tokens_per_second": 279573.1827632252,
-    "gpu_samples": 225,
-    "server_samples": 218,
-    "gpu_utilization_mean_percent": 74.35111111111111,
-    "gpu_memory_peak_mib": 88770.0,
-    "gpu_power_mean_watts": 474.03653333333335,
-    "running_requests_mean": 1.0,
-    "waiting_requests_peak": 3785.0,
-    "kv_cache_usage_peak_fraction": 0.0032318491529261806,
-    "startup_seconds": 77.10231167101301
+    "input_tokens_per_second": 403704.19734453876,
+    "computed_tokens_per_second": 403704.19734453876,
+    "gpu_samples": 154,
+    "server_samples": 150,
+    "gpu_utilization_mean_percent": 93.6103896103896,
+    "gpu_memory_peak_mib": 74807.0,
+    "gpu_power_mean_watts": 669.9662337662338,
+    "running_requests_mean": 49.806666666666665,
+    "waiting_requests_peak": 1906.0,
+    "kv_cache_usage_peak_fraction": 0.05140974183638081,
+    "startup_seconds": 90.295325908,
+    "gpu_utilization_mean_percent_from_first_above_50": 96.75167785234899
   }
 }

@@ -1,12 +1,36 @@
 {
   "params": {
-    "model": "social-jev/social-jev-0.6B-preview",
-    "chunks": 105188,
-    "source_articles": 100000,
-    "document_limit": 100000,
+    "documents": 100000,
+    "query": {
+      "text": "Does this passage discuss education policy?",
+      "options": [
+        "No",
+        "Yes"
+      ]
+    },
+    "gpu": "GPU-99018251-be69-35ac-767e-78236bda4016, NVIDIA H100 80GB HBM3, 81559",
+    "splitting_strategy": "state",
+    "inference_config": {
+      "tokenization_batch_size": 64,
+      "submission_batch_size": 64,
+      "max_outstanding_prompts": 2048,
+      "max_outstanding_tokens": 2097152,
+      "result_buffer_factor": 2,
+      "max_concurrent_submissions": 32
+    },
+    "telemetry_interval_seconds": 1,
+    "versions": {
+      "social-jev": "0.1.0a4",
+      "vllm": "0.33.0",
+      "transformers": "5.18.0",
+      "torch": "2.14.0",
+      "datasets": "5.1.0"
+    },
+    "max_chars": 12000,
     "dataset": "omarkamali/wikipedia-monthly",
     "snapshot": "20261001",
     "language": "en",
+    "shuffle_buffer": 10000,
     "shards": [
       1309,
       228,
@@ -1009,54 +1033,35 @@
       1030,
       92
     ],
-    "shuffle_buffer": 10000,
-    "chunk_tokens": 4096,
-    "query": {
-      "text": "Does this passage discuss education policy?",
-      "options": [
-        "No",
-        "Yes"
-      ]
-    },
-    "batch_size": 128,
-    "concurrency": 16,
-    "gpu_memory_utilization": 0.9,
-    "max_model_len": 8192,
+    "backend": "vllm",
+    "serve": true,
+    "attention_backend": "fa4",
+    "max_model_len": 32768,
     "max_num_batched_tokens": 32768,
-    "port": null,
-    "telemetry_interval_seconds": 1,
-    "input_sequence_tokens": {
-      "min": 21,
-      "median": 437.0,
-      "max": 4117,
-      "total": 179405394
-    },
-    "versions": {
-      "social-jev": "0.1.0a2",
-      "vllm": "0.31.0"
-    },
-    "gpu": "GPU-0def9629-dc45-428b-cfbb-29d3ad108d40, NVIDIA GH200 120GB, 97871"
+    "gpu_memory_utilization": 0.9,
+    "model": "social-jev/social-jev-0.6B-preview"
   },
   "results": {
-    "elapsed_seconds": 322.1062589249923,
-    "classifications_per_second": 326.5630427395537,
-    "batch_latency_median_seconds": 6.239156894007465,
-    "batch_latency_p95_seconds": 7.07569060503738,
-    "input_tokens": 179405394,
-    "computed_tokens": 90669554,
-    "cached_tokens": 88735840,
+    "elapsed_seconds": 185.655289146,
+    "classifications": 100000,
+    "documents_per_second": 538.6326479573638,
+    "classifications_per_second": 538.6326479573638,
+    "completed_prompts": 100000,
+    "input_tokens": 73421280,
+    "computed_tokens": 73421280,
+    "cached_tokens": 0,
     "preemptions": 0,
-    "input_tokens_per_second": 556975.8085383167,
-    "computed_tokens_per_second": 281489.5752184495,
-    "gpu_samples": 322,
-    "server_samples": 315,
-    "gpu_utilization_mean_percent": 80.50931677018633,
-    "gpu_memory_peak_mib": 88705.0,
-    "gpu_power_mean_watts": 497.77586956521736,
-    "running_requests_mean": 0.9904761904761905,
-    "waiting_requests_peak": 3931.0,
-    "kv_cache_usage_peak_fraction": 0.005290351798102111,
-    "chunks_per_second": 326.5630427395537,
-    "startup_seconds": 68.30978461098857
+    "input_tokens_per_second": 395470.98462819034,
+    "computed_tokens_per_second": 395470.98462819034,
+    "gpu_samples": 185,
+    "server_samples": 182,
+    "gpu_utilization_mean_percent": 94.95675675675676,
+    "gpu_memory_peak_mib": 75449.0,
+    "gpu_power_mean_watts": 675.9226486486486,
+    "running_requests_mean": 42.03846153846154,
+    "waiting_requests_peak": 1995.0,
+    "kv_cache_usage_peak_fraction": 0.051434517615579045,
+    "startup_seconds": 82.23361326899999,
+    "gpu_utilization_mean_percent_from_first_above_50": 97.58888888888889
   }
 }
