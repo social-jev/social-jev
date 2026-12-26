@@ -11,6 +11,7 @@ from vllm.v1.worker.gpu.model_states.default import (
 )
 
 from ..attention import ATTENTION_LAYOUTS
+from ..exceptions import InferenceException
 from .attention import BATCH_ATTENTION_LAYOUTS
 
 if TYPE_CHECKING:
@@ -37,7 +38,7 @@ class StateSplitMetadata:
             lengths, list(map(len, positions))
         ):
             message = "State splitting requires a complete, uncached prefill."
-            raise ValueError(message)
+            raise InferenceException(message)
         positions_on_device = torch.from_numpy(np.concatenate(positions)).to(device)
         batch.positions.zero_()
         batch.positions[: offsets[-1]].copy_(positions_on_device)
@@ -72,7 +73,7 @@ class StateSplitModelState(DefaultModelState):
             # on real requests to preserve independence between options.
             if not new_req_data.req_id.startswith("_warmup_"):
                 message = "State splitting requires an attention layout for every passage."
-                raise ValueError(message)
+                raise InferenceException(message)
             length = new_req_data.prompt_len
             backend = self.model_config.hf_config.state_split_attention_backend
             layout = {

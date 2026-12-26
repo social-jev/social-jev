@@ -10,6 +10,7 @@ import torch
 
 from .data import InferenceBatch, TokenizedSample
 from .engine import InferenceEngine
+from .exceptions import InferenceException
 from .model import SocialJevModel
 
 if TYPE_CHECKING:
@@ -53,7 +54,7 @@ class TransformersEngine(InferenceEngine):
         with self.forward_lock:
             if self.queue.stopping:
                 message = "Inference has stopped"
-                raise RuntimeError(message)
+                raise InferenceException(message)
             assert self.model is not None
             batch = InferenceBatch.from_inputs([sample.ids for sample in inputs], self.pad_id).to(
                 self.model.device
