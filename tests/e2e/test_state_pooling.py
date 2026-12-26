@@ -29,7 +29,7 @@ from social_jev.data import (
     TokenizedSample,
     TrainingBatch,
 )
-from social_jev.exceptions import ConfigurationException, InferenceException
+from social_jev.exceptions import ConfigurationError, InferenceError
 from social_jev.vllm import engine_settings, resolve_attention_backend, state_pooling_params
 from social_jev.vllm.server import cli_arguments
 
@@ -150,7 +150,7 @@ def test_model_selects_batch_preparation(state_worker, state_split):
     assert model.get_model_state_cls() is expected
     if state_split:
         settings.use_v2_model_runner = False
-        with pytest.raises(ConfigurationException, match="V2 model runner"):
+        with pytest.raises(ConfigurationError, match="V2 model runner"):
             state_worker.pooling.PoolingModel(vllm_config=settings)
 
 
@@ -183,7 +183,7 @@ def test_state_warmup(state_worker, backend, monkeypatch):
     assert state.model.pooler.state_split_metadata.option_positions.tolist() == [1]
 
     request.req_id = "real-passage"
-    with pytest.raises(InferenceException, match="requires an attention layout"):
+    with pytest.raises(InferenceError, match="requires an attention layout"):
         state.add_request(1, request)
 
 
@@ -228,7 +228,7 @@ def test_score_reordered_states(state_worker):
     scores = pooler(torch.arange(9).float()[:, None], None)
     assert [x.tolist() for x in scores] == [[2, 3], [6, 7, 8]]
     batch.num_computed_tokens_np[0] = 1
-    with pytest.raises(InferenceException, match="uncached"):
+    with pytest.raises(InferenceError, match="uncached"):
         state.preprocess_state(batch)
     state.remove_request(1)
     assert list(state.request_layouts) == [0]

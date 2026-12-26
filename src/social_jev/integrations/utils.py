@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from urllib.parse import quote
 
-from ..exceptions import ConfigurationException
+from ..exceptions import ConfigurationError
 
 
 def remote_requirements(requirements: list[str]) -> list[str]:
@@ -67,7 +67,7 @@ def load_authentication_token(endpoint: str) -> str:
         return authentication_token_path(endpoint).read_text()
     except FileNotFoundError:
         message = "No cached token for this endpoint; pass token= explicitly"
-        raise ConfigurationException(message) from None
+        raise ConfigurationError(message) from None
 
 
 def delete_authentication_token(endpoint: str) -> None:
