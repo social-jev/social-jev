@@ -69,7 +69,6 @@ class OnlineVLLM(InferenceEngine):
         >>> server.stop()  # doctest: +SKIP
     """
 
-    max_model_len = None
     submission_settings = (*SUBMISSION_SETTINGS, "MAX_CONCURRENT_SUBMISSIONS")
 
     @staticmethod
@@ -142,10 +141,12 @@ class OnlineVLLM(InferenceEngine):
                 time.sleep(0.1)
                 continue
             models = orjson.loads(response)["data"]
-            if not any(model["id"] == self.server_name for model in models):
-                message = f"Another server is listening at {self.url}."
-                raise RuntimeError(message)
-            return
+            for model in models:
+                if model["id"] == self.server_name:
+                    self.max_model_len = model["max_model_len"]
+                    return
+            message = f"Another server is listening at {self.url}."
+            raise RuntimeError(message)
 
     @override
     async def submit_prompts(self, prompts) -> list[float]:

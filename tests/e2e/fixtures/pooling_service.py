@@ -19,7 +19,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != "/v1/models":
             self.send_error(404)
             return
-        body = json.dumps({"data": [{"id": name} for name in sys.argv[3:]]}).encode()
+        models = [{"id": name, "max_model_len": engine.max_model_len} for name in sys.argv[3:]]
+        body = json.dumps({"data": models}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()

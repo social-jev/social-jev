@@ -149,6 +149,9 @@ def test_async_requests_keep_loop_responsive_and_stop_owned_server(  # noqa: C90
 
     try:
         release.set()
+        oversized = Request(state="S " * 256, queries=request.queries)
+        with pytest.raises(ValueError, match="exceeding model capacity of 256"):
+            model.query(oversized)
         assert model.query(request) == expected
         assert model.query([]) == []
         entered.clear()
