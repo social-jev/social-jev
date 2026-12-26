@@ -40,7 +40,6 @@ social_jev = "social_jev.vllm.plugin:register"
 [dependency-groups]
 docs = ["mkdocs-material"]
 examples = [
-    "httpx",
     "prometheus-client",
 ]
 dev = [
@@ -159,5 +158,5 @@ social_jev = ["py.typed", "templates/*.jinja"]
 nvidia-cutlass-dsl = "cutlass"
 
 [tool.deptry]
-known_first_party = ["social_jev", "fineweb"]
+known_first_party = ["social_jev", "telemetry"]
 non_dev_dependency_groups = ["examples"]

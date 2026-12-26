@@ -103,4 +103,4 @@ name = "layout"
 language = "fail"
 entry = "move this file into an allowed top-level folder."
 files = '/'
-exclude = '^(src|tests|ci|config|assets|examples|scripts|containers|reports|docs|artifacts/fineweb|artifacts/wikipedia|\.github)/'
+exclude = '^(src|tests|ci|config|assets|examples|benchmarks|scripts|containers|reports|docs|artifacts/fineweb|artifacts/wikipedia|\.github)/'
