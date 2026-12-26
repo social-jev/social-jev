@@ -19,7 +19,6 @@ compute = [
     "uvicorn",
     "aiohttp>=3.14,<4",
     "orjson>=3.12,<4",
-    "msgspec>=0.21,<1",
 ]
 vllm = [
     "vllm==0.33.0",

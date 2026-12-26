@@ -1,12 +1,13 @@
 """The public client and shared HTTP server, without renting compute."""
 
 import asyncio
+import gc
 import socket
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Thread
 from typing import cast
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import aiohttp
 import cloudpickle
@@ -563,3 +564,28 @@ def test_proxy_connect_does_not_receive_endpoint_api_key(monkeypatch):
         assert b"x-api-key:" not in received[0].lower()
 
     asyncio.run(check_proxy_headers())
+
+
+@pytest.mark.parametrize("on_queue_thread", [False, True])
+def test_discarding_a_client_stops_its_thread_without_stopping_the_deployment(
+    monkeypatch, on_queue_thread
+):
+    request = AsyncMock()
+    monkeypatch.setattr(HttpClient, "request", request)
+    model = SocialJev.from_endpoint("https://endpoint.test", token="test")
+    loop = model.engine.queue.loop
+    thread = model.engine.queue.thread
+
+    def discard_model():
+        nonlocal model
+        model = None
+        gc.collect()
+
+    if on_queue_thread:
+        loop.call_soon_threadsafe(discard_model)
+    else:
+        discard_model()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert loop.is_closed()
+    request.assert_not_called()

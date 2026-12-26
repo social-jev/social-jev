@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -14,6 +15,7 @@ from enum import Enum
 from functools import partial
 from http import HTTPStatus
 from typing import TYPE_CHECKING, override
+from uuid import uuid4
 
 import aiohttp
 import msgspec
@@ -70,23 +72,34 @@ class OnlineVLLM(InferenceEngine):
     max_model_len = None
     submission_settings = (*SUBMISSION_SETTINGS, "MAX_CONCURRENT_SUBMISSIONS")
 
+    @staticmethod
+    def available_port(host: str, port: int = 0) -> int:
+        family = socket.AF_INET6 if ":" in host else socket.AF_INET
+        with socket.socket(family) as probe:
+            probe.bind((host, port))
+            return probe.getsockname()[1]
+
     def __init__(self, model, *, splitting_strategy="state", inference_config=None, **settings):
         self.splitting_strategy = splitting_strategy
         super().__init__(inference_config or self.Config.from_environment(self.submission_settings))
         if importlib.util.find_spec("vllm") is None:
             message = 'Install the optional backend with uv pip install "social-jev[vllm]" on Linux'
             raise ImportError(message)
-        from vllm.entrypoints.common.cli_args import (  # noqa: PLC0415  # ty: ignore[unresolved-import]
+        from vllm.entrypoints.common.cli_args import (  # noqa: PLC0415
             make_arg_parser,
         )
-        from vllm.utils.argparse_utils import (  # noqa: PLC0415  # ty: ignore[unresolved-import]
+        from vllm.utils.argparse_utils import (  # noqa: PLC0415
             FlexibleArgumentParser,
         )
 
         if self.splitting_strategy == "state":
             settings["io_processor_plugin"] = "social_jev"
-        settings["served_model_name"] = "social-jev"
-        settings.setdefault("host", "127.0.0.1")
+        settings["host"] = settings.get("host") or "127.0.0.1"
+        settings["port"] = self.available_port(settings["host"], settings.get("port") or 0)
+        # another process could take the port before the child binds it.
+        # keep the first name stable for metrics and check the second at startup.
+        self.server_name = f"social-jev-{uuid4()}"
+        settings["served_model_name"] = ["social-jev", self.server_name]
         arguments = [str(model), *cli_arguments(settings)]
         parsed = make_arg_parser(FlexibleArgumentParser()).parse_args(arguments)
         host = parsed.host
@@ -119,14 +132,20 @@ class OnlineVLLM(InferenceEngine):
                 message = "vLLM exited during startup; see its server logs"
                 raise RuntimeError(message)
             try:
-                asyncio.run_coroutine_threadsafe(
-                    self.client.request("GET", "health", timeout=1, expected_status=HTTPStatus.OK),
+                response = asyncio.run_coroutine_threadsafe(
+                    self.client.request(
+                        "GET", "v1/models", timeout=1, expected_status=HTTPStatus.OK
+                    ),
                     self.queue.loop,
                 ).result()
-            except (aiohttp.ClientError, TimeoutError):
+            except (aiohttp.ClientConnectionError, TimeoutError):
                 time.sleep(0.1)
-            else:
-                return
+                continue
+            models = orjson.loads(response)["data"]
+            if not any(model["id"] == self.server_name for model in models):
+                message = f"Another server is listening at {self.url}."
+                raise RuntimeError(message)
+            return
 
     @override
     async def submit_prompts(self, prompts) -> list[float]:

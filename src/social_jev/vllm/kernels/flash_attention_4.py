@@ -2,8 +2,8 @@
 
 import cutlass  # ty: ignore[unresolved-import]
 from cutlass import cute  # ty: ignore[unresolved-import]
-from vllm.vllm_flash_attn.cute import flash_attn_varlen_func, utils  # ty: ignore[unresolved-import]
-from vllm.vllm_flash_attn.cute.block_sparsity import (  # ty: ignore[unresolved-import]
+from vllm.vllm_flash_attn.cute import flash_attn_varlen_func, utils
+from vllm.vllm_flash_attn.cute.block_sparsity import (
     BlockSparseTensorsTorch,
 )
 

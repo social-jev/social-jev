@@ -30,6 +30,17 @@ from social_jev.queue import InferenceQueue
 from social_jev.vllm import server, state_pooling_params
 
 
+def test_managed_server_avoids_occupied_ports():
+    host = "127.0.0.1"
+    with socket.socket() as listener:
+        listener.bind((host, 0))
+        listener.listen()
+        occupied_port = listener.getsockname()[1]
+        assert server.OnlineVLLM.available_port(host) != occupied_port
+        with pytest.raises(OSError, match="Address already in use"):
+            server.OnlineVLLM.available_port(host, occupied_port)
+
+
 @pytest.mark.parametrize("explicit_address", [False, True])
 def test_async_requests_keep_loop_responsive_and_stop_owned_server(  # noqa: C901, PLR0915 -- Exercise one complete serving lifecycle.
     checkpoint, monkeypatch, explicit_address
@@ -64,7 +75,12 @@ def test_async_requests_keep_loop_responsive_and_stop_owned_server(  # noqa: C90
     def launch(command, **kwargs):
         commands.append(command)
         fixture = Path(__file__).parent / "fixtures/pooling_service.py"
-        return real_popen([sys.executable, str(fixture), str(checkpoint), str(port)], **kwargs)
+        server_port = command[command.index("--port") + 1]
+        first_name = command.index("--served-model-name") + 1
+        names = command[first_name : first_name + 2]
+        return real_popen(
+            [sys.executable, str(fixture), str(checkpoint), server_port, *names], **kwargs
+        )
 
     monkeypatch.setattr(server.subprocess, "Popen", launch)
     monkeypatch.setattr(
@@ -144,11 +160,13 @@ def test_async_requests_keep_loop_responsive_and_stop_owned_server(  # noqa: C90
         command = commands[0]
         assert command[command.index("--tensor-parallel-size") + 1] == "4"
         assert command[command.index("--pipeline-parallel-size") + 1] == "2"
-        assert model.engine.url == f"http://127.0.0.1:{port}"
+        server_port = int(command[command.index("--port") + 1])
+        assert model.engine.url == f"http://127.0.0.1:{server_port}"
+        if explicit_address:
+            assert server_port == port
         assert command[command.index("--host") + 1] == (
             "0.0.0.0" if explicit_address else "127.0.0.1"
         )
-        assert ("--port" in command) is explicit_address
         assert command[command.index("--served-model-name") + 1] == "social-jev"
         assert ("--gpu-memory-utilization" in command) is explicit_address
         assert ("--no-enable-prefix-caching" in command) is explicit_address
@@ -168,6 +186,25 @@ def test_async_requests_keep_loop_responsive_and_stop_owned_server(  # noqa: C90
         release.set()
         model.stop()
         offline.stop()
+
+
+def test_readiness_rejects_another_server_with_the_same_model():
+    engine = server.OnlineVLLM.__new__(server.OnlineVLLM)
+    engine.server_process = Mock()
+    engine.server_process.poll.return_value = None
+    engine.url = "http://127.0.0.1:8000"
+    engine.server_name = "social-jev-new"
+    engine.client = Mock(spec=HttpClient)
+    engine.client.request.return_value = b'{"data":[{"id":"social-jev"},{"id":"social-jev-old"}]}'
+    engine.queue = InferenceQueue(
+        InferenceEngine.Config(max_concurrent_submissions=1), engine.submit_prompts
+    )
+    engine.queue.start()
+    try:
+        with pytest.raises(RuntimeError, match="Another server"):
+            engine.wait_ready()
+    finally:
+        engine.queue.close(engine.client.close)
 
 
 def load_pooling_plugin(monkeypatch, backend):
@@ -278,7 +315,6 @@ def test_http_and_local_state_inputs_match(monkeypatch, backend):
                     scores = await submit_prompts(client, inputs)
                 assert sorted(batch_sizes) == [1, 64]
                 assert scores == expected_scores * 32 + [12, 13]
-                assert all(s.attention_layout is None for s in samples)
             finally:
                 await client.client.close()
 
@@ -693,6 +729,5 @@ def test_pooling_checks_the_resolved_context_limit_before_building_layouts(monke
     plugin = load_pooling_plugin(monkeypatch, "flex")
     sample = plugin.parse_state(prompt_with_length(1, 256).to_dict())
     assert len(sample) == 256
-    assert sample.attention_layout is None
     with pytest.raises(ValueError, match=r"257 tokens.*256"):
         plugin.parse_state(prompt_with_length(1, 257).to_dict())

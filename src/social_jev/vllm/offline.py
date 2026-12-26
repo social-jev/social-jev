@@ -4,12 +4,12 @@ import asyncio
 from itertools import count
 from typing import override
 
-from vllm import (  # ty: ignore[unresolved-import] -- Optional Linux GPU dependency.
+from vllm import (
     AsyncEngineArgs,
     PoolingParams,
 )
-from vllm.config import PoolerConfig  # ty: ignore[unresolved-import]
-from vllm.v1.engine.async_llm import AsyncLLM  # ty: ignore[unresolved-import]
+from vllm.config import PoolerConfig
+from vllm.v1.engine.async_llm import AsyncLLM
 
 from ..data import TokenizedSample
 from ..engine import InferenceEngine

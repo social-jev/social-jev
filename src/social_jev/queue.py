@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import weakref
 from collections import deque
 from functools import partial
 from typing import TYPE_CHECKING, NamedTuple
@@ -40,15 +41,27 @@ class InferenceQueue:
         self.stopping = False
         self.shutdown_lock = threading.Lock()
 
+    @staticmethod
+    def run_event_loop(loop):
+        try:
+            loop.run_forever()
+        finally:
+            loop.close()
+
     def start(self):
         self.loop = asyncio.new_event_loop()
-        self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
+        self.thread = threading.Thread(target=self.run_event_loop, args=(self.loop,), daemon=True)
         self.thread.start()
+        # if someone replaces a model without calling stop(), its thread would
+        # wait forever. stop only this loop and leave any remote deployment running.
+        self.request_loop_stop = weakref.finalize(
+            self, self.loop.call_soon_threadsafe, self.loop.stop
+        )
+        self.request_loop_stop.atexit = False
 
     def stop_event_loop(self):
-        self.loop.call_soon_threadsafe(self.loop.stop)
+        self.request_loop_stop()
         self.thread.join()
-        self.loop.close()
 
     def close(self, release_resources):
         async def shutdown():

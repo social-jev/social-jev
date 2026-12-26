@@ -85,7 +85,7 @@ model.stop()
             await check_calls(model)
         finally:
             model.stop()
-        assert not model.engine.thread.is_alive()
+        assert not model.engine.queue.thread.is_alive()
         model.stop()
 
     for serve in (False, True):

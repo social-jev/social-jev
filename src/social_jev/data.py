@@ -19,7 +19,7 @@ import numpy as np
 import torch
 from torch.nn.utils.rnn import pad_sequence
 
-from .attention import AttentionLayout, message_spans
+from .attention import message_spans
 from .engine import InferenceEngine
 from .types import OptionLabels, QueryLabel, QueryResult, Request
 
@@ -101,8 +101,6 @@ class TokenizedSample:
 
     query_ids: list[int] = field(default_factory=list)
     """Original query positions aligned with query messages."""
-
-    attention_layout: AttentionLayout | None = None
 
     @classmethod
     def from_sample(

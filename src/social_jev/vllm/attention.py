@@ -6,8 +6,8 @@ from typing import override
 import numpy as np
 import torch
 from torch.nn.attention.flex_attention import BlockMask, flex_attention
-from vllm.v1.attention.backend import AttentionCGSupport  # ty: ignore[unresolved-import]
-from vllm.v1.attention.backends.flex_attention import (  # ty: ignore[unresolved-import]
+from vllm.v1.attention.backend import AttentionCGSupport
+from vllm.v1.attention.backends.flex_attention import (
     FlexAttentionBackend,
     FlexAttentionImpl,
     FlexAttentionMetadataBuilder,

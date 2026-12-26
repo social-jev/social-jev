@@ -1,18 +1,18 @@
 """Native vLLM Qwen3 execution with a replicated trained scalar pooler."""
 
-from vllm.model_executor.layers.pooler import (  # ty: ignore[unresolved-import]
+from vllm.model_executor.layers.pooler import (
     Pooler,
 )
-from vllm.model_executor.model_loader.weight_utils import (  # ty: ignore[unresolved-import]
+from vllm.model_executor.model_loader.weight_utils import (
     default_weight_loader,
 )
-from vllm.model_executor.models.adapters import (  # ty: ignore[unresolved-import]
+from vllm.model_executor.models.adapters import (
     as_embedding_model,
 )
-from vllm.model_executor.models.qwen3 import (  # ty: ignore[unresolved-import]
+from vllm.model_executor.models.qwen3 import (
     Qwen3ForCausalLM,
 )
-from vllm.v1.worker.gpu.model_states.default import (  # ty: ignore[unresolved-import]
+from vllm.v1.worker.gpu.model_states.default import (
     DefaultModelState,
 )
 
@@ -54,7 +54,8 @@ class ScalarPooler(Pooler):
         return list(scores.split(1 if batch is None else batch.option_counts))
 
 
-class PoolingModel(as_embedding_model(Qwen3ForCausalLM)):
+# vLLM creates the embedding model class at runtime.
+class PoolingModel(as_embedding_model(Qwen3ForCausalLM)):  # ty: ignore[unsupported-base]
     """Use vLLM's native Qwen3 backbone and the checkpoint's decision head.
 
     Args:
