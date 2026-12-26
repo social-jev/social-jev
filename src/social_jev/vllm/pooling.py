@@ -16,7 +16,7 @@ from vllm.v1.worker.gpu.model_states.default import (
     DefaultModelState,
 )
 
-from ..exceptions import ConfigurationException
+from ..exceptions import ConfigurationError
 from ..model import DecisionHead
 from .batching import StateSplitModelState
 
@@ -74,7 +74,7 @@ class PoolingModel(as_embedding_model(Qwen3ForCausalLM)):  # ty: ignore[unsuppor
         state_split = getattr(config, "state_split_attention_backend", None) is not None
         if state_split and not vllm_config.use_v2_model_runner:
             message = "State splitting requires the vLLM V2 model runner."
-            raise ConfigurationException(message)
+            raise ConfigurationError(message)
 
         backbone_view = vllm_config.with_hf_config(
             config.backbone_config, architectures=["Qwen3ForCausalLM"]

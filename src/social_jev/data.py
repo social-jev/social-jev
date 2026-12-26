@@ -21,7 +21,7 @@ from torch.nn.utils.rnn import pad_sequence
 
 from .attention import message_spans
 from .engine import InferenceEngine
-from .exceptions import ConfigurationException, InferenceException, InvalidRequestException
+from .exceptions import ConfigurationError, InferenceError, InvalidRequestError
 from .types import OptionLabels, QueryLabel, QueryResult, Request
 
 if TYPE_CHECKING:
@@ -120,9 +120,9 @@ class TokenizedSample:
             for part in sample.messages:
                 if "<|im_end|>" in part["content"]:
                     message = f"The {part['role']} contains the reserved token <|im_end|>."
-                    raise InvalidRequestException(message)
+                    raise InvalidRequestError(message)
             message = "Checkpoint template must terminate each message with <|im_end|>"
-            raise ConfigurationException(message)
+            raise ConfigurationError(message)
         return cls(
             ids,
             boundaries,
@@ -205,7 +205,7 @@ class TokenizedSample:
     def validate_length(self, max_model_len: int | None) -> None:
         if max_model_len is not None and len(self) > max_model_len:
             message = f"Prompt has {len(self)} tokens, exceeding model capacity of {max_model_len}."
-            raise InvalidRequestException(message)
+            raise InvalidRequestError(message)
 
     def to_dict(self) -> dict:
         """Return the fields needed to reconstruct an inference prompt."""
@@ -405,14 +405,14 @@ class Encoded:
         # The first score lets lazy encoding record the corresponding request.
         for first_score in remaining_scores:
             if not pending:
-                raise InferenceException(message)
+                raise InferenceError(message)
             request = pending.popleft()
             request_scores = chain((first_score,), remaining_scores)
             answers = []
             for query in request.queries:
                 option_scores = list(islice(request_scores, len(query.options)))
                 if len(option_scores) != len(query.options):
-                    raise InferenceException(message)
+                    raise InferenceError(message)
                 logits = torch.tensor(option_scores, dtype=torch.float32)
                 probabilities = logits.softmax(0)
                 answers.append(
@@ -423,7 +423,7 @@ class Encoded:
                 )
             yield answers
         if pending:
-            raise InferenceException(message)
+            raise InferenceError(message)
 
 
 # --- Pipeline steps ----------------------------------------------------------
@@ -832,4 +832,4 @@ class Processor:
                     yield result
         if requests or remaining_scores:
             message = "Engine returned a different number of candidate scores"
-            raise InferenceException(message)
+            raise InferenceError(message)

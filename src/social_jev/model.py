@@ -25,7 +25,7 @@ from .data import (
 )
 from .engine import InferenceEngine
 from .evaluation import evaluate
-from .exceptions import ConfigurationException
+from .exceptions import ConfigurationError
 from .metrics import accuracy
 from .types import OptimizationResult, Request
 
@@ -313,17 +313,17 @@ class SocialJev:
         backend = "transformers" if backend is None else backend
         if backend not in {"transformers", "vllm"} or (serve and backend != "vllm"):
             message = "Choose transformers offline, vllm offline, or vllm with serve=True"
-            raise ConfigurationException(message)
+            raise ConfigurationError(message)
         default_strategy = "state" if backend == "vllm" else "option"
         splitting_strategy = default_strategy if splitting_strategy is None else splitting_strategy
         if splitting_strategy not in ("option", "state"):
             message = f"Unsupported splitting_strategy {splitting_strategy!r}"
-            raise ConfigurationException(message)
+            raise ConfigurationError(message)
         if backend == "transformers" and (
             splitting_strategy != "option" or attention_backend != "auto"
         ):
             message = "Use backend='vllm' to configure vLLM splitting and attention."
-            raise ConfigurationException(message)
+            raise ConfigurationError(message)
         if backend == "vllm":
             from .vllm import engine_settings  # noqa: PLC0415
 
@@ -348,7 +348,7 @@ class SocialJev:
             batch_size = kwargs.pop("batch_size", 1)
             if type(batch_size) is not int or batch_size < 1:
                 message = "batch_size must be a positive integer"
-                raise ConfigurationException(message)
+                raise ConfigurationError(message)
             inference_config = TransformersEngine.inference_config(batch_size)
         if isinstance(model, Path):
             model = model.expanduser().resolve()

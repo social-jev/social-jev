@@ -8,7 +8,7 @@ from typing import override
 from vllm.plugins.io_processors.interface import IOProcessor
 
 from ..data import TokenizedSample
-from ..exceptions import InvalidRequestException
+from ..exceptions import InvalidRequestError
 from . import state_pooling_params
 
 
@@ -58,7 +58,7 @@ class StateSplitIOProcessor(IOProcessor):
             or any(a >= b for a, b in pairwise([-1, *ends]))
         ):
             message = "Supply one complete tokenized state with matching roles and boundaries."
-            raise InvalidRequestException(message)
+            raise InvalidRequestError(message)
         return sample
 
     @override

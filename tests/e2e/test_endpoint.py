@@ -20,10 +20,10 @@ from fastapi.testclient import TestClient
 
 from social_jev import Query, Request, SocialJev
 from social_jev.exceptions import (
-    ConfigurationException,
-    DeploymentException,
-    InferenceException,
-    InvalidRequestException,
+    ConfigurationError,
+    DeploymentError,
+    InferenceError,
+    InvalidRequestError,
 )
 from social_jev.http import HttpClient
 from social_jev.integrations.core import (
@@ -156,16 +156,16 @@ def test_remote_request_exceptions_match_local_inference(checkpoint, serve_local
     remote = SocialJev.from_endpoint("https://endpoint.test", token="secret")
     request = Request(state=state, queries=[Query(text="Q", options=["A", "B"])])
     try:
-        with pytest.raises(InvalidRequestException, match=reason) as local_error:
+        with pytest.raises(InvalidRequestError, match=reason) as local_error:
             server.model.query(request)
-        with pytest.raises(InvalidRequestException, match=reason) as sync_error:
+        with pytest.raises(InvalidRequestError, match=reason) as sync_error:
             remote.query(request)
-        with pytest.raises(InvalidRequestException, match=reason) as async_error:
+        with pytest.raises(InvalidRequestError, match=reason) as async_error:
             asyncio.run(remote.aquery(request))
         assert str(sync_error.value) == str(async_error.value) == str(local_error.value)
-        with pytest.raises(InvalidRequestException, match=reason):
+        with pytest.raises(InvalidRequestError, match=reason):
             next(remote.query(request, streaming=True))
-        with pytest.raises(InvalidRequestException, match=reason):
+        with pytest.raises(InvalidRequestError, match=reason):
             asyncio.run(anext(remote.aquery(request, streaming=True)))
         valid = Request(state="S", queries=request.queries)
         assert remote.query(valid) == server.model.query(valid)
@@ -180,7 +180,7 @@ def test_unexpected_server_exception_keeps_private_details_out_of_response(serve
     serve_locally(server.app, lifespan="off")
     remote = SocialJev.from_endpoint("https://endpoint.test", token="secret")
     try:
-        with pytest.raises(InferenceException, match="deployment logs") as error:
+        with pytest.raises(InferenceError, match="deployment logs") as error:
             remote.query(Request(state="S", queries=[Query(text="Q", options=["A", "B"])]))
         assert "private document text" not in str(error.value)
     finally:
@@ -307,7 +307,7 @@ def test_credentials_are_private_and_scoped_to_endpoint(monkeypatch, tmp_path):
 
 
 def test_client_rejects_unencrypted_endpoint():
-    with pytest.raises(ConfigurationException, match="HTTPS"):
+    with pytest.raises(ConfigurationError, match="HTTPS"):
         SocialJev.from_endpoint("http://remote.test", token="secret")
 
 
@@ -390,7 +390,7 @@ def test_failed_provider_shutdown_preserves_token_and_can_be_retried(
     serve_locally(server.app, lifespan="off")
     client = RemoteInferenceClient("https://endpoint.test", "secret")
     try:
-        with pytest.raises(DeploymentException, match="Retry stop"):
+        with pytest.raises(DeploymentError, match="Retry stop"):
             client.stop()
         assert not client.shutdown_requested
         assert not server.stopping
