@@ -1,5 +1,7 @@
 """Verify evaluation input expansion and scoring without model downloads."""
 
+from types import SimpleNamespace
+
 import pytest
 from datasets import Dataset
 
@@ -12,9 +14,10 @@ class EvaluationModel(SocialJev):
     """Return option probabilities supplied through the document state."""
 
     def __init__(self):
+        super().__init__(None, SimpleNamespace(query=self.score))
         self.calls = []
 
-    def query(self, requests):
+    def score(self, requests):
         self.calls.append(requests)
         return [
             [

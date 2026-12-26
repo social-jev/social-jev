@@ -2,6 +2,7 @@
 
 import json
 from importlib.util import find_spec
+from types import SimpleNamespace
 
 import pytest
 
@@ -13,9 +14,9 @@ class ParityModel(SocialJev):
     """Score the test query without loading a checkpoint."""
 
     def __init__(self):
-        """Inference is supplied directly by this test double."""
+        super().__init__(None, SimpleNamespace(query=self.score, aquery=self.async_score))
 
-    def query(self, requests):
+    def score(self, requests):
         rows = []
         for request in requests if isinstance(requests, list) else [requests]:
             (query,) = request.queries
@@ -26,8 +27,9 @@ class ParityModel(SocialJev):
             rows.append([QueryResult(choice=choice, probabilities=probabilities)])
         return rows
 
-    async def aquery(self, requests):
-        return self.query(requests)
+    async def async_score(self, requests):
+        for result in self.score(requests):
+            yield result
 
 
 def test_custom_reflection_model_explains_missing_dependency(monkeypatch):

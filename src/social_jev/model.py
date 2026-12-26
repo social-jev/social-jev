@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import asyncio
 import os
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, cast
+from typing import TYPE_CHECKING, ClassVar, Literal, cast, overload
 
 import torch
 from torch import nn
@@ -18,24 +17,33 @@ from transformers import (
     Qwen3Model,
 )
 
-from .attention import AttentionMask, Positions
-from .data import InferenceBatch, Processor, TrainingBatch
+from .attention import AttentionMask
+from .data import (
+    InferenceBatch,
+    Processor,
+    TrainingBatch,
+)
+from .engine import InferenceEngine
 from .evaluation import evaluate
 from .metrics import accuracy
-from .types import OptimizationResult
+from .types import OptimizationResult, Request
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import AsyncIterator, Callable, Coroutine, Iterable, Iterator
 
     from transformers import PreTrainedTokenizerBase
 
     from .data import Sample
     from .evaluation import OnlineEval
     from .training import TrainConfig
-    from .types import EvaluationResult, Metrics, Query, QueryResult, Request
+    from .types import EvaluationResult, Metrics, Query, QueryResult
 
 
 # --- Utilities ---------------------------------------------------------------
+
+
+async def collect_results(results: AsyncIterator[list[QueryResult]]) -> list[list[QueryResult]]:
+    return [result async for result in results]
 
 
 def is_dcp_checkpoint(source: str | Path) -> bool:
@@ -176,7 +184,7 @@ class SocialJevModel(PreTrainedModel):
         input_ids = batch.input_ids
         if isinstance(batch, TrainingBatch):
             attention_mask = {"full_attention": AttentionMask(batch).value}
-            position_ids = Positions(batch).value
+            position_ids = batch.position_ids
             option_positions = batch.option_positions
             option_indices = batch.option_indices
         else:
@@ -231,18 +239,16 @@ class SocialJev:
         >>> model.stop()  # doctest: +SKIP
     """
 
-    def __init__(self, processor: Processor | None, engine, *, serve: bool = False):
+    def __init__(self, processor: Processor | None, engine):
         """A model assembled from its request processor and inference engine.
 
         Args:
             processor: Converts requests into model inputs and scores into answers.
                 None for a remote client, whose server does this work.
             engine: Local inference engine or remote inference client.
-            serve: Whether this instance uses a managed vLLM server.
         """
         self.local_processor = processor
         self.engine = engine
-        self.serve = serve
 
     @property
     def processor(self) -> Processor:
@@ -253,7 +259,16 @@ class SocialJev:
         return self.local_processor
 
     @classmethod
-    def from_pretrained(cls, model, *, backend=None, serve=False, **kwargs):
+    def from_pretrained(  # noqa: C901 -- resolve the model and backend together.
+        cls,
+        model,
+        *,
+        backend=None,
+        serve=False,
+        splitting_strategy=None,
+        attention_backend="auto",
+        **kwargs,
+    ):
         """Load a checkpoint and configure its inference backend.
 
         Args:
@@ -262,6 +277,12 @@ class SocialJev:
                 Transformers.
             serve: Launch a managed vLLM HTTP server. Requires backend="vllm".
                 Otherwise, inference runs through the local backend.
+            splitting_strategy: vLLM defaults to "state", processing all queries
+                and options for each state together. With "option", each option
+                gets its own prompt. Transformers supports only "option".
+            attention_backend: With "auto" (default), vLLM uses the first available
+                backend in the order FA4, FA3, FlexAttention. Explicitly requesting
+                an unavailable backend raises an exception.
             **kwargs: Arguments forwarded to the selected backend's model loader.
                 Transformers accepts options such as device_map and dtype.
                 vLLM accepts options such as tensor_parallel_size,
@@ -292,6 +313,42 @@ class SocialJev:
         if backend not in {"transformers", "vllm"} or (serve and backend != "vllm"):
             message = "Choose transformers offline, vllm offline, or vllm with serve=True"
             raise ValueError(message)
+        default_strategy = "state" if backend == "vllm" else "option"
+        splitting_strategy = default_strategy if splitting_strategy is None else splitting_strategy
+        if splitting_strategy not in ("option", "state"):
+            message = f"Unsupported splitting_strategy {splitting_strategy!r}"
+            raise ValueError(message)
+        if backend == "transformers" and (
+            splitting_strategy != "option" or attention_backend != "auto"
+        ):
+            message = "Use backend='vllm' to configure vLLM splitting and attention."
+            raise ValueError(message)
+        if backend == "vllm":
+            from .vllm import engine_settings  # noqa: PLC0415
+
+            kwargs = engine_settings(
+                splitting_strategy=splitting_strategy, attention_backend=attention_backend, **kwargs
+            )
+            if serve:
+                from .vllm.server import OnlineVLLM  # noqa: PLC0415
+
+                engine_class = OnlineVLLM
+            else:
+                from .vllm.offline import OfflineVLLM  # noqa: PLC0415
+
+                engine_class = OfflineVLLM
+
+            inference_config = InferenceEngine.Config.from_environment(
+                engine_class.submission_settings
+            )
+        else:
+            from .transformers import TransformersEngine  # noqa: PLC0415
+
+            batch_size = kwargs.pop("batch_size", 1)
+            if type(batch_size) is not int or batch_size < 1:
+                message = "batch_size must be a positive integer"
+                raise ValueError(message)
+            inference_config = TransformersEngine.inference_config(batch_size)
         if isinstance(model, Path):
             model = model.expanduser().resolve()
         else:
@@ -305,23 +362,19 @@ class SocialJev:
                 "revision"
             )
         if backend == "transformers":
-            from .transformers import TransformersEngine  # noqa: PLC0415
-
-            engine = TransformersEngine(model, **kwargs)
+            engine = TransformersEngine(model, inference_config=inference_config, **kwargs)
             tokenizer = engine.tokenizer
         else:
             model = str(model)
             tokenizer = AutoTokenizer.from_pretrained(model, revision=kwargs.get("revision"))
-            if serve:
-                from .vllm.server import Server  # noqa: PLC0415
-
-                engine = Server(model, **kwargs)
-            else:
-                from .vllm.offline import VllmEngine  # noqa: PLC0415
-
-                engine = VllmEngine(model, **kwargs)
-        processor = Processor(cast("PreTrainedTokenizerBase", tokenizer))
-        return cls(processor, engine, serve=serve)
+            engine = engine_class(model, inference_config=inference_config, **kwargs)
+        processor = Processor(
+            cast("PreTrainedTokenizerBase", tokenizer),
+            inference_config=inference_config,
+            splitting_strategy=splitting_strategy,
+            max_model_len=engine.max_model_len,
+        )
+        return cls(processor, engine)
 
     @classmethod
     def from_endpoint(cls, endpoint: str, *, token: str | None = None):
@@ -356,24 +409,51 @@ class SocialJev:
         """The remote server's HTTPS address, or None for a local model."""
         return getattr(self.engine, "endpoint", None)
 
-    def query(self, requests: Request | list[Request]) -> list[list[QueryResult]]:
-        """Submit requests synchronously; results follow request order, then query order."""
-        if self.local_processor is None:
-            return self.engine.query(requests)
-        encoded = self.processor.encode(requests)
-        scores = self.engine.process(encoded.inputs)
-        return self.processor.decode(scores, encoded)
+    @overload
+    def query(
+        self, requests: Request | Iterable[Request], *, streaming: Literal[False] = False
+    ) -> list[list[QueryResult]]: ...
 
-    async def aquery(self, requests: Request | list[Request]) -> list[list[QueryResult]]:
-        """Submit requests asynchronously with vLLM or a remote inference endpoint."""
+    @overload
+    def query(
+        self, requests: Request | Iterable[Request], *, streaming: Literal[True]
+    ) -> Iterator[list[QueryResult]]: ...
+
+    def query(self, requests, *, streaming=False):
+        """Return all predictions or yield one result per request in input order."""
+        if isinstance(requests, Request):
+            requests = [requests]
         if self.local_processor is None:
-            return await self.engine.aquery(requests)
-        if not hasattr(self.engine, "aprocess"):
-            message = "aquery requires backend='vllm'"
-            raise RuntimeError(message)
-        encoded = await asyncio.to_thread(self.processor.encode, requests)
-        scores = await self.engine.aprocess(encoded.inputs)
-        return await asyncio.to_thread(self.processor.decode, scores, encoded)
+            results = self.engine.query(requests)
+        else:
+            encoded = self.processor.encode(iter(requests))
+            scores = self.engine.process(encoded.inputs)
+            results = self.processor.decode(scores, encoded)
+
+        return results if streaming else list(results)
+
+    @overload
+    def aquery(
+        self, requests: Request | Iterable[Request], *, streaming: Literal[False] = False
+    ) -> Coroutine[object, object, list[list[QueryResult]]]: ...
+
+    @overload
+    def aquery(
+        self, requests: Request | Iterable[Request], *, streaming: Literal[True]
+    ) -> AsyncIterator[list[QueryResult]]: ...
+
+    def aquery(self, requests, *, streaming=False):
+        """An async iterator yields ordered predictions. Awaiting returns the full list."""
+        if isinstance(requests, Request):
+            requests = [requests]
+        if self.local_processor is None:
+            results = self.engine.aquery(requests)
+        else:
+            encoded = self.processor.encode(iter(requests))
+            scores = self.engine.aprocess(encoded.inputs)
+            results = self.processor.adecode(scores, encoded)
+
+        return results if streaming else collect_results(results)
 
     def evaluate(
         self,

@@ -44,6 +44,6 @@ srun --ntasks=1 --gpus-per-task=1 --cpu-bind=none --network=disable_rdzv_get \
         set -euo pipefail
         export CUDA_VISIBLE_DEVICES=0
         export UV_PROJECT_ENVIRONMENT="$SCRATCH/social-jev/venv-fineweb"
-        /usr/local/bin/uv sync --locked --group benchmark --extra vllm
+        /usr/local/bin/uv sync --locked --group examples --extra vllm
         exec /usr/local/bin/uv run --no-sync python examples/fineweb.py "$@"
     ' fineweb "$@"
