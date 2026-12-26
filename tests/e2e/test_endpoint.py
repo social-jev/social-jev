@@ -142,7 +142,46 @@ def test_all_routes_require_authentication(checkpoint, path, method, token):
         headers = {} if token is None else {"X-Api-Key": token}
         response = client.request(method, path, headers=headers, json=[])
         assert response.status_code == 401
+        assert response.headers["content-type"] == "application/json"
+        assert "Social-Jev-Error" not in response.headers
         assert server.stopping is False
+
+
+@pytest.mark.parametrize(("requests", "status"), [([], 200), ([{}], 422)])
+def test_query_results_and_schema_validation_use_json(requests, status):
+    server = RemoteInferenceServer(b"", "secret", Mock())
+    server.model = Mock(aquery=AsyncMock(return_value=[]))
+    client = TestClient(server.app, headers={"X-Api-Key": "secret"})
+    response = client.post("/query", json=requests)
+    assert response.status_code == status
+    assert response.headers["content-type"] == "application/json"
+    assert "Social-Jev-Error" not in response.headers
+
+
+@pytest.mark.parametrize(
+    ("failure", "status", "error_name", "message"),
+    [
+        (InvalidRequestError("too long"), 422, "InvalidRequestError", "too long"),
+        (ConfigurationError("invalid settings"), 500, "ConfigurationError", "invalid settings"),
+        (InferenceError("missing scores"), 500, "InferenceError", "missing scores"),
+        (DeploymentError("unavailable"), 500, "DeploymentError", "unavailable"),
+        (
+            ValueError("private text"),
+            500,
+            "InferenceError",
+            "Remote inference failed. Check the deployment logs.",
+        ),
+    ],
+)
+def test_query_error_response(failure, status, error_name, message):
+    server = RemoteInferenceServer(b"", "secret", Mock())
+    server.model = Mock(aquery=AsyncMock(side_effect=failure))
+    client = TestClient(server.app, headers={"X-Api-Key": "secret"}, raise_server_exceptions=False)
+    response = client.post("/query", json=[])
+    assert response.status_code == status
+    assert response.headers["content-type"] == "text/plain; charset=utf-8"
+    assert response.headers["Social-Jev-Error"] == error_name
+    assert response.content == message.encode("utf-8")
 
 
 def test_remote_prompt_length_error_matches_local_inference(checkpoint, serve_locally):
@@ -415,15 +454,41 @@ def test_provider_failure_does_not_exit_the_http_server(monkeypatch):
 
         def run(self):
             client = TestClient(self.app, headers={"X-Api-Key": "secret"})
-            assert client.post("/stop").status_code == 503
+            failed = client.post("/stop")
+            assert failed.status_code == 503
+            assert failed.headers["content-type"] == "text/plain; charset=utf-8"
+            assert failed.headers["Social-Jev-Error"] == "DeploymentError"
+            assert failed.content == b"Shutdown failed. Retry stop()."
             assert not self.should_exit
-            assert client.get("/ready").json() == {"ready": True}
-            assert client.post("/stop").status_code == 202
+            ready = client.get("/ready")
+            assert ready.status_code == 200
+            assert ready.headers["content-type"] == "application/json"
+            assert ready.json() == {"ready": True}
+
+            accepted = client.post("/stop")
+            assert accepted.status_code == 202
+            assert not accepted.content
+            assert "content-type" not in accepted.headers
             assert self.should_exit
 
     monkeypatch.setattr(uvicorn, "Server", Server)
     serve_endpoint(b"", "secret", stop_deployment=shutdown)
     assert shutdown.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("path", "status", "message"),
+    [("/stop", 409, "Shutdown already in progress."), ("/query", 503, "Endpoint is stopping")],
+)
+def test_endpoint_rejects_requests_during_shutdown(path, status, message):
+    server = RemoteInferenceServer(b"", "secret", Mock())
+    client = TestClient(server.app, headers={"X-Api-Key": "secret"})
+    assert client.post("/stop").status_code == 202
+    response = client.post(path, json=[])
+    assert response.status_code == status
+    assert response.headers["content-type"] == "text/plain; charset=utf-8"
+    assert response.headers["Social-Jev-Error"] == "DeploymentError"
+    assert response.content == message.encode("utf-8")
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
