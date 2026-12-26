@@ -21,7 +21,7 @@ class DeploymentError(SocialJevError, RuntimeError):
     """The inference server could not start, accept work or stop."""
 
 
-EXCEPTION_HEADER = "X-Social-Jev-Exception"
+EXCEPTION_HEADER = "Social-Jev-Error"
 
 # Only reconstruct exceptions defined here, never arbitrary classes named by a server.
 REMOTE_EXCEPTIONS = {cls.__name__: cls for cls in SocialJevError.__subclasses__()}

@@ -190,7 +190,7 @@ def test_unknown_exception_header_preserves_the_http_failure(serve_locally):
     @app.post("/query")
     async def query():
         return PlainTextResponse(
-            "unknown", status_code=500, headers={"X-Social-Jev-Exception": "KeyError"}
+            "unknown", status_code=500, headers={"Social-Jev-Error": "KeyError"}
         )
 
     serve_locally(app)
