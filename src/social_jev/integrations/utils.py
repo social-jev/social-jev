@@ -6,6 +6,8 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from urllib.parse import quote
 
+from ..exceptions import ConfigurationException
+
 
 def remote_requirements(requirements: list[str]) -> list[str]:
     """The matching package release plus dependencies supplied by the caller."""
@@ -65,7 +67,7 @@ def load_authentication_token(endpoint: str) -> str:
         return authentication_token_path(endpoint).read_text()
     except FileNotFoundError:
         message = "No cached token for this endpoint; pass token= explicitly"
-        raise ValueError(message) from None
+        raise ConfigurationException(message) from None
 
 
 def delete_authentication_token(endpoint: str) -> None:

@@ -7,6 +7,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, fields
 from typing import TYPE_CHECKING
 
+from .exceptions import ConfigurationException
 from .queue import InferenceQueue, Submission
 
 if TYPE_CHECKING:
@@ -32,12 +33,12 @@ class InferenceEngine(ABC):
         def __post_init__(self):
             if self.max_concurrent_submissions is None and self.max_outstanding_prompts is None:
                 message = "Set max_concurrent_submissions or max_outstanding_prompts."
-                raise ValueError(message)
+                raise ConfigurationException(message)
             for setting in fields(self):
                 value = getattr(self, setting.name)
                 if value is not None and value <= 0:
                     message = f"Set SOCIAL_JEV_{setting.name.upper()} to a positive integer."
-                    raise ValueError(message)
+                    raise ConfigurationException(message)
 
             # The queue must be able to admit a whole batch even when empty.
             if self.max_outstanding_prompts is not None:
@@ -60,7 +61,7 @@ class InferenceEngine(ABC):
                 value = os.getenv(name, str(defaults[setting]))
                 if not value.isdecimal():
                     message = f"Set {name} to a positive integer. Got {value!r}."
-                    raise ValueError(message)
+                    raise ConfigurationException(message)
                 limits[setting.lower()] = int(value)
             return cls(**(limits | overrides))
 

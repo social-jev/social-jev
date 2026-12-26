@@ -5,6 +5,7 @@ from dataclasses import asdict, is_dataclass
 
 from ..attention import AttentionLayout
 from ..data import TokenizedSample
+from ..exceptions import ConfigurationException
 
 SUBMISSION_SETTINGS = (
     "TOKENIZATION_BATCH_SIZE",
@@ -40,7 +41,7 @@ def resolve_attention_backend(attention_backend):  # noqa: C901 -- keep backend 
         f"Attention backend {attention_backend!r} is unavailable. "
         "Set attention_backend='auto' to select an available backend."
     )
-    raise ValueError(message)
+    raise ConfigurationException(message)
 
 
 def config_dict(config):
@@ -56,7 +57,7 @@ def engine_settings(*, splitting_strategy="state", attention_backend="auto", **k
             "State splitting does not yet guarantee batch-invariant results. "
             "Use splitting_strategy='option' or set VLLM_BATCH_INVARIANT=0 before starting vLLM."
         )
-        raise ValueError(message)
+        raise ConfigurationException(message)
     hf_overrides = kwargs.get("hf_overrides") or {}
     if "state_split_attention_backend" in hf_overrides:
         message = (
@@ -64,7 +65,7 @@ def engine_settings(*, splitting_strategy="state", attention_backend="auto", **k
             "Remove it from hf_overrides and configure splitting_strategy "
             "and attention_backend directly in SocialJev.from_pretrained()."
         )
-        raise ValueError(message)
+        raise ConfigurationException(message)
     attention_backend = resolve_attention_backend(attention_backend)
     settings = dict(kwargs)
     settings.setdefault("async_scheduling", True)
@@ -85,7 +86,7 @@ def engine_settings(*, splitting_strategy="state", attention_backend="auto", **k
             "selected by SocialJev. Remove backend_per_kind and select the "
             "attention implementation with attention_backend."
         )
-        raise ValueError(message)
+        raise ConfigurationException(message)
     settings["runner"] = "pooling"
     if state_split:
         settings["hf_overrides"]["state_split_attention_backend"] = attention_backend
