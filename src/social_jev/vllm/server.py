@@ -22,6 +22,7 @@ import msgspec
 import orjson
 
 from ..engine import InferenceEngine
+from ..exceptions import ConfigurationError, DeploymentError
 from ..http import HttpClient
 from . import SUBMISSION_SETTINGS
 
@@ -38,7 +39,7 @@ def serialize_enum(setting: str, value: object) -> str:
         f"Replace the unsupported {type(value).__name__} with a "
         "JSON-compatible value."
     )
-    raise TypeError(message)
+    raise ConfigurationError(message)
 
 
 def cli_arguments(settings: dict) -> list[str]:
@@ -129,7 +130,7 @@ class OnlineVLLM(InferenceEngine):
         while True:
             if self.server_process.poll() is not None:
                 message = "vLLM exited during startup; see its server logs"
-                raise RuntimeError(message)
+                raise DeploymentError(message)
             try:
                 response = asyncio.run_coroutine_threadsafe(
                     self.client.request(
@@ -146,7 +147,7 @@ class OnlineVLLM(InferenceEngine):
                     self.max_model_len = model["max_model_len"]
                     return
             message = f"Another server is listening at {self.url}."
-            raise RuntimeError(message)
+            raise DeploymentError(message)
 
     @override
     async def submit_prompts(self, prompts) -> list[float]:

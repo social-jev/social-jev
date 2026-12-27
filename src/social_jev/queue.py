@@ -9,6 +9,8 @@ from collections import deque
 from functools import partial
 from typing import TYPE_CHECKING, NamedTuple
 
+from .exceptions import InferenceError, combine_failures
+
 if TYPE_CHECKING:
     from .engine import InferenceEngine
 
@@ -119,7 +121,7 @@ class InferenceQueue:
     def start_submission_task(self, submit_requests):
         if self.stopping:
             message = "Inference has stopped"
-            raise RuntimeError(message)
+            raise InferenceError(message)
 
         async def run_submissions():
             try:
@@ -127,7 +129,7 @@ class InferenceQueue:
             except ExceptionGroup as errors:
                 if len(errors.exceptions) == 1:
                     raise errors.exceptions[0] from None
-                raise
+                raise combine_failures(errors.exceptions) from errors
 
         submission_task = asyncio.create_task(run_submissions())
         self.active_submissions.add(submission_task)
@@ -203,7 +205,7 @@ class InferenceQueue:
         with self.shutdown_lock:
             if self.stopping:
                 message = "Inference has stopped"
-                raise RuntimeError(message)
+                raise InferenceError(message)
             return asyncio.run_coroutine_threadsafe(receive(), self.loop)
 
     def close_responses(self, responses):

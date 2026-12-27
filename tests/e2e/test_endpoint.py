@@ -15,10 +15,19 @@ import pytest
 import uvicorn
 from fastapi import FastAPI
 from fastapi import Request as HttpRequest
-from fastapi.responses import RedirectResponse
+from fastapi.responses import PlainTextResponse, RedirectResponse
 from fastapi.testclient import TestClient
 
 from social_jev import Query, Request, SocialJev
+from social_jev.engine import InferenceEngine
+from social_jev.exceptions import (
+    ConfigurationError,
+    DeploymentError,
+    InferenceError,
+    InvalidRequestError,
+    SocialJevError,
+    combine_failures,
+)
 from social_jev.http import HttpClient
 from social_jev.integrations.core import (
     ComputeProvider,
@@ -30,6 +39,7 @@ from social_jev.integrations.utils import (
     load_authentication_token,
     save_authentication_token,
 )
+from social_jev.queue import InferenceQueue, Submission
 
 
 @pytest.fixture
@@ -136,7 +146,104 @@ def test_all_routes_require_authentication(checkpoint, path, method, token):
         headers = {} if token is None else {"X-Api-Key": token}
         response = client.request(method, path, headers=headers, json=[])
         assert response.status_code == 401
+        assert response.headers["content-type"] == "application/json"
+        assert "Social-Jev-Error" not in response.headers
         assert server.stopping is False
+
+
+@pytest.mark.parametrize(("requests", "status"), [([], 200), ([{}], 422)])
+def test_query_results_and_schema_validation_use_json(requests, status):
+    server = RemoteInferenceServer(b"", "secret", Mock())
+    server.model = Mock(aquery=AsyncMock(return_value=[]))
+    client = TestClient(server.app, headers={"X-Api-Key": "secret"})
+    response = client.post("/query", json=requests)
+    assert response.status_code == status
+    assert response.headers["content-type"] == "application/json"
+    assert "Social-Jev-Error" not in response.headers
+
+
+@pytest.mark.parametrize(
+    ("failure", "status", "error_name", "message"),
+    [
+        (SocialJevError("two failures"), 500, "SocialJevError", "two failures"),
+        (InvalidRequestError("too long"), 422, "InvalidRequestError", "too long"),
+        (ConfigurationError("invalid settings"), 500, "ConfigurationError", "invalid settings"),
+        (InferenceError("missing scores"), 500, "InferenceError", "missing scores"),
+        (DeploymentError("unavailable"), 500, "DeploymentError", "unavailable"),
+        (
+            ValueError("private text"),
+            500,
+            "InferenceError",
+            "Remote inference failed. Check the deployment logs.",
+        ),
+    ],
+)
+def test_query_error_response(failure, status, error_name, message):
+    server = RemoteInferenceServer(b"", "secret", Mock())
+    server.model = Mock(aquery=AsyncMock(side_effect=failure))
+    client = TestClient(server.app, headers={"X-Api-Key": "secret"}, raise_server_exceptions=False)
+    response = client.post("/query", json=[])
+    assert response.status_code == status
+    assert response.headers["content-type"] == "text/plain; charset=utf-8"
+    assert response.headers["Social-Jev-Error"] == error_name
+    assert response.content == message.encode("utf-8")
+
+
+def test_remote_prompt_length_error_matches_local_inference(checkpoint, serve_locally):
+    reason = "exceeding model capacity of 256"
+    server = RemoteInferenceServer(b"", "secret", Mock())
+    server.model = SocialJev.from_pretrained(checkpoint)
+    serve_locally(server.app, lifespan="off")
+    remote = SocialJev.from_endpoint("https://endpoint.test", token="secret")
+    request = Request(state="S " * 256, queries=[Query(text="Q", options=["A", "B"])])
+    try:
+        with pytest.raises(InvalidRequestError, match=reason) as local_error:
+            server.model.query(request)
+        with pytest.raises(InvalidRequestError, match=reason) as sync_error:
+            remote.query(request)
+        with pytest.raises(InvalidRequestError, match=reason) as async_error:
+            asyncio.run(remote.aquery(request))
+        assert str(sync_error.value) == str(async_error.value) == str(local_error.value)
+        with pytest.raises(InvalidRequestError, match=reason):
+            next(remote.query(request, streaming=True))
+        with pytest.raises(InvalidRequestError, match=reason):
+            asyncio.run(anext(remote.aquery(request, streaming=True)))
+        valid = Request(state="S", queries=request.queries)
+        assert remote.query(valid) == server.model.query(valid)
+    finally:
+        remote.engine.close()
+        server.model.stop()
+
+
+def test_unexpected_server_exception_keeps_private_details_out_of_response(serve_locally):
+    server = RemoteInferenceServer(b"", "secret", Mock())
+    server.model = Mock(aquery=AsyncMock(side_effect=ValueError("private document text")))
+    serve_locally(server.app, lifespan="off")
+    remote = SocialJev.from_endpoint("https://endpoint.test", token="secret")
+    try:
+        with pytest.raises(InferenceError, match="deployment logs") as error:
+            remote.query(Request(state="S", queries=[Query(text="Q", options=["A", "B"])]))
+        assert "private document text" not in str(error.value)
+    finally:
+        remote.engine.close()
+
+
+def test_unknown_exception_header_preserves_the_http_failure(serve_locally):
+    app = FastAPI()
+
+    @app.post("/query")
+    async def query():
+        return PlainTextResponse(
+            "unknown", status_code=500, headers={"Social-Jev-Error": "KeyError"}
+        )
+
+    serve_locally(app)
+    remote = SocialJev.from_endpoint("https://endpoint.test", token="secret")
+    try:
+        with pytest.raises(aiohttp.ClientResponseError, match="500"):
+            remote.query(Request(state="S", queries=[Query(text="Q", options=["A", "B"])]))
+    finally:
+        remote.engine.close()
 
 
 def test_remote_queries_do_not_follow_redirects(serve_locally):
@@ -241,7 +348,7 @@ def test_credentials_are_private_and_scoped_to_endpoint(monkeypatch, tmp_path):
 
 
 def test_client_rejects_unencrypted_endpoint():
-    with pytest.raises(ValueError, match="HTTPS"):
+    with pytest.raises(ConfigurationError, match="HTTPS"):
         SocialJev.from_endpoint("http://remote.test", token="secret")
 
 
@@ -324,7 +431,7 @@ def test_failed_provider_shutdown_preserves_token_and_can_be_retried(
     serve_locally(server.app, lifespan="off")
     client = RemoteInferenceClient("https://endpoint.test", "secret")
     try:
-        with pytest.raises(aiohttp.ClientResponseError, match="503"):
+        with pytest.raises(DeploymentError, match="Retry stop"):
             client.stop()
         assert not client.shutdown_requested
         assert not server.stopping
@@ -352,15 +459,41 @@ def test_provider_failure_does_not_exit_the_http_server(monkeypatch):
 
         def run(self):
             client = TestClient(self.app, headers={"X-Api-Key": "secret"})
-            assert client.post("/stop").status_code == 503
+            failed = client.post("/stop")
+            assert failed.status_code == 503
+            assert failed.headers["content-type"] == "text/plain; charset=utf-8"
+            assert failed.headers["Social-Jev-Error"] == "DeploymentError"
+            assert failed.content == b"Shutdown failed. Retry stop()."
             assert not self.should_exit
-            assert client.get("/ready").json() == {"ready": True}
-            assert client.post("/stop").status_code == 202
+            ready = client.get("/ready")
+            assert ready.status_code == 200
+            assert ready.headers["content-type"] == "application/json"
+            assert ready.json() == {"ready": True}
+
+            accepted = client.post("/stop")
+            assert accepted.status_code == 202
+            assert not accepted.content
+            assert "content-type" not in accepted.headers
             assert self.should_exit
 
     monkeypatch.setattr(uvicorn, "Server", Server)
     serve_endpoint(b"", "secret", stop_deployment=shutdown)
     assert shutdown.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("path", "status", "message"),
+    [("/stop", 409, "Shutdown already in progress."), ("/query", 503, "Endpoint is stopping")],
+)
+def test_endpoint_rejects_requests_during_shutdown(path, status, message):
+    server = RemoteInferenceServer(b"", "secret", Mock())
+    client = TestClient(server.app, headers={"X-Api-Key": "secret"})
+    assert client.post("/stop").status_code == 202
+    response = client.post(path, json=[])
+    assert response.status_code == status
+    assert response.headers["content-type"] == "text/plain; charset=utf-8"
+    assert response.headers["Social-Jev-Error"] == "DeploymentError"
+    assert response.content == message.encode("utf-8")
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
@@ -589,3 +722,76 @@ def test_discarding_a_client_stops_its_thread_without_stopping_the_deployment(
     assert not thread.is_alive()
     assert loop.is_closed()
     request.assert_not_called()
+
+
+def test_endpoint_startup_reports_why_it_failed():
+    client = RemoteInferenceClient("https://endpoint.test", "secret")
+    client.client.request = AsyncMock(return_value=b'{"ready":false}')
+    try:
+        with pytest.raises(DeploymentError, match="within 0s"):
+            client.wait_until_ready(timeout=0)
+        with pytest.raises(DeploymentError, match="stopping"):
+            client.wait_until_ready()
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    ("failures", "expected_type"),
+    [
+        ([RuntimeError("worker failed")], RuntimeError),
+        ([InvalidRequestError("too long"), InvalidRequestError("empty")], InvalidRequestError),
+        ([InvalidRequestError("too long"), InferenceError("missing score")], SocialJevError),
+        ([InvalidRequestError("too long"), RuntimeError("private text")], SocialJevError),
+    ],
+)
+def test_submission_failures(asynchronous, failures, expected_type):
+    async def fail(error):
+        raise error
+
+    queue = InferenceQueue(InferenceEngine.Config(max_concurrent_submissions=2), fail)
+    requests = iter([[Submission(error, 1, 1) for error in failures]])
+
+    async def collect():
+        return [result async for result in queue.asubmit(requests)]
+
+    def submit():
+        if asynchronous:
+            return asyncio.run(collect())
+        return list(queue.submit(requests))
+
+    queue.start()
+    try:
+        with pytest.raises(expected_type) as caught:
+            submit()
+        assert type(caught.value) is expected_type
+        if len(failures) == 1:
+            assert caught.value is failures[0]
+        else:
+            assert caught.value.__cause__.exceptions == tuple(failures)
+            assert str(caught.value).splitlines() == [
+                f"{type(error).__name__}: {error}" for error in failures
+            ]
+    finally:
+        queue.close(AsyncMock())
+
+
+def test_remote_concurrent_failures(serve_locally, caplog):
+    failures = (InvalidRequestError("too long"), RuntimeError("private text"))
+    error = combine_failures(failures)
+    error.__cause__ = ExceptionGroup("submissions", failures)
+    server = RemoteInferenceServer(b"", "secret", Mock())
+    server.model = Mock(aquery=AsyncMock(side_effect=error))
+    serve_locally(server.app, lifespan="off")
+    remote = SocialJev.from_endpoint("https://endpoint.test", token="secret")
+    try:
+        with pytest.raises(SocialJevError) as caught:
+            remote.query(Request(state="S", queries=[Query(text="Q", options=["A", "B"])]))
+        assert type(caught.value) is SocialJevError
+        assert (
+            str(caught.value) == "InvalidRequestError: too long\nRuntimeError: See deployment logs."
+        )
+        assert "private text" in caplog.text
+    finally:
+        remote.engine.close()

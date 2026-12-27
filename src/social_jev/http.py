@@ -6,6 +6,8 @@ from urllib.request import getproxies_environment, proxy_bypass
 
 import aiohttp
 
+from .exceptions import EXCEPTION_HEADER, REMOTE_EXCEPTIONS
+
 
 class HttpClient:
     """One connection pool per inference client, owned by its event loop."""
@@ -56,6 +58,9 @@ class HttpClient:
             # Redirects could send the API key or a state to a different host.
             success = HTTPStatus.OK <= response.status < HTTPStatus.MULTIPLE_CHOICES
             if not success or (expected_status is not None and response.status != expected_status):
+                exception_name = response.headers.get(EXCEPTION_HEADER, "")
+                if exception_name in REMOTE_EXCEPTIONS:
+                    raise REMOTE_EXCEPTIONS[exception_name](await response.text())
                 raise aiohttp.ClientResponseError(
                     response.request_info,
                     response.history,

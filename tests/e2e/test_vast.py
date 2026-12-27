@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, Mock
 
 import pytest
 
+from social_jev.exceptions import ConfigurationError, DeploymentError
 from social_jev.integrations import VastAI, vast
 from social_jev.integrations.core import execute_decorated_user_function
 
@@ -176,7 +177,7 @@ def test_ssh_readiness_times_out_without_connecting(monkeypatch):
     sdk = Mock()
     connection = Mock()
     monkeypatch.setattr(subprocess, "run", connection)
-    with pytest.raises(TimeoutError, match="did not become ready"):
+    with pytest.raises(DeploymentError, match="did not become ready"):
         vast.wait_for_ssh(sdk, 12, vast.monotonic() - 1)
     connection.assert_not_called()
 
@@ -189,7 +190,7 @@ def test_offer_selection_respects_price_and_disk():
     assert "dph_total<=1" in sdk.search_offers.call_args.kwargs["query"]
     assert sdk.search_offers.call_args.kwargs["storage"] == 80
     sdk.search_offers.return_value = []
-    with pytest.raises(ValueError, match=r"No Vast\.ai offer"):
+    with pytest.raises(DeploymentError, match=r"No Vast\.ai offer"):
         provider.select_offer(sdk)
 
 
@@ -461,3 +462,26 @@ def test_endpoint_rollback_kills_only_its_process_group(tmp_path):
             existing.terminate()
             if server.poll() is None:
                 os.killpg(server.pid, signal.SIGKILL)
+
+
+def test_vast_configuration_and_deployment_errors(rental):
+    sdk, _ = rental
+    with pytest.raises(ConfigurationError, match="num_gpus"):
+        VastAI(num_gpus=0)
+    sdk.destroy_instance.return_value = {"success": False}
+    with pytest.raises(DeploymentError, match="instance 12"):
+        vast.destroy_instance(sdk, 12)
+    sdk.destroy_instance.side_effect = ConnectionError("offline")
+    with pytest.raises(ConnectionError, match="offline") as failure:
+        vast.destroy_instance(sdk, 12)
+    assert "instance 12" in failure.value.__notes__[0]
+
+
+def test_vast_worker_exits_before_publishing_endpoint(tmp_path):
+    # run the endpoint check locally in place of ssh
+    job = SimpleNamespace(instance_id=12, job_directory=str(tmp_path), ssh=["sh", "-c"])
+    provider = VastAI()
+    provider.submit_process = Mock(return_value=job)
+    (tmp_path / "exit-code").write_text("1")
+    with ExitStack() as startup, pytest.raises(DeploymentError, match="instance 12"):
+        provider.deploy_endpoint(b"factory", "token", startup=startup)

@@ -5,6 +5,7 @@ from dataclasses import asdict, is_dataclass
 
 from ..attention import AttentionLayout
 from ..data import TokenizedSample
+from ..exceptions import ConfigurationError
 
 SUBMISSION_SETTINGS = (
     "TOKENIZATION_BATCH_SIZE",
@@ -40,7 +41,7 @@ def resolve_attention_backend(attention_backend):  # noqa: C901 -- keep backend 
         f"Attention backend {attention_backend!r} is unavailable. "
         "Set attention_backend='auto' to select an available backend."
     )
-    raise ValueError(message)
+    raise ConfigurationError(message)
 
 
 def config_dict(config):
@@ -48,15 +49,23 @@ def config_dict(config):
     return asdict(config) if is_dataclass(config) else dict(config or {})
 
 
+def batch_invariance_enabled() -> bool:
+    try:
+        return bool(int(os.getenv("VLLM_BATCH_INVARIANT", "0")))
+    except ValueError as error:
+        message = "Set VLLM_BATCH_INVARIANT to 0 or 1."
+        raise ConfigurationError(message) from error
+
+
 def engine_settings(*, splitting_strategy="state", attention_backend="auto", **kwargs) -> dict:
     """Combine caller settings with the required classification integration."""
     state_split = splitting_strategy == "state"
-    if state_split and int(os.getenv("VLLM_BATCH_INVARIANT", "0")):
+    if state_split and batch_invariance_enabled():
         message = (
             "State splitting does not yet guarantee batch-invariant results. "
             "Use splitting_strategy='option' or set VLLM_BATCH_INVARIANT=0 before starting vLLM."
         )
-        raise ValueError(message)
+        raise ConfigurationError(message)
     hf_overrides = kwargs.get("hf_overrides") or {}
     if "state_split_attention_backend" in hf_overrides:
         message = (
@@ -64,7 +73,7 @@ def engine_settings(*, splitting_strategy="state", attention_backend="auto", **k
             "Remove it from hf_overrides and configure splitting_strategy "
             "and attention_backend directly in SocialJev.from_pretrained()."
         )
-        raise ValueError(message)
+        raise ConfigurationError(message)
     attention_backend = resolve_attention_backend(attention_backend)
     settings = dict(kwargs)
     settings.setdefault("async_scheduling", True)
@@ -85,7 +94,7 @@ def engine_settings(*, splitting_strategy="state", attention_backend="auto", **k
             "selected by SocialJev. Remove backend_per_kind and select the "
             "attention implementation with attention_backend."
         )
-        raise ValueError(message)
+        raise ConfigurationError(message)
     settings["runner"] = "pooling"
     if state_split:
         settings["hf_overrides"]["state_split_attention_backend"] = attention_backend

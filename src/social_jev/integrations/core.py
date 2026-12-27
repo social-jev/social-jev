@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 import os
 from abc import ABC, abstractmethod
 from contextlib import ExitStack, aclosing, asynccontextmanager
@@ -21,6 +22,15 @@ import orjson
 from pydantic import TypeAdapter
 
 from social_jev.engine import InferenceEngine
+from social_jev.exceptions import (
+    EXCEPTION_HEADER,
+    ConfigurationError,
+    DeploymentError,
+    InferenceError,
+    InvalidRequestError,
+    SocialJevError,
+    format_failures,
+)
 from social_jev.http import HttpClient
 from social_jev.queue import InferenceQueue, Submission
 from social_jev.types import QueryResult, Request
@@ -165,7 +175,7 @@ class RemoteInferenceClient:
         self.endpoint = endpoint.rstrip("/")
         if urlsplit(self.endpoint).scheme != "https":
             message = "Remote endpoints require HTTPS"
-            raise ValueError(message)
+            raise ConfigurationError(message)
         # HF Jobs consumes Authorization before forwarding requests.
         inference_config = InferenceEngine.Config.from_environment(self.submission_settings)
         self.queue = InferenceQueue(
@@ -215,9 +225,10 @@ class RemoteInferenceClient:
                 continue
             if orjson.loads(response)["ready"]:
                 return
-            break
-        message = f"Endpoint did not become ready: {self.endpoint}; check the provider logs"
-        raise TimeoutError(message)
+            message = f"Endpoint is stopping: {self.endpoint}"
+            raise DeploymentError(message)
+        message = f"Endpoint {self.endpoint} was not ready within {timeout}s. Check provider logs."
+        raise DeploymentError(message)
 
     def close(self) -> None:
         """Close local HTTP resources without stopping the remote deployment."""
@@ -227,7 +238,7 @@ class RemoteInferenceClient:
         await self.queue.cancel_pending_submissions()
         try:
             await self.client.request("POST", "stop", timeout=30)
-        except (aiohttp.ClientError, TimeoutError):
+        except (aiohttp.ClientError, TimeoutError, SocialJevError):
             # A failed stop may leave the deployment running. Allow a retry.
             self.queue.stopping = False
             raise
@@ -243,6 +254,18 @@ class RemoteInferenceClient:
 
 
 # --- Inference server --------------------------------------------------------
+
+
+def exception_response(status: int, error: SocialJevError):
+    from fastapi.responses import PlainTextResponse  # noqa: PLC0415
+
+    message = str(error)
+    if type(error) is SocialJevError and isinstance(error.__cause__, ExceptionGroup):
+        logging.getLogger(__name__).error("Concurrent inference failures", exc_info=error)
+        message = format_failures(error.__cause__.exceptions, remote=True)
+    return PlainTextResponse(
+        message, status_code=status, headers={EXCEPTION_HEADER: type(error).__name__}
+    )
 
 
 class RemoteInferenceServer:
@@ -267,6 +290,14 @@ class RemoteInferenceServer:
             openapi_url=None,
             dependencies=[Depends(authentication)],
         )
+
+        @self.app.exception_handler(Exception)
+        async def unexpected_failure(_request, _error):
+            # keep the traceback in the server logs and private data out of the response
+            return exception_response(
+                500, InferenceError("Remote inference failed. Check the deployment logs.")
+            )
+
         self.app.get("/ready")(self.ready)
         self.app.post("/query")(self.query)
         self.app.post("/stop")(self.stop)
@@ -286,23 +317,27 @@ class RemoteInferenceServer:
         return {"ready": not self.stopping}
 
     async def query(self, requests: list[Request]):
-        from fastapi import HTTPException  # noqa: PLC0415
-
         if self.stopping:
-            raise HTTPException(status_code=503, detail="Endpoint is stopping")
-        return await self.model.aquery(requests)
+            return exception_response(503, DeploymentError("Endpoint is stopping"))
+        try:
+            return await self.model.aquery(requests)
+        except InvalidRequestError as error:
+            return exception_response(422, error)
+        except SocialJevError as error:
+            return exception_response(500, error)
 
     async def stop(self):
-        from fastapi import HTTPException, Response  # noqa: PLC0415
+        from fastapi import Response  # noqa: PLC0415
 
         if self.stopping:
-            raise HTTPException(409, "Shutdown already in progress.")
+            return exception_response(409, DeploymentError("Shutdown already in progress."))
         self.stopping = True
         try:
             await asyncio.to_thread(self.stop_deployment)
-        except Exception as error:
+        except Exception:
+            logging.getLogger(__name__).exception("Failed to stop the deployment")
             self.stopping = False
-            raise HTTPException(503, "Shutdown failed; retry stop().") from error
+            return exception_response(503, DeploymentError("Shutdown failed. Retry stop()."))
         return Response(status_code=202)
 
 

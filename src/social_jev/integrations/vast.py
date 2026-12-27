@@ -18,6 +18,7 @@ from typing import Any, Literal
 
 import cloudpickle
 
+from ..exceptions import ConfigurationError, DeploymentError
 from .core import ComputeProvider
 from .utils import (
     print_job_completion,
@@ -95,19 +96,19 @@ class VastAI(ComputeProvider):
         self.instance_id = instance_id
         if on_completion not in {"stop", "destroy"}:
             message = "on_completion must be stop or destroy"
-            raise ValueError(message)
+            raise ConfigurationError(message)
         self.on_completion = on_completion
         max_hourly_price = kwargs.pop("max_hourly_price", None)
         if max_hourly_price is not None and (
             not math.isfinite(max_hourly_price) or max_hourly_price <= 0
         ):
             message = "max_hourly_price must be finite and positive"
-            raise ValueError(message)
+            raise ConfigurationError(message)
         self.gpu = kwargs.pop("gpu", "H100_SXM")
         self.num_gpus = kwargs.pop("num_gpus", 1)
         if self.num_gpus < 1:
             message = "num_gpus must be positive"
-            raise ValueError(message)
+            raise ConfigurationError(message)
         self.rental_options: dict[str, Any] = {
             "image": DEFAULT_IMAGE,
             "disk": 40,
@@ -128,14 +129,21 @@ class VastAI(ComputeProvider):
         job = self.submit_process(cloudpickle.dumps((serialized_call, token)), startup=startup)
         print(f"Vast instance: {job.instance_id}", flush=True)
         directory = shlex.quote(job.job_directory)
+        # an empty reply means the worker exited. ssh failures still raise directly.
         command = (
             f"while ! test -f {directory}/endpoint.txt; do "
-            f"test ! -f {directory}/exit-code || exit 1; sleep 1; done; "
+            f"test ! -f {directory}/exit-code || exit 0; sleep 1; done; "
             f"cat {directory}/endpoint.txt"
         )
-        return subprocess.run(
+        endpoint = subprocess.run(
             [*job.ssh, command], check=True, capture_output=True, text=True, timeout=120
         ).stdout.strip()
+        if not endpoint:
+            message = (
+                f"Worker on Vast.ai instance {job.instance_id} exited before publishing a URL."
+            )
+            raise DeploymentError(message)
+        return endpoint
 
     def submit_process(
         self, serialized_call: bytes, *, startup: ExitStack | None = None
@@ -268,7 +276,7 @@ class VastAI(ComputeProvider):
                 response = vast.start_instance(id=instance_id)
                 if not response["success"]:
                     message = f"Could not start Vast.ai instance {instance_id}"
-                    raise RuntimeError(message)
+                    raise DeploymentError(message)
         return instance_id
 
     def select_offer(self, vast: Any) -> dict:
@@ -285,10 +293,10 @@ class VastAI(ComputeProvider):
         )
         if not offers:
             message = "No Vast.ai offer matches the requested configuration"
-            raise ValueError(message)
+            raise DeploymentError(message)
         if ceiling is not None and offers[0]["dph_total"] > ceiling:
             message = "No Vast.ai offer matches the requested hourly price ceiling"
-            raise ValueError(message)
+            raise DeploymentError(message)
         return offers[0]
 
 
@@ -301,9 +309,10 @@ def destroy_instance(vast: Any, instance_id: int) -> None:
     try:
         response = vast.destroy_instance(id=instance_id)
     except Exception as error:
-        raise RuntimeError(message) from error
+        error.add_note(message)
+        raise
     if not response["success"]:
-        raise RuntimeError(message)
+        raise DeploymentError(message)
 
 
 def stop_instance(vast: Any, instance_id: int) -> None:
@@ -311,7 +320,7 @@ def stop_instance(vast: Any, instance_id: int) -> None:
     response = vast.stop_instance(id=instance_id)
     if not response["success"]:
         message = f"Could not stop Vast instance {instance_id}; check the Vast console"
-        raise RuntimeError(message)
+        raise DeploymentError(message)
 
 
 def wait_for_ssh(vast: Any, instance_id: int, deadline: float) -> tuple[str, int]:
@@ -359,7 +368,7 @@ def wait_for_ssh(vast: Any, instance_id: int, deadline: float) -> tuple[str, int
         sleep(1)
 
     message = f"Vast.ai instance {instance_id} did not become ready for SSH"
-    raise TimeoutError(message)
+    raise DeploymentError(message)
 
 
 # --- Remote execution and result delivery ------------------------------------
@@ -420,11 +429,11 @@ def serve_instance_endpoint(job_directory: str, on_completion: str) -> None:
                         break
                     if tunnel.poll() is not None:
                         message = f"Cloudflare tunnel failed: {tunnel_log.read_text()}"
-                        raise RuntimeError(message)
+                        raise DeploymentError(message)
                     sleep(1)
                 else:
                     message = f"Cloudflare tunnel did not start; see {tunnel_log}"
-                    raise TimeoutError(message)
+                    raise DeploymentError(message)
                 endpoint_file = directory / "endpoint.tmp"
                 endpoint_file.write_text(address.group())
                 endpoint_file.replace(directory / "endpoint.txt")
@@ -497,7 +506,7 @@ def execute_and_close_instance(job_directory: str, on_completion: str = "stop") 
                     message = (
                         f"Could not stop Vast.ai instance {instance_id}; check the Vast.ai console"
                     )
-                    raise RuntimeError(message)
+                    raise DeploymentError(message)
 
 
 def wait_for_result_receipt(directory: Path, grace_seconds: float = 60) -> bool:

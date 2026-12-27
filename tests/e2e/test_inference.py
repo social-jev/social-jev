@@ -8,6 +8,7 @@ from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
 from social_jev import Processor, Query, Request, SocialJev
 from social_jev.data import FormatStep, Sample, SampleStep, TokenizedSample, packed_batches
+from social_jev.exceptions import ConfigurationError, InferenceError
 
 
 def requests():
@@ -105,7 +106,7 @@ def test_decode_consumes_only_the_current_requests_scores(checkpoint):
 def test_decode_rejects_incorrect_number_of_scores(checkpoint, num_scores):
     processor = Processor(PreTrainedTokenizerFast.from_pretrained(checkpoint))
     encoded = processor.encode(requests())
-    with pytest.raises(ValueError, match="different number of candidate scores"):
+    with pytest.raises(InferenceError, match="different number of candidate scores"):
         list(processor.decode([0.0] * num_scores, encoded))
 
 
@@ -280,7 +281,7 @@ def test_invalid_transformers_batch_size_fails_before_loading(monkeypatch, batch
         pytest.fail("Invalid settings should fail before checkpoint loading")
 
     monkeypatch.setattr("social_jev.model.SocialJevConfig.from_pretrained", unexpected_load)
-    with pytest.raises(ValueError, match="batch_size"):
+    with pytest.raises(ConfigurationError, match="batch_size"):
         SocialJev.from_pretrained("checkpoint", batch_size=batch_size)
 
 
