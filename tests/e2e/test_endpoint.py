@@ -19,11 +19,14 @@ from fastapi.responses import PlainTextResponse, RedirectResponse
 from fastapi.testclient import TestClient
 
 from social_jev import Query, Request, SocialJev
+from social_jev.engine import InferenceEngine
 from social_jev.exceptions import (
     ConfigurationError,
     DeploymentError,
     InferenceError,
     InvalidRequestError,
+    SocialJevError,
+    combine_failures,
 )
 from social_jev.http import HttpClient
 from social_jev.integrations.core import (
@@ -36,6 +39,7 @@ from social_jev.integrations.utils import (
     load_authentication_token,
     save_authentication_token,
 )
+from social_jev.queue import InferenceQueue, Submission
 
 
 @pytest.fixture
@@ -161,6 +165,7 @@ def test_query_results_and_schema_validation_use_json(requests, status):
 @pytest.mark.parametrize(
     ("failure", "status", "error_name", "message"),
     [
+        (SocialJevError("two failures"), 500, "SocialJevError", "two failures"),
         (InvalidRequestError("too long"), 422, "InvalidRequestError", "too long"),
         (ConfigurationError("invalid settings"), 500, "ConfigurationError", "invalid settings"),
         (InferenceError("missing scores"), 500, "InferenceError", "missing scores"),
@@ -717,3 +722,76 @@ def test_discarding_a_client_stops_its_thread_without_stopping_the_deployment(
     assert not thread.is_alive()
     assert loop.is_closed()
     request.assert_not_called()
+
+
+def test_endpoint_startup_reports_why_it_failed():
+    client = RemoteInferenceClient("https://endpoint.test", "secret")
+    client.client.request = AsyncMock(return_value=b'{"ready":false}')
+    try:
+        with pytest.raises(DeploymentError, match="within 0s"):
+            client.wait_until_ready(timeout=0)
+        with pytest.raises(DeploymentError, match="stopping"):
+            client.wait_until_ready()
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    ("failures", "expected_type"),
+    [
+        ([RuntimeError("worker failed")], RuntimeError),
+        ([InvalidRequestError("too long"), InvalidRequestError("empty")], InvalidRequestError),
+        ([InvalidRequestError("too long"), InferenceError("missing score")], SocialJevError),
+        ([InvalidRequestError("too long"), RuntimeError("private text")], SocialJevError),
+    ],
+)
+def test_submission_failures(asynchronous, failures, expected_type):
+    async def fail(error):
+        raise error
+
+    queue = InferenceQueue(InferenceEngine.Config(max_concurrent_submissions=2), fail)
+    requests = iter([[Submission(error, 1, 1) for error in failures]])
+
+    async def collect():
+        return [result async for result in queue.asubmit(requests)]
+
+    def submit():
+        if asynchronous:
+            return asyncio.run(collect())
+        return list(queue.submit(requests))
+
+    queue.start()
+    try:
+        with pytest.raises(expected_type) as caught:
+            submit()
+        assert type(caught.value) is expected_type
+        if len(failures) == 1:
+            assert caught.value is failures[0]
+        else:
+            assert caught.value.__cause__.exceptions == tuple(failures)
+            assert str(caught.value).splitlines() == [
+                f"{type(error).__name__}: {error}" for error in failures
+            ]
+    finally:
+        queue.close(AsyncMock())
+
+
+def test_remote_concurrent_failures(serve_locally, caplog):
+    failures = (InvalidRequestError("too long"), RuntimeError("private text"))
+    error = combine_failures(failures)
+    error.__cause__ = ExceptionGroup("submissions", failures)
+    server = RemoteInferenceServer(b"", "secret", Mock())
+    server.model = Mock(aquery=AsyncMock(side_effect=error))
+    serve_locally(server.app, lifespan="off")
+    remote = SocialJev.from_endpoint("https://endpoint.test", token="secret")
+    try:
+        with pytest.raises(SocialJevError) as caught:
+            remote.query(Request(state="S", queries=[Query(text="Q", options=["A", "B"])]))
+        assert type(caught.value) is SocialJevError
+        assert (
+            str(caught.value) == "InvalidRequestError: too long\nRuntimeError: See deployment logs."
+        )
+        assert "private text" in caplog.text
+    finally:
+        remote.engine.close()

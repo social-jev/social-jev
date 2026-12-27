@@ -22,7 +22,7 @@ import msgspec
 import orjson
 
 from ..engine import InferenceEngine
-from ..exceptions import DeploymentError
+from ..exceptions import ConfigurationError, DeploymentError
 from ..http import HttpClient
 from . import SUBMISSION_SETTINGS
 
@@ -39,7 +39,7 @@ def serialize_enum(setting: str, value: object) -> str:
         f"Replace the unsupported {type(value).__name__} with a "
         "JSON-compatible value."
     )
-    raise TypeError(message)
+    raise ConfigurationError(message)
 
 
 def cli_arguments(settings: dict) -> list[str]:

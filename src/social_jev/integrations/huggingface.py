@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 import cloudpickle
 
+from ..exceptions import ConfigurationError
 from .core import ComputeProvider, execute_from_file
 from .utils import (
     print_job_completion,
@@ -98,7 +99,7 @@ class HuggingFaceJobs(ComputeProvider):
         api.create_bucket(bucket_id=bucket, exist_ok=True, private=True)
         if not api.bucket_info(bucket_id=bucket).private:
             message = "The jobs-artifacts bucket must be private for serialized function calls"
-            raise ValueError(message)
+            raise ConfigurationError(message)
         folder = token_urlsafe(24)
         requirements = remote_requirements(self.requirements)
         entrypoint = "execute_hub_function"

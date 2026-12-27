@@ -10,6 +10,7 @@ from unittest.mock import Mock, create_autospec
 import cloudpickle
 import pytest
 
+from social_jev.exceptions import ConfigurationError
 from social_jev.integrations import HuggingFaceJobs
 from social_jev.integrations.core import execute_decorated_user_function
 
@@ -74,7 +75,7 @@ def test_hub_failed_job_reports_error_without_reading_result(hub):
 def test_hub_refuses_public_argument_bucket(hub):
     api, _filesystem = hub
     api.bucket_info.return_value.private = False
-    with pytest.raises(ValueError, match="private"):
+    with pytest.raises(ConfigurationError, match="private"):
         HuggingFaceJobs(namespace="org").submit_function(cloudpickle.dumps((print, (), {})))
     api.sync_job_volume.assert_not_called()
 

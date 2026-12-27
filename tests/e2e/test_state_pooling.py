@@ -668,7 +668,7 @@ def test_server_serializes_attention_backend_by_name():
 
 def test_invalid_server_attention_setting():
     with pytest.raises(
-        TypeError, match=r"attention_config.*Replace the unsupported set.*JSON-compatible"
+        ConfigurationError, match=r"attention_config.*Replace the unsupported set.*JSON-compatible"
     ):
         cli_arguments({"attention_config": {"backend": {"FLASH_ATTN"}}})
 
@@ -725,3 +725,9 @@ def test_async_scheduling_can_be_disabled(strategy):
         splitting_strategy=strategy, attention_backend="flex", async_scheduling=False
     )
     assert settings["async_scheduling"] is False
+
+
+def test_invalid_batch_invariance_setting(monkeypatch):
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "true")
+    with pytest.raises(ConfigurationError, match="VLLM_BATCH_INVARIANT"):
+        engine_settings()

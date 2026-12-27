@@ -9,7 +9,7 @@ from collections import deque
 from functools import partial
 from typing import TYPE_CHECKING, NamedTuple
 
-from .exceptions import InferenceError
+from .exceptions import InferenceError, combine_failures
 
 if TYPE_CHECKING:
     from .engine import InferenceEngine
@@ -129,7 +129,7 @@ class InferenceQueue:
             except ExceptionGroup as errors:
                 if len(errors.exceptions) == 1:
                     raise errors.exceptions[0] from None
-                raise
+                raise combine_failures(errors.exceptions) from errors
 
         submission_task = asyncio.create_task(run_submissions())
         self.active_submissions.add(submission_task)

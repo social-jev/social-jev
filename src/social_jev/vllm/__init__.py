@@ -49,10 +49,18 @@ def config_dict(config):
     return asdict(config) if is_dataclass(config) else dict(config or {})
 
 
+def batch_invariance_enabled() -> bool:
+    try:
+        return bool(int(os.getenv("VLLM_BATCH_INVARIANT", "0")))
+    except ValueError as error:
+        message = "Set VLLM_BATCH_INVARIANT to 0 or 1."
+        raise ConfigurationError(message) from error
+
+
 def engine_settings(*, splitting_strategy="state", attention_backend="auto", **kwargs) -> dict:
     """Combine caller settings with the required classification integration."""
     state_split = splitting_strategy == "state"
-    if state_split and int(os.getenv("VLLM_BATCH_INVARIANT", "0")):
+    if state_split and batch_invariance_enabled():
         message = (
             "State splitting does not yet guarantee batch-invariant results. "
             "Use splitting_strategy='option' or set VLLM_BATCH_INVARIANT=0 before starting vLLM."

@@ -29,6 +29,7 @@ from social_jev.exceptions import (
     InferenceError,
     InvalidRequestError,
     SocialJevError,
+    format_failures,
 )
 from social_jev.http import HttpClient
 from social_jev.queue import InferenceQueue, Submission
@@ -224,9 +225,10 @@ class RemoteInferenceClient:
                 continue
             if orjson.loads(response)["ready"]:
                 return
-            break
-        message = f"Endpoint did not become ready: {self.endpoint}; check the provider logs"
-        raise TimeoutError(message)
+            message = f"Endpoint is stopping: {self.endpoint}"
+            raise DeploymentError(message)
+        message = f"Endpoint {self.endpoint} was not ready within {timeout}s. Check provider logs."
+        raise DeploymentError(message)
 
     def close(self) -> None:
         """Close local HTTP resources without stopping the remote deployment."""
@@ -257,8 +259,12 @@ class RemoteInferenceClient:
 def exception_response(status: int, error: SocialJevError):
     from fastapi.responses import PlainTextResponse  # noqa: PLC0415
 
+    message = str(error)
+    if type(error) is SocialJevError and isinstance(error.__cause__, ExceptionGroup):
+        logging.getLogger(__name__).error("Concurrent inference failures", exc_info=error)
+        message = format_failures(error.__cause__.exceptions, remote=True)
     return PlainTextResponse(
-        str(error), status_code=status, headers={EXCEPTION_HEADER: type(error).__name__}
+        message, status_code=status, headers={EXCEPTION_HEADER: type(error).__name__}
     )
 
 
