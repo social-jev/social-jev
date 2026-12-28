@@ -1,9 +1,11 @@
 """Dataset evaluation and benchmark configuration for training."""
 
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence, Sized
 from dataclasses import dataclass
 from statistics import fmean
 
+from .data import validate_label
+from .exceptions import InvalidRequestError
 from .metrics import accuracy
 from .types import (
     CalibrationBin,
@@ -102,17 +104,11 @@ def validate_eval_setup(rows, queries, metric_names) -> None:  # noqa: C901
             options = [query.options for query in queries]
 
         labels = [row["label"]] if len(options) == 1 else row["label"]
-        if len(labels) != len(options):
+        if not isinstance(labels, Sized) or len(labels) != len(options):
             msg = "Provide one label per query, in query order."
-            raise ValueError(msg)
+            raise InvalidRequestError(msg)
         for label, query_options in zip(labels, options, strict=True):
-            if isinstance(label, int):
-                if not 0 <= label < len(query_options):
-                    msg = "Integer labels must be valid zero-based option indices."
-                    raise ValueError(msg)
-            elif len(label) != len(query_options):
-                msg = "Vector labels need one value per option."
-                raise ValueError(msg)
+            validate_label(label, num_options=len(query_options))
 
         unknown = set(row.get("metrics", metric_names)) - set(metric_names)
         if unknown:

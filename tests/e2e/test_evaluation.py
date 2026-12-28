@@ -7,6 +7,7 @@ from datasets import Dataset
 
 from social_jev import Query, QueryResult, SocialJev
 from social_jev.evaluation import compute_calibration
+from social_jev.exceptions import InvalidRequestError
 from social_jev.metrics import accuracy, f1
 
 
@@ -207,6 +208,16 @@ def test_invalid_setup_fails_before_inference(rows, query, message):
     model = EvaluationModel()
     with pytest.raises(ValueError, match=message):
         model.evaluate(data=rows, queries=query)
+    assert model.calls == []
+
+
+def test_invalid_distribution_fails_before_inference_even_with_custom_metric():
+    model = EvaluationModel()
+    query = Query(text="Relevant?", options=["Yes", "No"])
+    with pytest.raises(InvalidRequestError, match="sum to 1"):
+        model.evaluate(
+            data=[{"state": "0", "label": [0.1, 0.2]}], queries=query, metrics=distribution_score
+        )
     assert model.calls == []
 
 

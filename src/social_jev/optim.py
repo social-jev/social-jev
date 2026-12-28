@@ -10,6 +10,7 @@ from async_gepa import EvaluationBatch
 from async_gepa.strategies.scheduling import ContinuousRollouts
 from pydantic import ValidationInfo, field_validator
 
+from .data import validate_label
 from .types import Query, Request
 
 # --- Reflection configuration ------------------------------------------------
@@ -190,6 +191,14 @@ class GEPAAdapter:
             raise ValueError(message)
         return query
 
+    def prepare_requests(self, query: Query, batch) -> list[Request]:
+        """Validate every label in the batch before submitting the candidate query."""
+        requests = []
+        for example in batch:
+            validate_label(example["label"], num_options=len(query.options))
+            requests.append(Request(state=example["state"], queries=[query]))
+        return requests
+
     def score(self, query, example, prediction, *, capture_traces):
         """Score one prediction and include reflection feedback when requested."""
         probabilities = [prediction.probabilities[option] for option in query.options]
@@ -232,7 +241,7 @@ class GEPAAdapter:
     def evaluate(self, batch, candidate, capture_traces=False):
         """Evaluate a batch for GEPA's standard loop."""
         query = self.candidate_query(candidate)
-        requests = [Request(state=example["state"], queries=[query]) for example in batch]
+        requests = self.prepare_requests(query, batch)
         rows = self.model.query(requests)
         return self.evaluation_batch(query, batch, rows, capture_traces=capture_traces)
 
@@ -246,6 +255,6 @@ class AsyncGEPAAdapter(GEPAAdapter):
 
     async def evaluate(self, batch, candidate, capture_traces=False):
         query = self.candidate_query(candidate)
-        requests = [Request(state=example["state"], queries=[query]) for example in batch]
+        requests = self.prepare_requests(query, batch)
         rows = await self.model.aquery(requests)
         return self.evaluation_batch(query, batch, rows, capture_traces=capture_traces)

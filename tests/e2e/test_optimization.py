@@ -1,12 +1,15 @@
 """Exercise both optimizer paths with deterministic inference."""
 
+import asyncio
 import json
 from importlib.util import find_spec
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from social_jev import OptimizationResult, Query, QueryResult, SocialJev
+from social_jev.exceptions import InvalidRequestError
 from social_jev.metrics import f1
 
 
@@ -47,6 +50,28 @@ def test_custom_reflection_model_explains_missing_dependency(monkeypatch):
             trainset=[{"state": "0", "label": 0}],
             reflection_lm="openai/example",
         )
+
+
+def evaluate_candidate(model, batch, *, continuous, metric=None):
+    pytest.importorskip("async_gepa")
+    from social_jev.optim import AsyncGEPAAdapter, GEPAAdapter  # noqa: PLC0415
+
+    query = Query(text="improved", options=["Even", "Odd"])
+    candidate = {"query": query.model_dump_json()}
+    if continuous:
+        adapter = AsyncGEPAAdapter(model, query, metric)
+        return asyncio.run(adapter.evaluate(batch, candidate, capture_traces=True))
+    return GEPAAdapter(model, query, metric).evaluate(batch, candidate, capture_traces=True)
+
+
+@pytest.mark.parametrize("continuous", [True, False])
+def test_invalid_label_stops_optimization_before_inference(continuous):
+    model = Mock()
+    batch = [{"state": "2", "label": 0}, {"state": "3", "label": [0.1, 0.2]}]
+    with pytest.raises(InvalidRequestError, match="sum to 1"):
+        evaluate_candidate(model, batch, continuous=continuous)
+    model.query.assert_not_called()
+    model.aquery.assert_not_called()
 
 
 def test_evaluation_accuracy_counts_exact_matches():

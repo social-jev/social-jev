@@ -6,12 +6,13 @@ import asyncio
 import warnings
 from abc import ABC, abstractmethod
 from collections import OrderedDict, deque
-from collections.abc import Generator
+from collections.abc import Generator, Sized
 from contextlib import aclosing
 from dataclasses import dataclass, field, replace
 from importlib.resources import files
 from itertools import chain, islice
 from math import isclose
+from numbers import Real
 from random import Random
 from typing import TYPE_CHECKING, Literal, Protocol, Self
 
@@ -31,6 +32,28 @@ if TYPE_CHECKING:
 
 
 # --- Data objects ------------------------------------------------------------
+
+
+def validate_label(label: QueryLabel, *, num_options: int) -> None:
+    """Validate an option index or a probability distribution in option order."""
+    if isinstance(label, int):
+        if not 0 <= label < num_options:
+            message = f"Expected option indices from 0 to {num_options - 1}, got {label}."
+            raise InvalidRequestError(message)
+        return
+
+    if not isinstance(label, Sized) or len(label) != num_options:
+        message = f"Supply one value per option ({num_options} values)."
+        raise InvalidRequestError(message)
+    if not all(isinstance(value, Real) and 0 <= value <= 1 for value in label):
+        message = "Each label probability must be between 0 and 1."
+        raise InvalidRequestError(message)
+
+    # probabilities stored as float32 can sum to slightly more or less than one
+    total = sum(label)
+    if not isclose(total, 1.0, abs_tol=1e-6, rel_tol=0):
+        message = f"Label probabilities must sum to 1, got {total:g}."
+        raise InvalidRequestError(message)
 
 
 @dataclass
@@ -60,19 +83,9 @@ class Sample:
                 counts[-1] += 1
         if len(self.labels) != len(counts):
             message = "Supply one label per query."
-            raise ValueError(message)
+            raise InvalidRequestError(message)
         for label, count in zip(self.labels, counts, strict=True):
-            if isinstance(label, int):
-                if not 0 <= label < count:
-                    message = "Label index is outside the query's options."
-                    raise ValueError(message)
-            elif (
-                len(label) != count
-                or any(value < 0 for value in label)
-                or not isclose(sum(label), 1.0, abs_tol=1e-6)
-            ):
-                message = "Supply one nonnegative probability per option summing to one."
-                raise ValueError(message)
+            validate_label(label, num_options=count)
 
     @classmethod
     def from_request(cls, request: Request) -> Sample:
