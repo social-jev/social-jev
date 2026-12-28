@@ -42,7 +42,7 @@ from torchtitan.trainer import Trainer as TorchTitanTrainer
 from transformers import AutoTokenizer
 
 from ..data import SampleStep, packed_batches
-from ..model import SocialJevConfig, SocialJevModel, is_dcp_checkpoint
+from ..model import SocialJevModel, is_dcp_checkpoint
 from .evaluation import ValAndEvalOrchestrator, autocast
 from .logging import Logger, metadata_metrics
 from .loss import Loss  # noqa: TC001 -- runtime configuration field type.
@@ -164,7 +164,7 @@ class TitanModel(SocialJevModel, Configurable):
             return count, 6 * count + 12 * config.num_hidden_layers * config.hidden_size * seq_len
 
     def __init__(self, config):
-        super().__init__(SocialJevConfig.from_pretrained(config.checkpoint))
+        super().__init__(SocialJevModel.Config.from_pretrained(config.checkpoint))
         self.backbone.set_attn_implementation("flex_attention")
         self.backbone.requires_grad_(config.train_backbone)
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Literal, cast, overload
 
@@ -13,8 +14,12 @@ from transformers import (
     AutoTokenizer,
     PretrainedConfig,
     PreTrainedModel,
-    Qwen3Config,
-    Qwen3Model,
+)
+from transformers import (
+    Qwen3Config as BackboneConfig,
+)
+from transformers import (
+    Qwen3Model as Backbone,
 )
 
 from .attention import AttentionMask
@@ -66,44 +71,6 @@ def load_dcp_weights(source: Path, names: Iterable[str]) -> dict[str, torch.Tens
     return weights
 
 
-# --- Model configuration -----------------------------------------------------
-
-
-class SocialJevConfig(PretrainedConfig):
-    """Describe the Qwen3 backbone used by SocialJev.
-
-    Args:
-        backbone_config: Saved Qwen3 settings.
-        **kwargs: Hugging Face checkpoint metadata.
-
-    Examples:
-        >>> config = SocialJevConfig(backbone_config={"model_type": "qwen3", "hidden_size": 16})
-        >>> config.backbone_config.hidden_size
-        16
-    """
-
-    model_type = "social_jev"
-    """Architecture identifier preserved in mert exports."""
-    sub_configs: ClassVar = {"backbone_config": Qwen3Config}
-    """Configuration types used by the nested backbone."""
-
-    def __init__(self, backbone_config=None, **kwargs):
-        """Load the nested backbone configuration without flattening."""
-        # HF constructs an empty config when comparing saved settings with defaults
-        self.backbone_config = Qwen3Config(**(backbone_config or {}))
-        super().__init__(**kwargs)
-        self.tie_word_embeddings = False
-        self.backbone_config.tie_word_embeddings = False
-
-    def get_text_config(self, decoder=None, encoder=None):
-        """Expose the nested text configuration to HF and vLLM introspection."""
-        del decoder, encoder
-        return self.backbone_config
-
-
-AutoConfig.register("social_jev", SocialJevConfig)
-
-
 # --- Model architecture ------------------------------------------------------
 
 
@@ -111,14 +78,20 @@ class DecisionHead(nn.Module):
     """Score each candidate with a single linear layer.
 
     Args:
-        input_dim: Backbone hidden-state width.
+        config: Dimensions of the hidden states to score.
     """
 
-    def __init__(self, input_dim: int):
+    @dataclass(frozen=True, kw_only=True)
+    class Config:
+        """The decision head reads one vector of width `input_dim` per candidate."""
+
+        input_dim: int
+
+    def __init__(self, config: DecisionHead.Config):
         super().__init__()
         # this could be a plain Linear, but initial checkpoints also supported multi-layer
         # MLPs; removing Sequential would require translating their saved parameter names
-        self.network = nn.Sequential(nn.Linear(input_dim, 1))
+        self.network = nn.Sequential(nn.Linear(config.input_dim, 1))
 
     def forward(self, hidden_states):
         """Return one score per candidate hidden state."""
@@ -129,24 +102,60 @@ class SocialJevModel(PreTrainedModel):
     """Load the backbone and scalar-head weights from a SocialJev checkpoint.
 
     Args:
-        config: Qwen3 configuration for the scalar classifier.
+        config: Backbone and decision head settings for this checkpoint.
 
     Examples:
         >>> model = SocialJevModel.from_pretrained(model)  # doctest: +SKIP
     """
 
-    config_class = SocialJevConfig
+    class Config(PretrainedConfig):
+        """Configure the Qwen3 backbone and derive the input width of the decision head.
+
+        Args:
+            backbone_config: Saved Qwen3 settings.
+            **kwargs: Hugging Face checkpoint metadata.
+
+        Examples:
+            >>> config = SocialJevModel.Config(backbone_config={"hidden_size": 16})
+            >>> config.backbone_config.hidden_size
+            16
+        """
+
+        model_type = "social_jev"
+        """Architecture identifier preserved in mert exports."""
+        sub_configs: ClassVar = {"backbone_config": BackboneConfig}
+        """Configuration types used by the nested backbone."""
+
+        def __init__(self, backbone_config=None, **kwargs):
+            """Load the nested backbone configuration without flattening."""
+            # HF constructs an empty config when comparing saved settings with defaults
+            self.backbone_config = BackboneConfig(**(backbone_config or {}))
+            super().__init__(**kwargs)
+            self.tie_word_embeddings = False
+            self.backbone_config.tie_word_embeddings = False
+
+        def get_text_config(self, decoder=None, encoder=None):
+            """Expose the nested text configuration to HF and vLLM introspection."""
+            del decoder, encoder
+            return self.backbone_config
+
+        @property
+        def decision_head_config(self) -> DecisionHead.Config:
+            """Match the head to the backbone without storing the width twice."""
+            return DecisionHead.Config(input_dim=self.backbone_config.hidden_size)
+
+    config_class = Config
     """Configuration class for scalar-head checkpoints."""
     base_model_prefix = "backbone"
     """Checkpoint prefix for backbone parameters."""
     _supports_sdpa = True
     """Enable the backbone's scaled dot-product attention implementation."""
 
-    def __init__(self, config: SocialJevConfig):
+    def __init__(self, config: SocialJevModel.Config):
         super().__init__(config)
         self.tokenizer: PreTrainedTokenizerBase | None = None
-        self.backbone = Qwen3Model(config.backbone_config)
-        self.decision_head = DecisionHead(config.backbone_config.hidden_size)
+        self.backbone = Backbone(config.backbone_config)
+        self.decision_head = DecisionHead(config.decision_head_config)
         self.post_init()
 
     @classmethod
@@ -155,7 +164,7 @@ class SocialJevModel(PreTrainedModel):
         source = model.expanduser().resolve() if isinstance(model, Path) else model
         if is_dcp_checkpoint(source):
             assert isinstance(source, Path)
-            config = SocialJevConfig.from_pretrained(source)
+            config = SocialJevModel.Config.from_pretrained(source)
             # obtain parameter names without allocating model weights
             with torch.device("meta"):
                 structure = cls(config)
@@ -204,6 +213,9 @@ class SocialJevModel(PreTrainedModel):
         rows, positions = option_positions.unbind(dim=-1)
         scores = self.decision_head(hidden[rows, positions])
         return scores[option_indices.clamp(min=0)].masked_fill(option_indices < 0, -torch.inf)
+
+
+AutoConfig.register(SocialJevModel.Config.model_type, SocialJevModel.Config)
 
 
 # --- Public API --------------------------------------------------------------
@@ -352,7 +364,7 @@ class SocialJev:
         if isinstance(model, Path):
             model = model.expanduser().resolve()
         else:
-            checkpoint_config = SocialJevConfig.from_pretrained(
+            checkpoint_config = SocialJevModel.Config.from_pretrained(
                 model,
                 revision=kwargs.get("revision") or "main",
                 token=kwargs.get("hf_token") if backend == "vllm" else kwargs.get("token"),

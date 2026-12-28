@@ -35,7 +35,7 @@ class ScalarPooler(Pooler):
         """Create the replicated scalar head on the worker's allocation device."""
         super().__init__()
         self.state_split_metadata = None
-        self.decision_head = DecisionHead(config.backbone_config.hidden_size)
+        self.decision_head = DecisionHead(config.decision_head_config)
 
     def get_supported_tasks(self):
         """Expose scalar logits through vLLM's pooling transport."""

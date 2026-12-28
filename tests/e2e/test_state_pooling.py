@@ -30,6 +30,7 @@ from social_jev.data import (
     TrainingBatch,
 )
 from social_jev.exceptions import ConfigurationError, InferenceError
+from social_jev.model import SocialJevModel
 from social_jev.vllm import engine_settings, resolve_attention_backend, state_pooling_params
 from social_jev.vllm.server import cli_arguments
 
@@ -133,7 +134,7 @@ def test_flex_block_tables_preserve_visibility_across_prompts(shape):
 
 @pytest.mark.parametrize("state_split", [False, True])
 def test_model_selects_batch_preparation(state_worker, state_split):
-    config = SimpleNamespace(backbone_config=SimpleNamespace(hidden_size=1))
+    config = SocialJevModel.Config(backbone_config={"hidden_size": 1})
     if state_split:
         config.state_split_attention_backend = "flex"
     settings = SimpleNamespace(
@@ -189,7 +190,7 @@ def test_state_warmup(state_worker, backend, monkeypatch):
 
 def test_score_reordered_states(state_worker):
     pooler = state_worker.pooling.ScalarPooler(
-        SimpleNamespace(backbone_config=SimpleNamespace(hidden_size=1))
+        SocialJevModel.Config(backbone_config={"hidden_size": 1})
     )
     with torch.no_grad():
         pooler.decision_head.network[0].weight.fill_(1)
@@ -576,7 +577,7 @@ def test_unavailable_attention_fails_before_loading(monkeypatch, backend):
     )
     config = Mock()
     tokenizer = Mock()
-    monkeypatch.setattr("social_jev.model.SocialJevConfig.from_pretrained", config)
+    monkeypatch.setattr("social_jev.model.SocialJevModel.Config.from_pretrained", config)
     monkeypatch.setattr("social_jev.model.AutoTokenizer.from_pretrained", tokenizer)
     with pytest.raises(ValueError, match=backend):
         SocialJev.from_pretrained("checkpoint", backend="vllm", attention_backend=backend)
@@ -697,7 +698,7 @@ def test_state_batch_invariance_fails_before_loading(monkeypatch, state_worker):
     assert not state_worker.attention.StateSplitBackend.supports_batch_invariance()
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     config = Mock()
-    monkeypatch.setattr("social_jev.model.SocialJevConfig.from_pretrained", config)
+    monkeypatch.setattr("social_jev.model.SocialJevModel.Config.from_pretrained", config)
     with pytest.raises(ValueError, match="splitting_strategy='option'"):
         SocialJev.from_pretrained("checkpoint", backend="vllm")
     config.assert_not_called()
