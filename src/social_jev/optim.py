@@ -10,6 +10,8 @@ from async_gepa import EvaluationBatch
 from async_gepa.strategies.scheduling import ContinuousRollouts
 from pydantic import ValidationInfo, field_validator
 
+from .data import validate_label
+from .metrics import brier_loss, default_metric
 from .types import Query, Request
 
 # --- Reflection configuration ------------------------------------------------
@@ -73,15 +75,6 @@ class ReflectedQuery(Query):
 
 
 # --- Utilities ---------------------------------------------------------------
-
-
-def accuracy(predictions, labels):
-    """Return 1.0 for each matching integer label and 0.0 otherwise."""
-    scores = []
-    for probabilities, label in zip(predictions, labels, strict=True):
-        predicted = max(range(len(probabilities)), key=probabilities.__getitem__)
-        scores.append(float(predicted == label))
-    return scores, None
 
 
 def get_scheduler_kwargs(kwargs):
@@ -190,12 +183,28 @@ class GEPAAdapter:
             raise ValueError(message)
         return query
 
+    def prepare_requests(self, query: Query, batch) -> list[Request]:
+        """Validate every label in the batch before submitting the candidate query."""
+        requests = []
+        for example in batch:
+            validate_label(example["label"], num_options=len(query.options))
+            requests.append(Request(state=example["state"], queries=[query]))
+        return requests
+
     def score(self, query, example, prediction, *, capture_traces):
         """Score one prediction and include reflection feedback when requested."""
         probabilities = [prediction.probabilities[option] for option in query.options]
         label = example["label"]
-        scores, feedback = self.metric([probabilities], [label])
-        (score,) = scores
+        if self.metric is None:
+            metric = default_metric(label)
+            score = metric([probabilities], [label])
+            if metric is brier_loss:
+                # GEPA maximizes scores, and Brier loss ranges from zero to two
+                score = 1.0 - score / 2.0
+            feedback = None
+        else:
+            scores, feedback = self.metric([probabilities], [label])
+            (score,) = scores
         trace = None
         if capture_traces:
             trace = {
@@ -232,7 +241,7 @@ class GEPAAdapter:
     def evaluate(self, batch, candidate, capture_traces=False):
         """Evaluate a batch for GEPA's standard loop."""
         query = self.candidate_query(candidate)
-        requests = [Request(state=example["state"], queries=[query]) for example in batch]
+        requests = self.prepare_requests(query, batch)
         rows = self.model.query(requests)
         return self.evaluation_batch(query, batch, rows, capture_traces=capture_traces)
 
@@ -246,6 +255,6 @@ class AsyncGEPAAdapter(GEPAAdapter):
 
     async def evaluate(self, batch, candidate, capture_traces=False):
         query = self.candidate_query(candidate)
-        requests = [Request(state=example["state"], queries=[query]) for example in batch]
+        requests = self.prepare_requests(query, batch)
         rows = await self.model.aquery(requests)
         return self.evaluation_batch(query, batch, rows, capture_traces=capture_traces)

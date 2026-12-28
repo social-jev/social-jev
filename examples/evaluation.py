@@ -1,7 +1,7 @@
 """Evaluate two queries on labeled states."""
 
 from social_jev import Query, SocialJev
-from social_jev.metrics import accuracy, f1
+from social_jev.metrics import accuracy, brier_loss
 
 if __name__ == "__main__":
     queries = [
@@ -31,7 +31,7 @@ if __name__ == "__main__":
     evaluation = model.evaluate(
         data=data,
         queries=queries,
-        metrics={"accuracy": accuracy, "f1": f1},
+        metrics=[accuracy, brier_loss],
     )
     model.stop()
 

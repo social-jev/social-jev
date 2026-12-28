@@ -1,13 +1,15 @@
 """Exercise both optimizer paths with deterministic inference."""
 
+import asyncio
 import json
 from importlib.util import find_spec
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from social_jev import OptimizationResult, Query, QueryResult, SocialJev
-from social_jev.metrics import f1
+from social_jev.exceptions import InvalidRequestError
 
 
 class ParityModel(SocialJev):
@@ -49,6 +51,28 @@ def test_custom_reflection_model_explains_missing_dependency(monkeypatch):
         )
 
 
+def evaluate_candidate(model, batch, *, continuous, metric=None):
+    pytest.importorskip("async_gepa")
+    from social_jev.optim import AsyncGEPAAdapter, GEPAAdapter  # noqa: PLC0415
+
+    query = Query(text="improved", options=["Even", "Odd"])
+    candidate = {"query": query.model_dump_json()}
+    if continuous:
+        adapter = AsyncGEPAAdapter(model, query, metric)
+        return asyncio.run(adapter.evaluate(batch, candidate, capture_traces=True))
+    return GEPAAdapter(model, query, metric).evaluate(batch, candidate, capture_traces=True)
+
+
+@pytest.mark.parametrize("continuous", [True, False])
+def test_invalid_label_stops_optimization_before_inference(continuous):
+    model = Mock()
+    batch = [{"state": "2", "label": 0}, {"state": "3", "label": [0.1, 0.2]}]
+    with pytest.raises(InvalidRequestError, match="sum to 1"):
+        evaluate_candidate(model, batch, continuous=continuous)
+    model.query.assert_not_called()
+    model.aquery.assert_not_called()
+
+
 def test_evaluation_accuracy_counts_exact_matches():
     """Average correct and incorrect predictions with the default metric."""
     model = ParityModel()
@@ -58,18 +82,23 @@ def test_evaluation_accuracy_counts_exact_matches():
     assert model.evaluate(queries=query, data=data).scores["accuracy"] == 0.5
 
 
-def test_evaluation_f1_uses_first_option():
-    """Distinguish first-option and second-option F1 on asymmetric predictions."""
-    model = ParityModel()
-    query = Query(text="improved", options=["Even", "Odd"])
-    data = [
-        {"state": "0", "label": 0},
-        {"state": "2", "label": 1},
-        {"state": "1", "label": 1},
-        {"state": "3", "label": 1},
-    ]
+@pytest.mark.parametrize("continuous", [True, False])
+def test_default_optimization_scores_match_label_type(continuous):
+    batch = [{"state": "2", "label": label} for label in (0, [1, 0], [0, 1], [0.8, 0.2])]
+    result = evaluate_candidate(ParityModel(), batch, continuous=continuous)
+    assert result.scores == pytest.approx([1.0, 1.0, 0.0, 0.96])
 
-    assert model.evaluate(queries=query, data=data, metrics=f1).scores["f1"] == pytest.approx(2 / 3)
+
+def test_custom_optimization_preserves_labels_scores_and_feedback():
+    def custom_metric(predictions, labels):
+        assert predictions == [[1.0, 0.0]]
+        assert labels == [[0.8, 0.2]]
+        return [0.25], "Prefer the second option"
+
+    batch = [{"state": "2", "label": [0.8, 0.2]}]
+    result = evaluate_candidate(ParityModel(), batch, continuous=False, metric=custom_metric)
+    assert result.scores == [0.25]
+    assert result.trajectories[0]["Feedback"]["metric_feedback"] == "Prefer the second option"
 
 
 @pytest.mark.skipif(

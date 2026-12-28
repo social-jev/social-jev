@@ -26,7 +26,6 @@ from .data import (
 from .engine import InferenceEngine
 from .evaluation import evaluate
 from .exceptions import ConfigurationError
-from .metrics import accuracy
 from .types import OptimizationResult, Request
 
 if TYPE_CHECKING:
@@ -461,10 +460,14 @@ class SocialJev:
         *,
         data,
         queries: Query | list[Query] | None = None,
-        metrics: Metrics = accuracy,
+        metrics: Metrics | None = None,
         calibration_bins: int = 10,
     ) -> EvaluationResult:
-        """Score shared or per-row queries with named metrics on selected decisions."""
+        """Score shared or per-row queries with named metrics on selected decisions.
+
+        By default, report accuracy for integer and one-hot labels and Brier loss
+        for other distributions. Each score covers only its selected queries.
+        """
         return evaluate(
             self, data=data, queries=queries, metrics=metrics, calibration_bins=calibration_bins
         )
@@ -473,6 +476,10 @@ class SocialJev:
         self, *, query: Query, trainset, valset=None, metric=None, **kwargs
     ) -> OptimizationResult:
         """Optimize a query and its options against labeled examples using AsyncGEPA.
+
+        By default, maximize accuracy for integer and one-hot labels and
+        1 - Brier loss / 2 for other distributions. A custom metric supplies
+        per-example scores and optional feedback for the reflection model.
 
         Pass GEPA lists or data loaders as trainset and valset. Continuous rollouts
         are enabled by default and use the async vLLM backend. Other optimizer
@@ -483,7 +490,6 @@ class SocialJev:
         from social_jev.optim import (  # noqa: PLC0415
             AsyncGEPAAdapter,
             GEPAAdapter,
-            accuracy,
             get_proposer_kwargs,
             get_scheduler_kwargs,
         )
@@ -492,7 +498,7 @@ class SocialJev:
         adapter_class = (
             AsyncGEPAAdapter if scheduler_kwargs["scheduler"] is not None else GEPAAdapter
         )
-        adapter = adapter_class(self, query, accuracy if metric is None else metric)
+        adapter = adapter_class(self, query, metric)
         proposer_kwargs = get_proposer_kwargs(kwargs)
         result = optimize(
             seed_candidate={"query": query.model_dump_json()},

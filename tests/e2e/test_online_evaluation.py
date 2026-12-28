@@ -10,7 +10,7 @@ import torch
 from social_jev import Query, Request, SocialJev
 from social_jev.data import Processor
 from social_jev.evaluation import OnlineEval
-from social_jev.metrics import accuracy
+from social_jev.metrics import accuracy, brier_loss
 
 pytest.importorskip("torchtitan")
 pytest.importorskip("triton")
@@ -56,7 +56,7 @@ def benchmark(count):
     return OnlineEval(
         data=[{"state": "S", "label": [i % 2, [0.2, 0.3, 0.5]]} for i in range(count)],
         queries=[Query(text="Q", options=["A", "B"]), Query(text="R", options=["A", "B", "C"])],
-        metrics={"accuracy": accuracy, "queries": query_count},
+        metrics={"brier_loss": brier_loss, "queries": query_count},
     )
 
 
@@ -110,7 +110,7 @@ def test_benchmarks_run_at_their_own_interval_and_match_evaluate(checkpoint):
     assert [call.args[1] for call in metrics.logger.log.call_args_list] == [0, 3, 5]
     for call in metrics.logger.log.call_args_list:
         assert call.args[0] == {
-            "evaluation_metrics/benchmark/accuracy": offline.scores["accuracy"],
+            "evaluation_metrics/benchmark/brier_loss": pytest.approx(offline.scores["brier_loss"]),
             "evaluation_metrics/benchmark/queries": 6,
             "evaluation_metrics/benchmark/ece": offline.calibration.ece,
         }
@@ -214,14 +214,14 @@ def test_online_evaluation_rejects_partial_benchmark_scores(checkpoint):
 
 
 def test_online_dataset_factory_preserves_query_labels_and_metric_selection(checkpoint):
-    rows = [{"state": "A", "label": [1, [0.75, 0.25]], "metrics": ["accuracy"]}]
+    rows = [{"state": "A", "label": [1, [0.75, 0.25]], "metrics": ["brier_loss"]}]
     benchmark = OnlineEval(
         data=lambda: iter(rows),
         queries=[
             Query(text="First?", options=["yes", "no"]),
             Query(text="Second?", options=["a", "b"]),
         ],
-        metrics={"accuracy": accuracy},
+        metrics={"brier_loss": brier_loss},
     )
     loaded = SocialJev.from_pretrained(checkpoint)
     evaluation = orchestrator(loaded.processor.tokenizer, benchmark, Mock()).tasks[0]
@@ -239,4 +239,4 @@ def test_online_dataset_factory_preserves_query_labels_and_metric_selection(chec
     assert requests[0].state == "A"
     assert [query.text for query in requests[0].queries] == ["First?", "Second?"]
     assert labels == [1, [0.75, 0.25]]
-    assert selected_metrics == [["accuracy"], ["accuracy"]]
+    assert selected_metrics == [["brier_loss"], ["brier_loss"]]
