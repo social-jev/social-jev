@@ -12,7 +12,7 @@ from torchtitan.components.optimizer import LRSchedulersContainer
 
 from social_jev.training import TrainConfig
 from social_jev.training.lr_schedule import WarmupStableDecay
-from social_jev.training.trainer import ScheduleConfig
+from social_jev.training.titan import Schedule
 
 
 @pytest.mark.parametrize("cooldown_steps", [None, 0])
@@ -53,7 +53,7 @@ def test_schedule_restores_update_position_and_group_rates(lr_schedule):
                 {"params": [torch.nn.Parameter(torch.zeros(1))], "lr": 1e-4},
             ]
         )
-        schedulers = ScheduleConfig(lr_schedule=lr_schedule).build(
+        schedulers = Schedule.Config(lr_schedule=lr_schedule).build(
             optimizers=[optimizer], training_steps=20
         )
         return optimizer, schedulers

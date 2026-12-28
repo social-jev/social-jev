@@ -25,13 +25,13 @@ pytest.importorskip("triton")
 from social_jev.training import BrierLoss, CrossEntropy, FocalLoss, TrainConfig
 from social_jev.training.evaluation import ValAndEvalOrchestrator
 from social_jev.training.logging import Logger
-from social_jev.training.trainer import (
+from social_jev.training.titan import (
     TitanLoader,
     TitanModel,
     TitanTrainer,
-    Trainer,
     clip_gradients,
 )
+from social_jev.training.trainer import Trainer
 
 
 class ScoringModel(torch.nn.Module):

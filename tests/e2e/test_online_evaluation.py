@@ -17,7 +17,7 @@ pytest.importorskip("triton")
 
 from social_jev.training import CrossEntropy, TrainConfig
 from social_jev.training.evaluation import ValAndEvalOrchestrator
-from social_jev.training.trainer import TitanTrainer
+from social_jev.training.titan import TitanTrainer
 
 
 class OptionTokenModel(torch.nn.Module):
