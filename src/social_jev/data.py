@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
 
 
-# --- Data objects ------------------------------------------------------------
+# --- Labels ------------------------------------------------------------------
 
 
 def validate_label(label: QueryLabel, *, num_options: int) -> None:
@@ -54,6 +54,24 @@ def validate_label(label: QueryLabel, *, num_options: int) -> None:
     if not isclose(total, 1.0, abs_tol=1e-6, rel_tol=0):
         message = f"Label probabilities must sum to 1, got {total:g}."
         raise InvalidRequestError(message)
+
+
+def has_single_correct_option(label: QueryLabel) -> bool:
+    """Does the validated label assign all probability to one option?"""
+    return isinstance(label, int) or all(probability in (0, 1) for probability in label)
+
+
+def index_of_correct_option(label: QueryLabel) -> int:
+    """Identify the reference option for an integer or one-hot label."""
+    if isinstance(label, int):
+        return label
+    if not has_single_correct_option(label):
+        message = "Accuracy requires integer or one-hot labels. Use brier_loss for distributions."
+        raise ConfigurationError(message)
+    return next(index for index, probability in enumerate(label) if probability == 1)
+
+
+# --- Data objects ------------------------------------------------------------
 
 
 @dataclass

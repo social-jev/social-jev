@@ -206,10 +206,12 @@ class Evaluation(Validation):
         """Prepare fresh benchmark requests and clear predictions for this pass."""
         evaluation = self.evaluation
         data = evaluation.data() if callable(evaluation.data) else evaluation.data
-        self.requests, self.labels, self.selected_metrics = create_eval_requests(
-            data,
-            queries=evaluation.queries,
-            metrics=evaluation.metrics,
+        self.requests, self.labels, self.selected_metrics, self.named_metrics = (
+            create_eval_requests(
+                data,
+                queries=evaluation.queries,
+                metrics=evaluation.metrics,
+            )
         )
         self.predictions = []
 
@@ -261,7 +263,7 @@ class Evaluation(Validation):
             requests=self.requests,
             labels=self.labels,
             selected_metrics=self.selected_metrics,
-            metrics=self.evaluation.metrics,
+            named_metrics=self.named_metrics,
             calibration_bins=self.evaluation.calibration_bins,
         )
         metrics = {

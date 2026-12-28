@@ -4,9 +4,9 @@ from collections.abc import Callable, Iterable, Iterator, Sequence, Sized
 from dataclasses import dataclass
 from statistics import fmean
 
-from .data import validate_label
+from .data import index_of_correct_option, validate_label
 from .exceptions import InvalidRequestError
-from .metrics import accuracy, brier_loss, default_metric, index_of_correct_option
+from .metrics import accuracy, brier_loss, default_metric
 from .types import (
     CalibrationBin,
     CalibrationMetrics,
@@ -145,7 +145,7 @@ def create_eval_requests(data, *, queries, metrics):
             validate_label(label, num_options=len(query.options))
             labels.append(label)
             selected_metrics.append(select_metrics(label, row.get("metrics", names), named_metrics))
-    return requests, labels, selected_metrics
+    return requests, labels, selected_metrics, named_metrics
 
 
 # --- Scoring and calibration -------------------------------------------------
@@ -196,7 +196,7 @@ def compute_calibration(
 
 
 def score_evaluation(  # noqa: PLR0913 -- shared evaluation inputs.
-    probabilities, *, requests, labels, selected_metrics, metrics, calibration_bins
+    probabilities, *, requests, labels, selected_metrics, named_metrics, calibration_bins
 ):
     """Score ordered query probabilities identically online and offline."""
     queries = [query for request in requests for query in request.queries]
@@ -208,7 +208,7 @@ def score_evaluation(  # noqa: PLR0913 -- shared evaluation inputs.
         for query, values in zip(queries, probabilities, strict=True)
     ]
     scores = {}
-    for name, metric in get_named_metrics(metrics).items():
+    for name, metric in named_metrics.items():
         indices = [index for index, names in enumerate(selected_metrics) if name in names]
         if indices:
             scores[name] = metric(
@@ -242,7 +242,7 @@ def evaluate(model, *, data, queries=None, metrics=None, calibration_bins=10):
         message = "calibration_bins must be a positive integer."
         raise ValueError(message)
 
-    requests, labels, selected_metrics = create_eval_requests(
+    requests, labels, selected_metrics, named_metrics = create_eval_requests(
         data, queries=queries, metrics=metrics
     )
     predictions = [prediction for results in model.query(requests) for prediction in results]
@@ -256,6 +256,6 @@ def evaluate(model, *, data, queries=None, metrics=None, calibration_bins=10):
         requests=requests,
         labels=labels,
         selected_metrics=selected_metrics,
-        metrics=metrics,
+        named_metrics=named_metrics,
         calibration_bins=calibration_bins,
     )
