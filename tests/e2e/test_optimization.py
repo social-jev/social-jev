@@ -120,7 +120,7 @@ def test_optimization_returns_the_winning_query_and_scores(monkeypatch, continuo
         assert request.url.host == "openrouter.ai"
         assert body["model"] == "z-ai/glm-5.3-flash"
         assert "A label of 1 means the second option." in body["messages"][0]["content"]
-        options = improved.options[:1] if not option_counts else improved.options
+        options = [*improved.options, "Extra"] if not option_counts else improved.options
         option_counts.append(len(options))
         payload = json.dumps({"text": improved.text, "options": options})
         message = {"role": "assistant", "content": payload}
@@ -177,4 +177,4 @@ def test_optimization_returns_the_winning_query_and_scores(monkeypatch, continuo
     assert optimization.query == improved
     assert optimization.result.val_aggregate_scores == [0.0, 1.0]
     assert optimization.result.total_metric_calls == 8
-    assert option_counts == ([1, 2] if continuous else [])
+    assert option_counts == ([3, 2] if continuous else [])

@@ -4,6 +4,7 @@ from threading import Event
 
 import pytest
 import torch
+from pydantic import ValidationError
 from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
 from social_jev import Processor, Query, Request, SocialJev
@@ -15,10 +16,36 @@ def requests():
     return [
         Request(
             state="S",
-            queries=[Query(text="Q", options=["A", "B"]), Query(text="R", options=["C", "A", "B"])],
+            queries=[Query("Q", ["A", "B"]), Query(text="R", options=["C", "A", "B"])],
         ),
         Request(state="S S", queries=[Query(text="R", options=["B", "C"])]),
     ]
+
+
+def test_query_arguments_round_trip_through_request_json():
+    options = ["Transport", "Education", "Health"]
+    query = Query("Topic?", options)
+    assert query == Query("Topic?", options=options) == Query(text="Topic?", options=options)
+    request = Request(state="S", queries=[query])
+    assert Request.model_validate_json(request.model_dump_json()) == request
+
+
+@pytest.mark.parametrize("options", [None, [], ["A"], ["A", "A"]])
+def test_queries_require_at_least_two_distinct_options(options):
+    with pytest.raises(ValidationError):
+        Query("Q", options)
+    with pytest.raises(ValidationError) as error:
+        Request.model_validate({"state": "S", "queries": [{"text": "Q", "options": options}]})
+    assert error.value.errors()[0]["loc"] == ("queries", 0, "options")
+
+
+@pytest.mark.parametrize("missing", ["text", "options"])
+def test_missing_query_fields_identify_the_invalid_query(missing):
+    query = {"text": "Q", "options": ["A", "B"]}
+    incomplete = {key: value for key, value in query.items() if key != missing}
+    with pytest.raises(ValidationError) as error:
+        Request.model_validate({"state": "S", "queries": [query, incomplete]})
+    assert error.value.errors()[0]["loc"] == ("queries", 1, missing)
 
 
 def test_checkpoint_classifies_and_preserves_nested_order(checkpoint):

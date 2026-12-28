@@ -34,13 +34,14 @@ ROW: dict = {
         {"role": "option", "content": "Opposes"},
         {"role": "query", "content": "Policy area?"},
         {"role": "option", "content": "Transport"},
+        {"role": "option", "content": "Education"},
     ],
     "labels": [0, 0],
 }
 
 
 @pytest.mark.parametrize("shape", ["list", "dataset", "stream", "generator", "samples"])
-@pytest.mark.parametrize("labels", [[0, 0], [[0.75, 0.25], [1.0]]])
+@pytest.mark.parametrize("labels", [[0, 0], [[0.75, 0.25], [1.0, 0.0]]])
 def test_submit_uploads_training_rows_and_metadata(monkeypatch, capsys, shape, labels):
     row = ROW | {"labels": labels}
     rows = [row, row]
@@ -87,6 +88,14 @@ def test_name_abbreviates_authors_and_title_with_minute_timestamp():
     prefix, timestamp = name.rsplit("-in-", maxsplit=1)
     assert prefix == "muller-et-al-2025-political-stance"
     assert len(timestamp) == len("2026-12-10--00-15")
+
+
+def test_single_option_fails_before_upload(monkeypatch):
+    api = Mock()
+    monkeypatch.setattr("social_jev.contribute.HfApi", api)
+    with pytest.raises(ValidationError, match="at least two options"):
+        Donation([ROW | {"messages": ROW["messages"][:-1]}], METADATA).submit()
+    api.assert_not_called()
 
 
 def test_invalid_message_order_fails_before_upload(monkeypatch):
