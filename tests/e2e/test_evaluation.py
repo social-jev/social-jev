@@ -3,12 +3,14 @@
 from types import SimpleNamespace
 
 import pytest
+import torch
 from datasets import Dataset
 
 from social_jev import Query, QueryResult, SocialJev
 from social_jev.evaluation import compute_calibration
-from social_jev.exceptions import InvalidRequestError
-from social_jev.metrics import accuracy, f1
+from social_jev.exceptions import ConfigurationError, InvalidRequestError
+from social_jev.metrics import accuracy, brier_loss
+from social_jev.training.loss import BrierLoss
 
 
 class EvaluationModel(SocialJev):
@@ -41,8 +43,8 @@ def test_shared_query_reports_named_metrics_and_order():
     model = EvaluationModel()
     query = Query(text="Relevant?", options=["Yes", "No"])
     data = iter([{"state": "0", "label": 0}, {"state": "0", "label": 1}])
-    result = model.evaluate(queries=query, data=data, metrics=[accuracy, f1])
-    assert result.scores == {"accuracy": 0.5, "f1": pytest.approx(2 / 3)}
+    result = model.evaluate(queries=query, data=data, metrics=[accuracy, brier_loss])
+    assert result.scores == {"accuracy": 0.5, "brier_loss": 1.0}
     assert result.labels == [[0], [1]]
     assert [[prediction.choice for prediction in row] for row in result.predictions] == [
         ["Yes"],
@@ -50,6 +52,41 @@ def test_shared_query_reports_named_metrics_and_order():
     ]
     assert len(model.calls) == 1
     assert [request.queries for request in model.calls[0]] == [[query], [query]]
+
+
+def test_default_scores_keep_accuracy_and_distribution_loss_separate():
+    query = Query(text="Relevant?", options=["Yes", "No"])
+    labels = [0, [1, 0], [0.0, 1.0], [0.8, 0.2]]
+    result = EvaluationModel().evaluate(
+        queries=query, data=[{"state": "0", "label": label} for label in labels]
+    )
+    assert result.scores == {"accuracy": pytest.approx(2 / 3), "brier_loss": pytest.approx(0.08)}
+    assert result.labels == [[label] for label in labels]
+
+
+def test_mixed_labels_select_defaults_per_query():
+    queries = [Query(text=text, options=["Yes", "No"]) for text in ["Budget?", "Audits?"]]
+    data = [{"state": "0", "label": [[1, 0], [0.8, 0.2]]}]
+    result = EvaluationModel().evaluate(queries=queries, data=data)
+    assert result.scores == {"accuracy": 1.0, "brier_loss": pytest.approx(0.08)}
+    assert result.labels == [data[0]["label"]]
+
+
+def test_brier_loss_matches_training_for_distributions_and_option_indices():
+    predictions = [[0.7, 0.3], [0.1, 0.9]]
+    targets = torch.tensor([[0.8, 0.2], [0.0, 1.0]])
+    logits = torch.tensor(predictions).log()
+    losses = BrierLoss()(logits, targets, torch.ones_like(targets, dtype=torch.bool))
+    assert brier_loss(predictions, [[0.8, 0.2], 1]) == pytest.approx(losses.mean().item())
+
+
+def test_selected_accuracy_rejects_distributions_before_inference():
+    model = EvaluationModel()
+    query = Query(text="Relevant?", options=["Yes", "No"])
+    data = [{"state": "0", "label": [0.8, 0.2], "metrics": ["correct"]}]
+    with pytest.raises(ConfigurationError, match="one-hot"):
+        model.evaluate(data=data, queries=query, metrics={"correct": accuracy})
+    assert model.calls == []
 
 
 def test_all_shared_queries_apply_to_all_rows_even_when_lengths_match():
@@ -83,14 +120,14 @@ def test_custom_huggingface_rows_select_metrics():
                 "query": "Relevant?",
                 "options": ["Yes", "No"],
                 "label": 0,
-                "metrics": ["correct", "positive_f1"],
+                "metrics": ["correct", "loss"],
             },
             {
                 "state": "0",
                 "query": "Uncivil?",
                 "options": ["Yes", "No"],
                 "label": 1,
-                "metrics": ["positive_f1"],
+                "metrics": ["loss"],
             },
             {
                 "state": "2",
@@ -102,9 +139,9 @@ def test_custom_huggingface_rows_select_metrics():
         ]
     )
     result = model.evaluate(
-        data=data, metrics={"correct": accuracy, "positive_f1": f1, "unused": accuracy}
+        data=data, metrics={"correct": accuracy, "loss": brier_loss, "unused": accuracy}
     )
-    assert result.scores == {"correct": 1.0, "positive_f1": pytest.approx(2 / 3)}
+    assert result.scores == {"correct": 1.0, "loss": 1.0}
     assert result.labels == [[0], [1], [1]]
     assert [[prediction.choice for prediction in row] for row in result.predictions] == [
         ["Yes"],
@@ -125,8 +162,8 @@ def test_custom_rows_without_metric_selections_use_every_metric():
         {"state": "0", "query": "Relevant?", "options": ["Yes", "No"], "label": 0},
         {"state": "1", "query": "Uncivil?", "options": ["Yes", "No"], "label": 0},
     ]
-    result = model.evaluate(data=rows, metrics={"correct": accuracy, "positive_f1": f1})
-    assert result.scores == {"correct": 0.5, "positive_f1": pytest.approx(2 / 3)}
+    result = model.evaluate(data=rows, metrics={"correct": accuracy, "loss": brier_loss})
+    assert result.scores == {"correct": 0.5, "loss": 1.0}
 
 
 def test_shared_queries_expand_metric_selections():

@@ -14,7 +14,6 @@ from ..data import Sample, SampleStep, packed_batches
 from ..evaluation import (
     OnlineEval,
     create_eval_requests,
-    get_named_metrics,
     score_evaluation,
 )
 from .logging import metadata_metrics
@@ -210,7 +209,7 @@ class Evaluation(Validation):
         self.requests, self.labels, self.selected_metrics = create_eval_requests(
             data,
             queries=evaluation.queries,
-            metric_names=get_named_metrics(evaluation.metrics),
+            metrics=evaluation.metrics,
         )
         self.predictions = []
 
