@@ -84,31 +84,28 @@ import json
 import os
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import torch
 from social_jev import SocialJev
 from social_jev.integrations.core import ComputeProvider, execute_decorated_user_function
-from social_jev.integrations import training
+from social_jev.training import TrainConfig
+from social_jev.training.trainer import Trainer
 
 
-class CaptureTrainer:
-    def __init__(self, **kwargs):
-        self.inputs = kwargs
-
-    def run(self, *, final_save_to):
-        rank = os.environ["RANK"]
-        (self.inputs["run_dir"] / f"rank-{rank}.json").write_text(json.dumps({
-            "rank": rank,
-            "world_size": os.environ["WORLD_SIZE"],
-            "samples": list(self.inputs["trainset"]()),
-            "model": self.inputs["model"],
-            "final_save_to": final_save_to,
-        }))
+def capture_training(self, *, final_save_to):
+    rank = os.environ["RANK"]
+    (self.run_dir / f"rank-{rank}.json").write_text(json.dumps({
+        "rank": rank,
+        "world_size": os.environ["WORLD_SIZE"],
+        "samples": list(self.trainset()),
+        "model": self.model,
+        "steps": self.config.steps,
+        "final_save_to": final_save_to,
+    }))
 
 
-# Each spawned rank imports this test module and gets the lightweight trainer.
-sys.modules["social_jev.training.trainer"] = SimpleNamespace(Trainer=CaptureTrainer)
+# each rank receives the real configuration and skips the gpu work
+Trainer.run = capture_training
 
 
 class LocalJob:
@@ -131,7 +128,7 @@ class LocalProvider(ComputeProvider):
 def workflow(directory):
     with (directory / "workflow.log").open("a") as output:
         output.write("before training\\n")
-    SocialJev.train(model="model", config=None, trainset=lambda: iter(["sample"]),
+    SocialJev.train(model="model", config=TrainConfig(steps=7), trainset=lambda: iter(["sample"]),
                     run_dir=directory, final_save_to="org/repo")
     with (directory / "workflow.log").open("a") as output:
         output.write("after training\\n")
@@ -157,6 +154,7 @@ if __name__ == "__main__":
                 "world_size": str(count),
                 "samples": ["sample"],
                 "model": "model",
+                "steps": 7,
                 "final_save_to": "org/repo",
             }
 
