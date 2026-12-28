@@ -4,7 +4,7 @@ from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 
 from social_jev import Processor
-from social_jev.model import SocialJevConfig, SocialJevModel
+from social_jev.model import SocialJevModel
 
 
 @pytest.fixture
@@ -51,7 +51,7 @@ def checkpoint_backbone(tmp_path):
 
 @pytest.fixture
 def checkpoint(tmp_path, checkpoint_backbone):
-    model = SocialJevModel(SocialJevConfig(backbone_config=checkpoint_backbone))
+    model = SocialJevModel(SocialJevModel.Config(backbone_config=checkpoint_backbone))
     with torch.no_grad():
         for index, parameter in enumerate(model.parameters()):
             values = torch.arange(parameter.numel(), dtype=torch.float32).reshape(parameter.shape)
@@ -67,6 +67,6 @@ def scoring_checkpoint(tmp_path, checkpoint_backbone):
     checkpoint_backbone.update(num_hidden_layers=2, num_key_value_heads=1)
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(97)
-        model = SocialJevModel(SocialJevConfig(backbone_config=checkpoint_backbone))
+        model = SocialJevModel(SocialJevModel.Config(backbone_config=checkpoint_backbone))
     model.save_pretrained(tmp_path)
     return tmp_path

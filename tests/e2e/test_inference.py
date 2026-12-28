@@ -5,7 +5,7 @@ from threading import Event
 import pytest
 import torch
 from pydantic import ValidationError
-from transformers import AutoTokenizer, PreTrainedTokenizerFast
+from transformers import AutoConfig, AutoTokenizer, PreTrainedTokenizerFast
 
 from social_jev import Processor, Query, Request, SocialJev
 from social_jev.data import FormatStep, Sample, SampleStep, TokenizedSample, packed_batches
@@ -57,6 +57,9 @@ def test_checkpoint_classifies_and_preserves_nested_order(checkpoint):
     assert saved_config["backbone_config"]["model_type"] == "qwen3"
     assert saved_config["backbone_config"]["hidden_size"] == 128
     assert "hidden_size" not in saved_config
+    assert "decision_head_config" not in saved_config
+    config = AutoConfig.from_pretrained(checkpoint)
+    assert config.decision_head_config.input_dim == saved_config["backbone_config"]["hidden_size"]
     assert [len(group) for group in actual] == [2, 1]
     for item, group in zip(items, actual, strict=True):
         single = model.query(item)
@@ -307,7 +310,7 @@ def test_invalid_transformers_batch_size_fails_before_loading(monkeypatch, batch
     def unexpected_load(*_args, **_kwargs):
         pytest.fail("Invalid settings should fail before checkpoint loading")
 
-    monkeypatch.setattr("social_jev.model.SocialJevConfig.from_pretrained", unexpected_load)
+    monkeypatch.setattr("social_jev.model.SocialJevModel.Config.from_pretrained", unexpected_load)
     with pytest.raises(ConfigurationError, match="batch_size"):
         SocialJev.from_pretrained("checkpoint", batch_size=batch_size)
 
