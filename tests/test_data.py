@@ -50,6 +50,11 @@ def test_sample_rejects_invalid_labels(label):
         Sample(sample(0).messages, labels=[label])
 
 
+def test_labeled_sample_rejects_a_single_option():
+    with pytest.raises(InvalidRequestError, match="at least two options"):
+        Sample(sample(0).messages[:-1], labels=[0])
+
+
 def test_sample_accepts_float32_rounding_without_normalizing():
     label = torch.tensor([0.8, 0.2], dtype=torch.float32).tolist()
     assert Sample(sample(0).messages, labels=[label]).labels == [label]

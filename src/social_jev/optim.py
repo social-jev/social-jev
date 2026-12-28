@@ -8,7 +8,7 @@ from importlib.util import find_spec
 
 from async_gepa import EvaluationBatch
 from async_gepa.strategies.scheduling import ContinuousRollouts
-from pydantic import ValidationInfo, field_validator
+from pydantic import BaseModel, ValidationInfo, field_validator
 
 from .data import validate_label
 from .metrics import brier_loss, default_metric
@@ -62,6 +62,9 @@ Evaluation feedback:
 
 class ReflectedQuery(Query):
     """A rewrite must preserve the original number of options."""
+
+    # use pydantic's constructor so the validator receives the original option count
+    __init__ = BaseModel.__init__
 
     @field_validator("options")
     @classmethod

@@ -103,6 +103,9 @@ class Sample:
             message = "Supply one label per query."
             raise InvalidRequestError(message)
         for label, count in zip(self.labels, counts, strict=True):
+            if count < 2:  # noqa: PLR2004 -- same minimum as Query.options
+                message = "Supply at least two options per query."
+                raise InvalidRequestError(message)
             validate_label(label, num_options=count)
 
     @classmethod

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, TypedDict
 
 import torch
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 if TYPE_CHECKING:
     from async_gepa import GEPAResult
@@ -60,14 +60,22 @@ class Query(BaseModel):
 
     text: str
     """Question defining the classification task."""
-    options: list[str] = Field(min_length=1)
+    options: list[str] = Field(min_length=2)
     """Distinct candidate answers in their supplied order."""
 
-    @model_validator(mode="after")
-    def validate_options(self):
+    def __init__(
+        self, text: str | None = None, options: list[str] | None = None, **data: object
+    ) -> None:
+        super().__init__(text=text, options=options, **data)
+
+    @field_validator("options")
+    @classmethod
+    def validate_options(cls, options: list[str]) -> list[str]:
         """Require distinct candidate options."""
-        assert len(self.options) == len(set(self.options))
-        return self
+        if len(options) != len(set(options)):
+            message = "Query options must be distinct."
+            raise ValueError(message)
+        return options
 
 
 class Request(BaseModel):

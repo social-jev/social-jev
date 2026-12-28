@@ -99,7 +99,7 @@ def validate_sample(sample: Sample | Mapping[str, object]) -> dict:
     if not re.fullmatch(r"state(?: query(?: option)+)+", roles):
         message = (
             "Please start each sample with a state, then add its queries "
-            "with at least one option per query."
+            "with at least two distinct options per query."
         )
         raise ValueError(message)
     sample = SAMPLE_VALIDATOR.validate_python(values)
