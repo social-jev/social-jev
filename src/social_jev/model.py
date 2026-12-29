@@ -356,49 +356,47 @@ async def collect_results(results: AsyncIterator[list[QueryResult]]) -> list[lis
 
 
 class SocialJev:
-    """A SocialJev model for classifying documents against candidate answers.
+    """A local model or remote client that answers questions about documents.
 
-    Use `from_pretrained()` to load a model, then `query()` to obtain the
-    selected answer and probabilities for each question. `evaluate()` measures
-    performance against labeled examples, and `optimize()` improves the
-    wording of a question and its candidate answers.
+    Load a checkpoint with from_pretrained() or connect to an existing
+    deployment with from_endpoint(). Both support query() and aquery().
+    Use evaluate() to score a dataset and optimize() to improve a question.
+    The train() method loads its own model.
 
-    Training is a separate operation: `SocialJev.train()` loads its own model,
-    saves the requested outputs, and releases its resources when finished.
+    Attributes:
+        processor: The local model's tokenizer and result decoder.
+        endpoint: The remote server's address, or None for a local model.
 
     Examples:
-        Load a model and classify a document:
+        Classify one document with a local checkpoint.
 
-        >>> from social_jev import Query, Request
+        >>> from social_jev import Query, Request, SocialJev
+        >>> topic = Query("Which policy area?", ["Transport", "Education"])
+        >>> request = Request(state="The bus network expanded.", queries=[topic])
         >>> model = SocialJev.from_pretrained(  # doctest: +SKIP
         ...     "social-jev/social-jev-0.6B-preview"
         ... )
-        >>> request = Request(
-        ...     state="The bus network expanded.",
-        ...     queries=[Query(
-        ...         text="Which policy area?",
-        ...         options=["Transport", "Education"],
-        ...     )],
-        ... )
-        >>> results = model.query(request)  # doctest: +SKIP
-        >>> answer = results[0][0].choice  # doctest: +SKIP
-        >>> model.stop()  # doctest: +SKIP
+        >>> try:  # doctest: +SKIP
+        ...     print(model.query(request)[0][0].choice)
+        ... finally:
+        ...     model.stop()
     """
 
     def __init__(self, processor: Processor | None, engine):
-        """A model assembled from its request processor and inference engine.
-
-        Args:
-            processor: Converts requests into model inputs and scores into answers.
-                None for a remote client, whose server does this work.
-            engine: Local inference engine or remote inference client.
-        """
+        """Attach a processor for local inference. Remote servers supply their own."""
         self.local_processor = processor
         self.engine = engine
 
     @property
     def processor(self) -> Processor:
-        """The local processor; remote clients process requests on the server."""
+        """The processor that converts local requests to prompts and scores to answers.
+
+        Raises:
+            AttributeError: The model is remote and processes requests on the server.
+
+        Examples:
+            >>> encoded = model.processor.encode(request)  # doctest: +SKIP
+        """
         if self.local_processor is None:
             message = "Remote clients process requests on the server."
             raise AttributeError(message)
@@ -417,44 +415,54 @@ class SocialJev:
         attention_backend="auto",
         **kwargs,
     ):
-        """Load a checkpoint and configure its inference backend.
+        """Load a SocialJev checkpoint for local inference.
+
+        Both Transformers and vLLM support query() and aquery(), with or without
+        streaming. Transformers runs one forward pass at a time. Use vLLM to
+        schedule many prompts concurrently.
 
         Args:
-            model: Hugging Face model repository or local checkpoint directory.
-            backend: Inference backend: "transformers" or "vllm". Defaults to
-                Transformers.
-            serve: Launch a managed vLLM HTTP server. Requires backend="vllm".
-                Otherwise, inference runs through the local backend.
-            splitting_strategy: vLLM defaults to "state", processing all queries
-                and options for each state together. With "option", each option
-                gets its own prompt. Transformers supports only "option".
-            attention_backend: With "auto" (default), vLLM uses the first available
-                backend in the order FA4, FA3, FlexAttention. Explicitly requesting
-                an unavailable backend raises an exception.
-            **kwargs: Arguments forwarded to the selected backend's model loader.
-                Transformers accepts options such as device_map and dtype.
-                vLLM accepts options such as tensor_parallel_size,
-                gpu_memory_utilization, and max_model_len.
+            model: A Hugging Face repository ID or a Path to a local checkpoint.
+            backend: Inference engine to use. Defaults to "transformers".
+                Choose "vllm" to use the optional vLLM backend.
+            serve: Start a local vLLM HTTP server. Requires backend="vllm".
+            splitting_strategy: With "state", one prompt contains the document
+                and all its questions and options. With "option", each option
+                gets its own prompt. vLLM defaults to "state". Transformers
+                supports only "option".
+            attention_backend: With vLLM, "auto" selects the first supported
+                backend among "fa4", "fa3" and "flex". Leave this at "auto"
+                for Transformers.
+            **kwargs: Backend-specific settings, such as batch_size for
+                Transformers or max_model_len for vLLM. For a checkpoint with a custom
+                head, review its code before passing trust_remote_code=True.
 
         Returns:
-            SocialJev: Loaded model with synchronous query support.
-                Both local and server-based vLLM also support asynchronous queries.
+            A model ready to classify documents.
+
+        Raises:
+            ConfigurationError: The requested backend and settings are incompatible.
+            DeploymentError: The managed vLLM server exits during startup.
 
         Examples:
-            Load with Transformers:
+            Load a model with Transformers and classify one document.
 
-            >>> model = SocialJev.from_pretrained(model)  # doctest: +SKIP
-
-            Load with local vLLM:
-
+            >>> from social_jev import Query, Request, SocialJev
+            >>> topic = Query("Which policy area?", ["Transport", "Education"])
+            >>> request = Request(state="The city added two bus routes.", queries=[topic])
             >>> model = SocialJev.from_pretrained(  # doctest: +SKIP
-            ...     model, backend="vllm", gpu_memory_utilization=0.6
+            ...     "social-jev/social-jev-0.6B-preview"
             ... )
+            >>> try:  # doctest: +SKIP
+            ...     print(model.query(request)[0][0].choice)
+            ... finally:
+            ...     model.stop()
 
-            Launch a vLLM server using two GPUs:
+            Start a local vLLM server on two GPUs.
 
             >>> model = SocialJev.from_pretrained(  # doctest: +SKIP
-            ...     model, backend="vllm", serve=True, tensor_parallel_size=2
+            ...     "social-jev/social-jev-0.6B-preview",
+            ...     backend="vllm", serve=True, tensor_parallel_size=2,
             ... )
         """
         backend = "transformers" if backend is None else backend
@@ -526,21 +534,30 @@ class SocialJev:
 
     @classmethod
     def from_endpoint(cls, endpoint: str, *, token: str | None = None):
-        """Create a client for an already running inference endpoint.
+        """Connect to an existing SocialJev deployment.
 
-        Requests are encoded and evaluated on the server. Evaluation and
-        optimization use this client through the same query methods as local
-        models. Exiting this process leaves the deployment running; stop()
-        explicitly requests shutdown for every client. Cached authentication tokens
-        are retained because acknowledgement does not confirm compute termination.
+        The server tokenizes requests and scores options. Exiting the client
+        leaves the deployment running. Calling stop() requests shutdown for
+        everyone using the endpoint.
 
         Args:
             endpoint: HTTPS address returned by a provider's endpoint decorator.
-            token: Endpoint authentication token. If omitted, use this endpoint's token
-                from ~/.social-jev/endpoints/ on the current machine.
+            token: Authentication token. Defaults to the token cached for this
+                address in ~/.social-jev/endpoints/ on the current machine.
 
         Returns:
-            SocialJev: Client supporting query(), aquery(), evaluate(), and optimize().
+            A client with the same query, evaluation and optimization methods
+            as a local model.
+
+        Raises:
+            ConfigurationError: The URL is not HTTPS or no token is available.
+
+        Examples:
+            Connect from the machine that started the deployment.
+
+            >>> from social_jev import SocialJev
+            >>> model = SocialJev.from_endpoint(endpoint)  # doctest: +SKIP
+            >>> results = model.query(requests)  # doctest: +SKIP
         """
         from .integrations.core import RemoteInferenceClient  # noqa: PLC0415
         from .integrations.utils import load_authentication_token  # noqa: PLC0415
@@ -554,11 +571,28 @@ class SocialJev:
 
     @property
     def endpoint(self) -> str | None:
-        """The remote server's HTTPS address, or None for a local model."""
+        """The HTTPS address of a remote model, or None for a locally loaded model.
+
+        Examples:
+            >>> print(model.endpoint)  # doctest: +SKIP
+        """
         return getattr(self.engine, "endpoint", None)
 
     def stop(self):
-        """Release a local model, or request remote deployment shutdown for all clients."""
+        """Release the local model or request shutdown of a remote deployment.
+
+        For a remote model, this affects everyone using the endpoint. A successful
+        request means the server accepted it. The provider may still be shutting
+        down the instance.
+
+        Examples:
+            Given a local model and a request, release the model even if the query fails.
+
+            >>> try:  # doctest: +SKIP
+            ...     results = model.query(request)
+            ... finally:
+            ...     model.stop()
+        """
         self.engine.stop()
 
     # --- Synchronous and asynchronous queries --------------------------------
@@ -574,7 +608,34 @@ class SocialJev:
     ) -> Iterator[list[QueryResult]]: ...
 
     def query(self, requests, *, streaming=False):
-        """Return all predictions or yield one result per request in input order."""
+        """Classify one or more documents and return the answers in input order.
+
+        Args:
+            requests: One request or an iterable of requests. Each request pairs
+                a document with the questions to ask about it.
+            streaming: If True, yield one document's answers at a time in input
+                order, without waiting for the entire dataset.
+
+        Returns:
+            A list of lists of QueryResult objects, even for a single request.
+            For example, results[0][1] answers the second question about the
+            first document. With streaming=True, the return value is an iterator
+            over the inner lists.
+
+        Raises:
+            InvalidRequestError: A tokenized prompt exceeds the model's context
+                limit. When streaming, this can happen during iteration.
+
+        Examples:
+            Ask two questions about one document using a loaded model.
+
+            >>> from social_jev import Query, Request
+            >>> topic = Query("Which policy area?", ["Transport", "Education"])
+            >>> change = Query("Did services expand?", ["Yes", "No"])
+            >>> request = Request(state="Two bus routes opened.", queries=[topic, change])
+            >>> results = model.query(request)  # doctest: +SKIP
+            >>> print(results[0][1].choice)  # doctest: +SKIP
+        """
         if isinstance(requests, Request):
             requests = [requests]
         if self.local_processor is None:
@@ -597,7 +658,30 @@ class SocialJev:
     ) -> AsyncIterator[list[QueryResult]]: ...
 
     def aquery(self, requests, *, streaming=False):
-        """An async iterator yields ordered predictions. Awaiting returns the full list."""
+        """Classify documents asynchronously and preserve request order.
+
+        Args:
+            requests: One request or an iterable of requests.
+            streaming: If True, return an async iterator over completed documents.
+
+        Returns:
+            A coroutine that resolves to the same nested lists as query(). With
+            streaming=True, use async for directly on the returned iterator.
+
+        Raises:
+            InvalidRequestError: A tokenized prompt exceeds the model's context limit.
+
+        Examples:
+            With a loaded model, use await for all answers or async for to read
+            one document at a time.
+
+            >>> from social_jev import Query, Request
+            >>> topic = Query("Which policy area?", ["Transport", "Education"])
+            >>> requests = [Request(state="Two bus routes opened.", queries=[topic])]
+            >>> results = await model.aquery(requests)  # doctest: +SKIP
+            >>> async for answers in model.aquery(requests, streaming=True):  # doctest: +SKIP
+            ...     print(answers[0].choice)
+        """
         if isinstance(requests, Request):
             requests = [requests]
         if self.local_processor is None:

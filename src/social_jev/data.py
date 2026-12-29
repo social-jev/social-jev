@@ -773,15 +773,25 @@ def packed_batches(
 
 
 class Processor:
-    """Expose synchronous preparation and result decoding.
+    """The link between a model's tokenizer, its inference engine and its answers.
+
+    Use model.processor to reuse the settings of a locally loaded model.
+    Each call to encode() creates an independent stream of prompt batches.
 
     Args:
-        tokenizer: Checkpoint tokenizer with its trained chat template.
+        tokenizer: Checkpoint tokenizer with the SocialJev chat template.
+        splitting_strategy: Use "option" for one prompt per answer option or
+            "state" for one prompt per document.
+        max_model_len: Maximum tokens per prompt after splitting. If omitted,
+            the processor does not enforce a length limit.
+        inference_config: Batch sizes and token limits for preparing prompts.
 
     Examples:
-        >>> processor = Processor(tokenizer)  # doctest: +SKIP
-        >>> list(processor.decode([], processor.encode([])))  # doctest: +SKIP
-        []
+        Inspect the first batch for a request without running the model.
+
+        >>> encoded = model.processor.encode(request)  # doctest: +SKIP
+        >>> batch = encoded.inputs.next()  # doctest: +SKIP
+        >>> print(batch.num_tokens)  # doctest: +SKIP
     """
 
     def __init__(
@@ -792,7 +802,7 @@ class Processor:
         max_model_len: int | None = None,
         inference_config: InferenceEngine.Config | None = None,
     ):
-        """Store immutable preparation settings; each encode builds its own chain."""
+        """Store the tokenizer and batching settings shared by calls to encode()."""
         self.tokenizer = tokenizer
         self.splitting_strategy = splitting_strategy
         self.max_model_len = max_model_len
@@ -802,11 +812,40 @@ class Processor:
 
     @staticmethod
     def template() -> str:
-        """Read the bundled linear-head template used when exporting checkpoints."""
+        """Read the chat template bundled with SocialJev.
+
+        Returns:
+            The Jinja template used to format documents, questions and options.
+
+        Examples:
+            >>> from social_jev import Processor
+            >>> print("messages" in Processor.template())
+            True
+        """
         return files("social_jev").joinpath("templates/messages.jinja").read_text()
 
     def encode(self, requests: Request | Iterable[Request]) -> EncodedRequests:
-        """Prepare a single-use iterator over unpadded candidate sequences."""
+        """Prepare a stream of tokenized prompts for the inference engine.
+
+        Args:
+            requests: One request or an iterable in the order to be scored.
+
+        Returns:
+            EncodedRequests with a single-use inputs stream. Call inputs.next()
+            to read a batch or receive None at the end. Pass the same object
+            to decode() or adecode() to recover the question order.
+
+        Raises:
+            InvalidRequestError: A prompt exceeds max_model_len when the stream
+                is consumed.
+
+        Examples:
+            >>> from social_jev import Query, Request
+            >>> topic = Query("Which policy area?", ["Transport", "Education"])
+            >>> request = Request(state="The bus network expanded.", queries=[topic])
+            >>> encoded = model.processor.encode(request)  # doctest: +SKIP
+            >>> batch = encoded.inputs.next()  # doctest: +SKIP
+        """
         if isinstance(requests, Request):
             requests = [requests]
         pending_requests: deque[Request] = deque()
@@ -838,7 +877,29 @@ class Processor:
 
     @staticmethod
     def decode(scores: Iterable[float], encoded: EncodedRequests) -> Iterator[list[QueryResult]]:
-        """Yield results for each request as its scores become available."""
+        """Convert option scores into answers in request order.
+
+        Args:
+            scores: Raw scores in document, question and option order.
+            encoded: The object returned by encode() for these scores.
+
+        Yields:
+            One list of answers per document. Probabilities are normalized
+            separately for each question.
+
+        Raises:
+            InferenceError: The number of scores differs from the number of options.
+
+        Examples:
+            Decode two scores for a single question with two options.
+
+            >>> from social_jev import Query, Request
+            >>> topic = Query("Which policy area?", ["Transport", "Education"])
+            >>> request = Request(state="The bus network expanded.", queries=[topic])
+            >>> encoded = model.processor.encode(request)  # doctest: +SKIP
+            >>> answers = next(model.processor.decode([2.0, 0.0], encoded))  # doctest: +SKIP
+            >>> print(answers[0].choice)  # doctest: +SKIP
+        """
         try:
             yield from encoded.results(scores)
         finally:
@@ -848,7 +909,26 @@ class Processor:
     async def adecode(
         self, score_batches: AsyncGenerator[list[float]], encoded: EncodedRequests
     ) -> AsyncGenerator[list[QueryResult]]:
-        """A request can span several score batches under option splitting."""
+        """Collect asynchronous score batches until each document has all its answers.
+
+        Args:
+            score_batches: Async generator of raw scores in request order. A
+                question's scores can span several batches.
+            encoded: The object returned by encode() for these scores.
+
+        Yields:
+            One list of answers per document, in request order.
+
+        Raises:
+            InferenceError: The stream ends with missing or extra scores.
+
+        Examples:
+            Read the first answer for each document from an async score stream.
+
+            >>> processor = model.processor  # doctest: +SKIP
+            >>> async for answers in processor.adecode(score_batches, encoded):  # doctest: +SKIP
+            ...     print(answers[0].choice)
+        """
         remaining_scores: deque[float] = deque()
         requests = (
             deque(encoded.requests) if isinstance(encoded.requests, list) else encoded.requests
