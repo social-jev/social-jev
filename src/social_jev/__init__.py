@@ -1,5 +1,5 @@
 from .data import Processor
-from .model import SocialJev
+from .model import SocialJev, SocialJevSpec
 from .types import EvaluationResult, OptimizationResult, Query, QueryResult, Request
 
 __all__ = [
@@ -10,4 +10,5 @@ __all__ = [
     "QueryResult",
     "Request",
     "SocialJev",
+    "SocialJevSpec",
 ]

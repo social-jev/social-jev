@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import inspect
 import os
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
+from textwrap import dedent
 from typing import TYPE_CHECKING, ClassVar, Literal, cast, overload
 
 import torch
@@ -75,17 +77,96 @@ def load_dcp_weights(source: Path, names: Iterable[str]) -> dict[str, torch.Tens
 
 
 class DecisionHead(nn.Module):
-    """Score each candidate with a single linear layer.
+    """The default linear classifier that assigns one score to each option.
 
     Args:
         config: Dimensions of the hidden states to score.
     """
 
     @dataclass(frozen=True, kw_only=True)
+    class Definition:
+        """The class name and source code of a custom decision head."""
+
+        class_name: str
+        source: str
+
+        @classmethod
+        def from_class(cls, head_class: type[nn.Module]) -> DecisionHead.Definition:
+            """Read the source code of a custom decision head."""
+            if not isinstance(head_class, type) or not issubclass(head_class, nn.Module):
+                message = "Pass a torch.nn.Module class as decision_head."
+                raise ConfigurationError(message)
+            try:
+                source = inspect.getsource(head_class)
+            except (OSError, TypeError) as error:
+                message = "Define the decision head in a Python file so its source can be saved."
+                raise ConfigurationError(message) from error
+            return cls(class_name=head_class.__name__, source=dedent(source))
+
+        def load_class(self) -> type[nn.Module]:
+            """Recreate the head class by executing its saved Python source."""
+            namespace: dict = {
+                "__name__": "social_jev_decision_head",
+                "torch": torch,
+                "nn": nn,
+                "F": nn.functional,
+            }
+            exec(self.source, namespace)  # noqa: S102 -- caller supplied the class or trusted the checkpoint.
+            return namespace[self.class_name]
+
+    @dataclass(frozen=True, kw_only=True)
     class Config:
-        """The decision head reads one vector of width `input_dim` per candidate."""
+        """The backbone output width and optional custom head definition."""
 
         input_dim: int
+        definition: DecisionHead.Definition | None = None
+
+        def load_saved_class(self, *, trust_remote_code: bool) -> type[nn.Module] | None:
+            """Load a custom head from a trusted checkpoint, or return None for the linear head."""
+            if self.definition is None:
+                return None
+            if trust_remote_code is not True:
+                message = "Review the decision head and set trust_remote_code=True to load it."
+                raise ConfigurationError(message)
+            return self.definition.load_class()
+
+    @classmethod
+    def from_config(
+        cls,
+        config: DecisionHead.Config,
+        *,
+        head_class: type[nn.Module] | None = None,
+    ) -> nn.Module:
+        """Create the default linear head or the custom head specified by the model."""
+        if config.definition is None:
+            return cls(config)
+        if head_class is None:
+            message = "Use from_pretrained() to load the custom decision head from this checkpoint."
+            raise ConfigurationError(message)
+        head = head_class(config.input_dim)
+        cls.validate(head, config.input_dim)
+        return head
+
+    @staticmethod
+    @torch.no_grad()
+    def validate(head: nn.Module, input_dim: int) -> None:
+        """Check that the head returns one score per option and saves all its buffers."""
+        if dict(head.named_buffers()).keys() - head.state_dict().keys():
+            message = "Register all decision head buffers with persistent=True."
+            raise ConfigurationError(message)
+        reference = next(head.parameters(), torch.empty(0))
+        training = head.training
+        head.eval()
+        for count in (1, 2):
+            scores = head(reference.new_zeros((count, input_dim)))
+            if (
+                not isinstance(scores, torch.Tensor)
+                or not scores.is_floating_point()
+                or scores.shape != (count,)
+            ):
+                message = "The decision head must return a floating tensor of shape (num_options,)."
+                raise ConfigurationError(message)
+        head.train(training)
 
     def __init__(self, config: DecisionHead.Config):
         super().__init__()
@@ -98,11 +179,30 @@ class DecisionHead(nn.Module):
         return self.network(hidden_states).squeeze(-1)
 
 
+class SocialJevSpec:
+    """The model architecture to use for training.
+
+    Args:
+        backbone: Hugging Face model ID or local checkpoint directory.
+        decision_head: A PyTorch module class that scores each option. Its constructor
+            takes the backbone's hidden size. Each row must produce one score independent
+            of the other rows in the batch. Omit it to keep the checkpoint's head.
+            The saved class must be self-contained and can use torch, nn and F.
+    """
+
+    def __init__(self, backbone: str | Path, decision_head: type[nn.Module] | None = None):
+        self.backbone = backbone
+        self.decision_head = (
+            DecisionHead.Definition.from_class(decision_head) if decision_head is not None else None
+        )
+
+
 class SocialJevModel(PreTrainedModel):
-    """Load the backbone and scalar-head weights from a SocialJev checkpoint.
+    """A Qwen3 backbone and a decision head that scores each option.
 
     Args:
         config: Backbone and decision head settings for this checkpoint.
+        decision_head_class: The custom class supplied for training or loaded from the checkpoint.
 
     Examples:
         >>> model = SocialJevModel.from_pretrained(model)  # doctest: +SKIP
@@ -141,8 +241,25 @@ class SocialJevModel(PreTrainedModel):
 
         @property
         def decision_head_config(self) -> DecisionHead.Config:
-            """Match the head to the backbone without storing the width twice."""
-            return DecisionHead.Config(input_dim=self.backbone_config.hidden_size)
+            saved_head = getattr(self, "decision_head", None)
+            if saved_head is None or saved_head["type"] == "linear":
+                definition = None
+            elif saved_head["type"] == "custom":
+                definition = DecisionHead.Definition(
+                    class_name=saved_head["class_name"], source=saved_head["source"]
+                )
+            else:
+                message = f"Unknown decision head type: {saved_head['type']}."
+                raise ConfigurationError(message)
+            return DecisionHead.Config(
+                input_dim=self.backbone_config.hidden_size, definition=definition
+            )
+
+        def replace_decision_head(self, definition: DecisionHead.Definition) -> None:
+            """Use the supplied class in place of the checkpoint's decision head."""
+            self.decision_head = {"type": "custom", **asdict(definition)}
+            # preview checkpoints point AutoModel to a model that only supports a linear head
+            self.__dict__.pop("auto_map", None)
 
     config_class = Config
     """Configuration class for scalar-head checkpoints."""
@@ -151,35 +268,51 @@ class SocialJevModel(PreTrainedModel):
     _supports_sdpa = True
     """Enable the backbone's scaled dot-product attention implementation."""
 
-    def __init__(self, config: SocialJevModel.Config):
+    def __init__(
+        self,
+        config: SocialJevModel.Config,
+        *,
+        decision_head_class: type[nn.Module] | None = None,
+    ):
         super().__init__(config)
         self.tokenizer: PreTrainedTokenizerBase | None = None
         self.backbone = Backbone(config.backbone_config)
-        self.decision_head = DecisionHead(config.decision_head_config)
+        self.decision_head = DecisionHead.from_config(
+            config.decision_head_config,
+            head_class=decision_head_class,
+        )
         self.post_init()
 
     @classmethod
     def from_pretrained(cls, model: str | Path, **kwargs):
-        """Load an HF repository or a local HF/DCP checkpoint."""
+        """Load a model from the Hugging Face Hub or a local checkpoint."""
         source = model.expanduser().resolve() if isinstance(model, Path) else model
+        hub_kwargs = {
+            key: kwargs[key]
+            for key in ("revision", "token", "cache_dir", "local_files_only", "subfolder")
+            if key in kwargs
+        }
+        config = kwargs.pop("config", None)
+        if config is None:
+            config = cls.config_class.from_pretrained(source, **hub_kwargs)
+        head_class = config.decision_head_config.load_saved_class(
+            trust_remote_code=kwargs.pop("trust_remote_code", False)
+        )
+        weights_path = source
         if is_dcp_checkpoint(source):
             assert isinstance(source, Path)
-            config = SocialJevModel.Config.from_pretrained(source)
-            # obtain parameter names without allocating model weights
+            # distributed checkpoints also contain optimizer state, so request only model tensors
             with torch.device("meta"):
-                structure = cls(config)
-            names = tuple(structure.state_dict())
-            del structure
+                model_without_weights = cls(config, decision_head_class=head_class)
+            weight_names = tuple(model_without_weights.state_dict())
+            del model_without_weights
+            kwargs["state_dict"] = load_dcp_weights(source, weight_names)
             kwargs.setdefault("dtype", "auto")
-            model = super().from_pretrained(
-                None,
-                config=config,
-                state_dict=load_dcp_weights(source, names),
-                **kwargs,
-            )
-        else:
-            model = super().from_pretrained(source, **kwargs)
-        model.tokenizer = AutoTokenizer.from_pretrained(source)
+            weights_path = None
+        model = super().from_pretrained(
+            weights_path, config=config, decision_head_class=head_class, **kwargs
+        )
+        model.tokenizer = AutoTokenizer.from_pretrained(source, **hub_kwargs)
         return model
 
     def save_pretrained(self, save_directory, **kwargs):
