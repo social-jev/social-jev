@@ -2,8 +2,8 @@
 
 from pathlib import Path
 
-from social_jev import SocialJev
-from social_jev.training import Sample, TrainConfig
+from social_jev import Sample, SocialJev
+from social_jev.training import TrainConfig
 from social_jev.training.lr_schedule import WarmupStableDecay
 
 

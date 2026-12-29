@@ -13,14 +13,15 @@ from torchtitan.tools.logging import logger
 
 
 class FileFormatter(logging.Formatter):
-    """Remove terminal colour codes from file output."""
+    """A plain-text formatter for the training log."""
 
     def format(self, record: logging.LogRecord) -> str:
+        """Strip terminal colors before writing a log record to disk."""
         return re.sub(r"\x1b\[[0-9;]*m", "", super().format(record))
 
 
 class Logger(BaseLogger):
-    """Save run messages and structured metrics in the run directory."""
+    """The training logger that saves messages in run.log and measurements in metrics.jsonl."""
 
     def __init__(self, directory: Path, metrics_logger: BaseLogger):
         directory.mkdir(parents=True, exist_ok=True)

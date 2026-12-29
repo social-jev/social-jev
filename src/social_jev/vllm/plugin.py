@@ -25,12 +25,13 @@ class StatePoolingParams(list):
     task = "embed"
 
     def verify(self, model_config):
+        """Validate every prompt in the HTTP request against the loaded model."""
         for params in self:
             params.verify(model_config)
 
 
 class StateSplitIOProcessor(IOProcessor):
-    """Translate each HTTP state into the same inputs used by local inference."""
+    """The vLLM plugin that reconstructs document prompts received over HTTP."""
 
     def __init__(self, vllm_config, renderer):
         super().__init__(vllm_config, renderer)
@@ -44,9 +45,11 @@ class StateSplitIOProcessor(IOProcessor):
 
     @override
     def parse_data(self, data):
+        """Rebuild each tokenized document in request order."""
         return [self.parse_state(state) for state in data]
 
     def parse_state(self, data):
+        """Check the token count, message roles and boundaries of one document."""
         sample = TokenizedSample.from_dict(data, max_model_len=self.max_model_len)
         ids, ends, roles = sample.ids, sample.message_boundaries, sample.roles
         if (
@@ -63,6 +66,7 @@ class StateSplitIOProcessor(IOProcessor):
 
     @override
     def pre_process(self, prompt, request_id=None, **kwargs):
+        """Return token IDs and keep the corresponding layouts local to this request."""
         samples = prompt
         self.pending.set(
             StatePoolingParams(state_pooling_params(sample, self.backend) for sample in samples)
@@ -71,19 +75,21 @@ class StateSplitIOProcessor(IOProcessor):
 
     @override
     def merge_pooling_params(self, params=None):
+        """Retrieve the layouts saved for this request and clear the pending reference."""
         pooling_params = self.pending.get()
         self.pending.set(None)
         return pooling_params
 
     @override
     def post_process(self, model_output, request_id=None, **kwargs):
+        """Flatten scores into document, question and option order for the HTTP response."""
         return [
             score for result in model_output for score in result.outputs.data.reshape(-1).tolist()
         ]
 
 
 def register():
-    """Make the fixed SocialJev architecture available to vLLM."""
+    """Register the SocialJev pooling model and attention backend with vLLM."""
     from vllm import (  # noqa: PLC0415
         ModelRegistry,
     )

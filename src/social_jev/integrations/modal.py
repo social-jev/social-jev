@@ -35,14 +35,20 @@ class Modal(ComputeProvider):
             SocialJev and its workload dependencies are installed automatically.
             Include any project packages imported by the decorated function.
         **kwargs: Modal function options, including gpu, image, secrets, volumes,
-            and timeout. The default GPU setting is "H100!"; use "H100:2" for two GPUs.
+            and timeout. The default GPU setting is "H100!". Use "H100:2" for two GPUs.
 
     Examples:
-        >>> @Modal()  # doctest: +SKIP
-        ... def main(model, requests):
-        ...     model = SocialJev.from_pretrained(model)
+        Run a batch of requests in a single remote job.
+
+        >>> from social_jev import SocialJev
+        >>> from social_jev.integrations import Modal
+        >>> @Modal(gpu="H100!")
+        ... def classify(requests):
+        ...     model = SocialJev.from_pretrained(
+        ...         "social-jev/social-jev-0.6B-preview", backend="vllm"
+        ...     )
         ...     return model.query(requests)
-        >>> results = main(model, requests)  # doctest: +SKIP
+        >>> results = classify(requests)  # doctest: +SKIP
     """
 
     def __init__(self, *, requirements: list[str] | None = None, **kwargs: Any):
@@ -124,7 +130,7 @@ class Modal(ComputeProvider):
 
 
 class ModalJob:
-    """Modal's native function result and the local log-streaming session."""
+    """A detached Modal function call with its local log stream."""
 
     def __init__(self, app, call, session: ExitStack):
         self.app = app
@@ -132,6 +138,7 @@ class ModalJob:
         self.session = session
 
     def print_connection_info(self) -> None:
+        """Print the call ID, dashboard URL and command for following the app logs."""
         print_job_connection_info(
             job_id=self.call.object_id,
             watch_command=f"uv run modal app logs {self.app.app_id} --follow",
@@ -139,6 +146,7 @@ class ModalJob:
         )
 
     def result(self) -> bytes:
+        """Wait for the return value and close the local streaming session."""
         try:
             result = self.call.get()
         finally:

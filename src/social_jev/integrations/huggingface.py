@@ -40,7 +40,7 @@ class HuggingFaceJobs(ComputeProvider):
     Use @HuggingFaceJobs(...).endpoint() on a function returning a SocialJev
     model to deploy an HTTPS inference server instead. It remains available
     until model.stop() or the configured job timeout. Inference requests use
-    the server directly; their results are not saved to the argument bucket.
+    the server directly. Their results are not saved to the argument bucket.
 
     Prerequisites:
         - Install `social-jev[compute]` with `uv pip install`.
@@ -56,12 +56,21 @@ class HuggingFaceJobs(ComputeProvider):
             The default flavor is "h200". The submission credential is supplied
             remotely as HF_TOKEN unless secrets already specifies HF_TOKEN.
 
+    Raises:
+        ConfigurationError: The jobs-artifacts bucket is public.
+
     Examples:
-        >>> @HuggingFaceJobs(flavor="h200", timeout="1h")  # doctest: +SKIP
-        ... def main(model, requests):
-        ...     model = SocialJev.from_pretrained(model, backend="vllm")
+        Run a batch of requests in a single remote job.
+
+        >>> from social_jev import SocialJev
+        >>> from social_jev.integrations import HuggingFaceJobs
+        >>> @HuggingFaceJobs(flavor="h200", timeout="1h")
+        ... def classify(requests):
+        ...     model = SocialJev.from_pretrained(
+        ...         "social-jev/social-jev-0.6B-preview", backend="vllm"
+        ...     )
         ...     return model.query(requests)
-        >>> results = main(model, requests)  # doctest: +SKIP
+        >>> results = classify(requests)  # doctest: +SKIP
     """
 
     def __init__(self, *, requirements: list[str] | None = None, **kwargs: Any):
@@ -194,7 +203,7 @@ def serve_hub_endpoint(job_directory: str, bucket: str, folder: str) -> None:
 
 
 class HuggingFaceJob:
-    """Job observation and return-value retrieval through the Hub bucket."""
+    """A Hugging Face job with logs and a private bucket for its return value."""
 
     def __init__(self, api, job, bucket: str, folder: str):
         self.api = api
@@ -203,6 +212,7 @@ class HuggingFaceJob:
         self.folder = folder
 
     def print_connection_info(self) -> None:
+        """Print the job ID and the command for following the logs."""
         print_job_connection_info(
             job_id=f"{self.job.owner.name}/{self.job.id}",
             watch_command=(
@@ -212,6 +222,7 @@ class HuggingFaceJob:
         print(f"Result: hf://buckets/{self.bucket}/{self.folder}/result.pkl", flush=True)
 
     def result(self) -> bytes:
+        """Read the result from the private bucket and delete it after a successful transfer."""
         from huggingface_hub import HfFileSystem  # noqa: PLC0415
 
         job_id, namespace = self.job.id, self.job.owner.name

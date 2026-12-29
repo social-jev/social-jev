@@ -21,11 +21,52 @@ if TYPE_CHECKING:
 
 
 class Trainer:
-    """Load a checkpoint, train on labeled samples, and save the resulting model."""
+    """A training run with its starting checkpoint, datasets and output directory."""
 
     @dataclass(kw_only=True, frozen=True)
     class Config:
-        """Set the update count, batch sizes, learning rates, and evaluation intervals."""
+        """The settings for a SocialJev training run.
+
+        By default, only the decision head is trained. Set backbone_lr to
+        fine-tune the backbone as well.
+
+        Args:
+            steps: Total optimizer updates, including any restored from a checkpoint.
+            seq_len: Maximum number of tokens in a packed sequence.
+            local_batch_size: Packed sequences per device per forward pass.
+            global_batch_size: Packed sequences per optimizer update across all
+                devices. Leave at -1 for TorchTitan's default.
+            data_parallel_replicate_degree: Number of model replicas. Defaults
+                to the number of processes divided by the shard count.
+            data_parallel_shard_degree: Processes sharing each sharded replica.
+            dtype: Precision for training and validation.
+            head_lr: Base learning rate for the decision head.
+            backbone_lr: Base learning rate for the backbone, or None to freeze it.
+            weight_decay: AdamW weight decay.
+            betas: AdamW decay rates for the first and second moments.
+            eps: Constant added to the AdamW denominator.
+            clip_grad_norm: Maximum gradient norm before an update.
+            log_steps: Updates between training logs.
+            val_steps: Updates between validation passes. None runs only at
+                the beginning and end when a validation set is supplied.
+            eval_steps: Same interval for the benchmarks supplied in evals.
+            checkpoint_steps: Updates between resumable checkpoints. Defaults
+                to the full run length.
+            shuffle_buffer_size: Samples available to draw from when shuffling.
+            loss_fn: Loss per question. Defaults to FocalLoss().
+            lr_schedule: Function of the zero-based update and total updates.
+                Its return value multiplies both base learning rates.
+
+        Raises:
+            ValueError: A sequence length, local batch size or update interval
+                is zero or negative.
+
+        Examples:
+            >>> from social_jev.training import TrainConfig
+            >>> config = TrainConfig(steps=100, head_lr=1e-3, backbone_lr=1e-5)
+            >>> config.steps
+            100
+        """
 
         steps: int
         seq_len: int = 4096

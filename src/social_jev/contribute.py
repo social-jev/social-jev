@@ -59,6 +59,7 @@ type NonEmptyString = Annotated[str, StringConstraints(strip_whitespace=True, mi
 
 
 def validate_language(code: str) -> str:
+    """Check that the dataset language has a two-letter ISO 639-1 code."""
     if code not in LANGUAGE_CODES:
         message = (
             f"We couldn't recognise the language code {code!r}. "
@@ -120,24 +121,30 @@ def validate_sample(sample: Sample | Mapping[str, object]) -> dict:
 
 @dataclass
 class Donation:
-    """Labelled data contributed to SocialJev for review.
+    """A labeled dataset and its provenance, ready for review by SocialJev.
+
+    Constructing a donation keeps the data local. Calling submit() makes
+    the data and metadata public on the Hugging Face Hub.
 
     Args:
-        data: Samples or dictionaries containing training messages and labels.
-            Accepts lists, generators, Hugging Face Datasets and streaming datasets.
-            Each query needs one label: an option index or a probability list.
+        data: Iterable of samples or mappings with messages and labels.
             Use the same label representation throughout the dataset.
+            Lists, generators and Hugging Face datasets are supported.
         metadata: Description, citation and licensing information.
 
-    Call submit() to upload the contribution as a public dataset pull request.
+    Examples:
+        Combine labeled training samples with a Donation.Metadata instance.
+
+        >>> from social_jev.contribute import Donation
+        >>> donation = Donation(data=samples, metadata=metadata)  # doctest: +SKIP
     """
 
     class Metadata(BaseModel):
-        """Description and provenance of a donated dataset.
+        """The public description, source and license of a donated dataset.
 
         Args:
-            citation: Authors, year and title. Separate authors with semicolons;
-                use ``Surname, Given names`` or surnames alone. Details after the
+            citation: Authors, year and title. Separate authors with semicolons.
+                Use ``Surname, Given names`` or surnames alone. Details after the
                 title are optional and start with a comma.
             dataset_description: What the data contains, its origin and scope.
                 At least 100 characters and 20 words.
@@ -147,6 +154,26 @@ class Donation:
             licenses: License identifiers applying to the donated data.
             email: Optional contact email, published with your submission.
             metadata: Additional JSON-compatible information about the dataset.
+
+        Raises:
+            pydantic.ValidationError: The citation, descriptions, languages or
+                licenses do not meet the submission requirements.
+
+        Examples:
+            >>> from social_jev.contribute import Donation
+            >>> metadata = Donation.Metadata(
+            ...     citation="Lee, Sam 2026 City services",
+            ...     dataset_description=(
+            ...         "The dataset contains short fictional council notices about changes "
+            ...         "to public transport and education in three cities over one year."
+            ...     ),
+            ...     tasks_description=(
+            ...         "Each question asks which policy area a notice covers. The label "
+            ...         "is the index of the option selected by the annotator."
+            ...     ),
+            ...     languages=["en"],
+            ...     licenses=["CC-BY-4.0"],
+            ... )
         """
 
         model_config = ConfigDict(extra="forbid")
@@ -162,6 +189,7 @@ class Donation:
         @field_validator("dataset_description", "tasks_description")
         @classmethod
         def validate_description(cls, value: str) -> str:
+            """Trim the description and enforce both the word and character minimums."""
             value = value.strip()
             if (
                 len(value) < MIN_DESCRIPTION_CHARACTERS
@@ -192,6 +220,11 @@ class Donation:
             ValueError: A sample is invalid, the dataset is empty, or a contribution
                 with the same citation-based name already exists.
             huggingface_hub.errors.HfHubHTTPError: Authentication or upload fails.
+
+        Examples:
+            Publish a prepared donation and print the review link.
+
+            >>> print(donation.submit())  # doctest: +SKIP
         """
         rows = iter(self.data)
         try:

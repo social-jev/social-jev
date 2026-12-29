@@ -50,7 +50,7 @@ if TYPE_CHECKING:
 
 
 def is_dcp_checkpoint(source: str | Path) -> bool:
-    """Identify a local distributed checkpoint."""
+    """Check for the metadata file that identifies a local distributed checkpoint."""
     return isinstance(source, Path) and (source / ".metadata").is_file()
 
 
@@ -73,11 +73,7 @@ def load_dcp_weights(source: Path, names: Iterable[str]) -> dict[str, torch.Tens
 
 
 class DecisionHead(nn.Module):
-    """The default linear classifier that assigns one score to each option.
-
-    Args:
-        config: Dimensions of the hidden states to score.
-    """
+    """The default linear layer that maps each option's hidden state to a score."""
 
     @dataclass(frozen=True, kw_only=True)
     class Spec:
@@ -171,7 +167,7 @@ class DecisionHead(nn.Module):
         self.network = nn.Sequential(nn.Linear(config.input_dim, 1))
 
     def forward(self, hidden_states):
-        """Return one score per candidate hidden state."""
+        """Project each option's final hidden state to a single logit."""
         return self.network(hidden_states).squeeze(-1)
 
 
@@ -179,14 +175,37 @@ class DecisionHead(nn.Module):
 
 
 class SocialJevSpec:
-    """The model architecture to use for training.
+    """A pretrained backbone and the decision head to train on its outputs.
 
     Args:
-        backbone: Hugging Face model ID or local checkpoint directory.
-        decision_head: A PyTorch module class that scores each option. Its constructor
-            takes the backbone's hidden size. Each row must produce one score independent
-            of the other rows in the batch. Omit it to keep the checkpoint's head.
-            The saved class must be self-contained and can use torch, nn and F.
+        backbone: Hugging Face repository ID or Path to a local checkpoint.
+        decision_head: A torch.nn.Module class defined in a Python file.
+            Omit it to keep the checkpoint's head. The constructor receives
+            the backbone's hidden size. Given hidden states of shape
+            (num_options, hidden_size), return a floating tensor of shape
+            (num_options,). Score each row independently of its neighbors.
+            The checkpoint stores the class source with torch, nn and F
+            available when the class is loaded.
+
+    Raises:
+        ConfigurationError: The head is not a module class or its source
+            cannot be read.
+
+    Examples:
+        Define the head in a Python file and pass the spec as model to train().
+
+        >>> from torch import nn
+        >>> from social_jev import SocialJevSpec
+        >>> class TopicHead(nn.Module):
+        ...     def __init__(self, hidden_size):
+        ...         super().__init__()
+        ...         self.score = nn.Linear(hidden_size, 1)
+        ...
+        ...     def forward(self, hidden_states):
+        ...         return self.score(hidden_states).squeeze(-1)
+        >>> spec = SocialJevSpec(  # doctest: +SKIP
+        ...     "social-jev/social-jev-0.6B-preview", decision_head=TopicHead
+        ... )
     """
 
     def __init__(self, backbone: str | Path, decision_head: type[nn.Module] | None = None):
@@ -197,31 +216,13 @@ class SocialJevSpec:
 
 
 class SocialJevModel(PreTrainedModel):
-    """A Qwen3 backbone and a decision head that scores each option.
-
-    Args:
-        config: Backbone and decision head settings for this checkpoint.
-        decision_head_class: The custom class supplied for training or loaded from the checkpoint.
-
-    Examples:
-        >>> model = SocialJevModel.from_pretrained(model)  # doctest: +SKIP
-    """
+    """A Qwen3 backbone with a decision head that scores the final token of each option."""
 
     class Config(PretrainedConfig):
-        """Configure the Qwen3 backbone and derive the input width of the decision head.
-
-        Args:
-            backbone_config: Saved Qwen3 settings.
-            **kwargs: Hugging Face checkpoint metadata.
-
-        Examples:
-            >>> config = SocialJevModel.Config(backbone_config={"hidden_size": 16})
-            >>> config.backbone_config.hidden_size
-            16
-        """
+        """The checkpoint settings for the backbone and its decision head."""
 
         model_type = "social_jev"
-        """Architecture identifier preserved in mert exports."""
+        """Model type used to load SocialJev checkpoints with AutoConfig."""
         sub_configs: ClassVar = {"backbone_config": BackboneConfig}
         """Configuration types used by the nested backbone."""
 
@@ -234,12 +235,13 @@ class SocialJevModel(PreTrainedModel):
             self.backbone_config.tie_word_embeddings = False
 
         def get_text_config(self, decoder=None, encoder=None):
-            """Expose the nested text configuration to HF and vLLM introspection."""
+            """Return the backbone settings used by Transformers and vLLM."""
             del decoder, encoder
             return self.backbone_config
 
         @property
         def decision_head_config(self) -> DecisionHead.Config:
+            """The saved head specification with its input width taken from the backbone."""
             saved_head = getattr(self, "decision_head", None)
             if saved_head is None or saved_head["type"] == "linear":
                 spec = None
@@ -259,7 +261,7 @@ class SocialJevModel(PreTrainedModel):
             self.__dict__.pop("auto_map", None)
 
     config_class = Config
-    """Configuration class for scalar-head checkpoints."""
+    """Configuration class for checkpoints with a linear or custom decision head."""
     base_model_prefix = "backbone"
     """Checkpoint prefix for backbone parameters."""
     _supports_sdpa = True
@@ -319,7 +321,11 @@ class SocialJevModel(PreTrainedModel):
             self.tokenizer.save_pretrained(save_directory)
 
     def forward(self, batch: InferenceBatch | TrainingBatch):
-        """Return a tensor of scores arranged by query and option."""
+        """Score the final token of every option in one forward pass.
+
+        Training rows contain one score per option, with padding set to negative
+        infinity. Transformers inference returns a single score per prompt.
+        """
         input_ids = batch.input_ids
         if isinstance(batch, TrainingBatch):
             attention_mask = {"full_attention": AttentionMask(batch).value}
@@ -352,53 +358,52 @@ AutoConfig.register(SocialJevModel.Config.model_type, SocialJevModel.Config)
 
 
 async def collect_results(results: AsyncIterator[list[QueryResult]]) -> list[list[QueryResult]]:
+    """Collect the ordered answer stream for a non-streaming aquery() call."""
     return [result async for result in results]
 
 
 class SocialJev:
-    """A SocialJev model for classifying documents against candidate answers.
+    """A local model or remote client that answers questions about documents.
 
-    Use `from_pretrained()` to load a model, then `query()` to obtain the
-    selected answer and probabilities for each question. `evaluate()` measures
-    performance against labeled examples, and `optimize()` improves the
-    wording of a question and its candidate answers.
+    Load a checkpoint with from_pretrained() or connect to an existing
+    deployment with from_endpoint(). Both support query() and aquery().
+    Use evaluate() to score a dataset and optimize() to improve a question.
+    The train() method loads its own model.
 
-    Training is a separate operation: `SocialJev.train()` loads its own model,
-    saves the requested outputs, and releases its resources when finished.
+    Attributes:
+        processor: The local model's tokenizer and result decoder.
+        endpoint: The remote server's address, or None for a local model.
 
     Examples:
-        Load a model and classify a document:
+        Classify one document with a local checkpoint.
 
-        >>> from social_jev import Query, Request
+        >>> from social_jev import Query, Request, SocialJev
+        >>> topic = Query("Which policy area?", ["Transport", "Education"])
+        >>> request = Request(state="The bus network expanded.", queries=[topic])
         >>> model = SocialJev.from_pretrained(  # doctest: +SKIP
         ...     "social-jev/social-jev-0.6B-preview"
         ... )
-        >>> request = Request(
-        ...     state="The bus network expanded.",
-        ...     queries=[Query(
-        ...         text="Which policy area?",
-        ...         options=["Transport", "Education"],
-        ...     )],
-        ... )
-        >>> results = model.query(request)  # doctest: +SKIP
-        >>> answer = results[0][0].choice  # doctest: +SKIP
-        >>> model.stop()  # doctest: +SKIP
+        >>> try:  # doctest: +SKIP
+        ...     print(model.query(request)[0][0].choice)
+        ... finally:
+        ...     model.stop()
     """
 
     def __init__(self, processor: Processor | None, engine):
-        """A model assembled from its request processor and inference engine.
-
-        Args:
-            processor: Converts requests into model inputs and scores into answers.
-                None for a remote client, whose server does this work.
-            engine: Local inference engine or remote inference client.
-        """
+        """Attach a processor for local inference. Remote servers supply their own."""
         self.local_processor = processor
         self.engine = engine
 
     @property
     def processor(self) -> Processor:
-        """The local processor; remote clients process requests on the server."""
+        """The processor that converts local requests to prompts and scores to answers.
+
+        Raises:
+            AttributeError: The model is remote and processes requests on the server.
+
+        Examples:
+            >>> encoded = model.processor.encode(request)  # doctest: +SKIP
+        """
         if self.local_processor is None:
             message = "Remote clients process requests on the server."
             raise AttributeError(message)
@@ -417,44 +422,54 @@ class SocialJev:
         attention_backend="auto",
         **kwargs,
     ):
-        """Load a checkpoint and configure its inference backend.
+        """Load a SocialJev checkpoint for local inference.
+
+        Both Transformers and vLLM support query() and aquery(), with or without
+        streaming. Transformers runs one forward pass at a time. Use vLLM to
+        schedule many prompts concurrently.
 
         Args:
-            model: Hugging Face model repository or local checkpoint directory.
-            backend: Inference backend: "transformers" or "vllm". Defaults to
-                Transformers.
-            serve: Launch a managed vLLM HTTP server. Requires backend="vllm".
-                Otherwise, inference runs through the local backend.
-            splitting_strategy: vLLM defaults to "state", processing all queries
-                and options for each state together. With "option", each option
-                gets its own prompt. Transformers supports only "option".
-            attention_backend: With "auto" (default), vLLM uses the first available
-                backend in the order FA4, FA3, FlexAttention. Explicitly requesting
-                an unavailable backend raises an exception.
-            **kwargs: Arguments forwarded to the selected backend's model loader.
-                Transformers accepts options such as device_map and dtype.
-                vLLM accepts options such as tensor_parallel_size,
-                gpu_memory_utilization, and max_model_len.
+            model: A Hugging Face repository ID or a Path to a local checkpoint.
+            backend: Inference engine to use. Defaults to "transformers".
+                Choose "vllm" to use the optional vLLM backend.
+            serve: Start a local vLLM HTTP server. Requires backend="vllm".
+            splitting_strategy: With "state", one prompt contains the document
+                and all its questions and options. With "option", each option
+                gets its own prompt. vLLM defaults to "state". Transformers
+                supports only "option".
+            attention_backend: With vLLM, "auto" selects the first supported
+                backend among "fa4", "fa3" and "flex". Leave this at "auto"
+                for Transformers.
+            **kwargs: Backend-specific settings, such as batch_size for
+                Transformers or max_model_len for vLLM. A saved custom head
+                requires trust_remote_code=True. Review its Python code first.
 
         Returns:
-            SocialJev: Loaded model with synchronous query support.
-                Both local and server-based vLLM also support asynchronous queries.
+            A model ready to classify documents.
+
+        Raises:
+            ConfigurationError: The requested backend and settings are incompatible.
+            DeploymentError: The managed vLLM server exits during startup.
 
         Examples:
-            Load with Transformers:
+            Load a model with Transformers and classify one document.
 
-            >>> model = SocialJev.from_pretrained(model)  # doctest: +SKIP
-
-            Load with local vLLM:
-
+            >>> from social_jev import Query, Request, SocialJev
+            >>> topic = Query("Which policy area?", ["Transport", "Education"])
+            >>> request = Request(state="The city added two bus routes.", queries=[topic])
             >>> model = SocialJev.from_pretrained(  # doctest: +SKIP
-            ...     model, backend="vllm", gpu_memory_utilization=0.6
+            ...     "social-jev/social-jev-0.6B-preview"
             ... )
+            >>> try:  # doctest: +SKIP
+            ...     print(model.query(request)[0][0].choice)
+            ... finally:
+            ...     model.stop()
 
-            Launch a vLLM server using two GPUs:
+            Start a local vLLM server on two GPUs.
 
             >>> model = SocialJev.from_pretrained(  # doctest: +SKIP
-            ...     model, backend="vllm", serve=True, tensor_parallel_size=2
+            ...     "social-jev/social-jev-0.6B-preview",
+            ...     backend="vllm", serve=True, tensor_parallel_size=2,
             ... )
         """
         backend = "transformers" if backend is None else backend
@@ -526,21 +541,30 @@ class SocialJev:
 
     @classmethod
     def from_endpoint(cls, endpoint: str, *, token: str | None = None):
-        """Create a client for an already running inference endpoint.
+        """Connect to an existing SocialJev deployment.
 
-        Requests are encoded and evaluated on the server. Evaluation and
-        optimization use this client through the same query methods as local
-        models. Exiting this process leaves the deployment running; stop()
-        explicitly requests shutdown for every client. Cached authentication tokens
-        are retained because acknowledgement does not confirm compute termination.
+        The server tokenizes requests and scores options. Exiting the client
+        leaves the deployment running. Calling stop() requests shutdown for
+        everyone using the endpoint.
 
         Args:
             endpoint: HTTPS address returned by a provider's endpoint decorator.
-            token: Endpoint authentication token. If omitted, use this endpoint's token
-                from ~/.social-jev/endpoints/ on the current machine.
+            token: Authentication token. Defaults to the token cached for this
+                address in ~/.social-jev/endpoints/ on the current machine.
 
         Returns:
-            SocialJev: Client supporting query(), aquery(), evaluate(), and optimize().
+            A client with the same query, evaluation and optimization methods
+            as a local model.
+
+        Raises:
+            ConfigurationError: The URL is not HTTPS or no token is available.
+
+        Examples:
+            Connect from the machine that started the deployment.
+
+            >>> from social_jev import SocialJev
+            >>> model = SocialJev.from_endpoint(endpoint)  # doctest: +SKIP
+            >>> results = model.query(requests)  # doctest: +SKIP
         """
         from .integrations.core import RemoteInferenceClient  # noqa: PLC0415
         from .integrations.utils import load_authentication_token  # noqa: PLC0415
@@ -554,11 +578,28 @@ class SocialJev:
 
     @property
     def endpoint(self) -> str | None:
-        """The remote server's HTTPS address, or None for a local model."""
+        """The HTTPS address of a remote model, or None for a locally loaded model.
+
+        Examples:
+            >>> print(model.endpoint)  # doctest: +SKIP
+        """
         return getattr(self.engine, "endpoint", None)
 
     def stop(self):
-        """Release a local model, or request remote deployment shutdown for all clients."""
+        """Release the local model or request shutdown of a remote deployment.
+
+        For a remote model, this affects everyone using the endpoint. A successful
+        request means the server accepted it. The provider may still be shutting
+        down the instance.
+
+        Examples:
+            Given a local model and a request, release the model even if the query fails.
+
+            >>> try:  # doctest: +SKIP
+            ...     results = model.query(request)
+            ... finally:
+            ...     model.stop()
+        """
         self.engine.stop()
 
     # --- Synchronous and asynchronous queries --------------------------------
@@ -574,7 +615,34 @@ class SocialJev:
     ) -> Iterator[list[QueryResult]]: ...
 
     def query(self, requests, *, streaming=False):
-        """Return all predictions or yield one result per request in input order."""
+        """Classify one or more documents and return the answers in input order.
+
+        Args:
+            requests: One request or an iterable of requests. Each request pairs
+                a document with the questions to ask about it.
+            streaming: If True, yield one document's answers at a time in input
+                order, without waiting for the entire dataset.
+
+        Returns:
+            A list of lists of QueryResult objects, even for a single request.
+            For example, results[0][1] answers the second question about the
+            first document. With streaming=True, the return value is an iterator
+            over the inner lists.
+
+        Raises:
+            InvalidRequestError: A tokenized prompt exceeds the model's context
+                limit. When streaming, this can happen during iteration.
+
+        Examples:
+            Ask two questions about one document using a loaded model.
+
+            >>> from social_jev import Query, Request
+            >>> topic = Query("Which policy area?", ["Transport", "Education"])
+            >>> change = Query("Did services expand?", ["Yes", "No"])
+            >>> request = Request(state="Two bus routes opened.", queries=[topic, change])
+            >>> results = model.query(request)  # doctest: +SKIP
+            >>> print(results[0][1].choice)  # doctest: +SKIP
+        """
         if isinstance(requests, Request):
             requests = [requests]
         if self.local_processor is None:
@@ -597,7 +665,30 @@ class SocialJev:
     ) -> AsyncIterator[list[QueryResult]]: ...
 
     def aquery(self, requests, *, streaming=False):
-        """An async iterator yields ordered predictions. Awaiting returns the full list."""
+        """Classify documents asynchronously and preserve request order.
+
+        Args:
+            requests: One request or an iterable of requests.
+            streaming: If True, return an async iterator over completed documents.
+
+        Returns:
+            A coroutine that resolves to the same nested lists as query(). With
+            streaming=True, use async for directly on the returned iterator.
+
+        Raises:
+            InvalidRequestError: A tokenized prompt exceeds the model's context limit.
+
+        Examples:
+            With a loaded model, use await for all answers or async for to read
+            one document at a time.
+
+            >>> from social_jev import Query, Request
+            >>> topic = Query("Which policy area?", ["Transport", "Education"])
+            >>> requests = [Request(state="Two bus routes opened.", queries=[topic])]
+            >>> results = await model.aquery(requests)  # doctest: +SKIP
+            >>> async for answers in model.aquery(requests, streaming=True):  # doctest: +SKIP
+            ...     print(answers[0].choice)
+        """
         if isinstance(requests, Request):
             requests = [requests]
         if self.local_processor is None:
@@ -619,10 +710,42 @@ class SocialJev:
         metrics: Metrics | None = None,
         calibration_bins: int = 10,
     ) -> EvaluationResult:
-        """Score shared or per-row queries with named metrics on selected decisions.
+        """Compare the model's predictions with labeled answers.
 
-        By default, report accuracy for integer and one-hot labels and Brier loss
-        for other distributions. Each score covers only its selected queries.
+        Args:
+            data: Rows containing state and label. For one question, supply an
+                option index or a probability vector. For multiple questions,
+                supply one label per question in query order.
+            queries: A question or list of questions shared by all rows. Omit
+                this argument when each row supplies its own query and options.
+            metrics: A scoring function, a list of functions, or a mapping from
+                names to functions. By default, integer and one-hot labels use
+                accuracy. Other probability distributions use Brier loss.
+                Each function receives probability vectors and labels in query
+                order and returns one aggregate score. To select metrics per row,
+                include a list of metric names under "metrics" in every row.
+            calibration_bins: Number of bins for comparing confidence with accuracy.
+
+        Returns:
+            An EvaluationResult with scores, predictions, reference labels and
+            calibration measurements. Each score covers only the questions
+            assigned to that metric.
+
+        Raises:
+            InvalidRequestError: A label does not match the question's options.
+            ConfigurationError: Accuracy was selected for a distribution without
+                a single correct option.
+            ValueError: Query sources conflict, a metric name is unknown, or the
+                calibration bin count is invalid.
+
+        Examples:
+            Evaluate a loaded model against a distribution of annotator votes.
+
+            >>> from social_jev import Query
+            >>> topic = Query("Which policy area?", ["Transport", "Education"])
+            >>> data = [{"state": "The city added school buses.", "label": [0.8, 0.2]}]
+            >>> result = model.evaluate(data=data, queries=topic)  # doctest: +SKIP
+            >>> print(result.scores["brier_loss"])  # doctest: +SKIP
         """
         return evaluate(
             self, data=data, queries=queries, metrics=metrics, calibration_bins=calibration_bins
@@ -631,15 +754,42 @@ class SocialJev:
     def optimize(
         self, *, query: Query, trainset, valset=None, metric=None, **kwargs
     ) -> OptimizationResult:
-        """Optimize a query and its options against labeled examples using AsyncGEPA.
+        """Improve a question and its answer options using labeled examples.
 
-        By default, maximize accuracy for integer and one-hot labels and
-        1 - Brier loss / 2 for other distributions. A custom metric supplies
-        per-example scores and optional feedback for the reflection model.
+        By default, AsyncGEPA sends examples and predictions to a reflection
+        model on OpenRouter. This requires OPENROUTER_API_KEY and may incur
+        charges. Use a custom proposer to control how rewrites are generated.
 
-        Pass GEPA lists or data loaders as trainset and valset. Continuous rollouts
-        are enabled by default and use the async vLLM backend. Other optimizer
-        arguments, including the sampling strategy and budget, go to AsyncGEPA.
+        Args:
+            query: Starting question. Rewrites keep the number of options fixed.
+            trainset: List or GEPA data loader of examples with state and label.
+                An optional explanation gives the reflection model more context.
+            valset: Optional held-out examples for selecting a rewrite.
+            metric: Function called with one prediction vector and one label,
+                each in a list. Return a pair of a one-element score list and
+                optional feedback. Higher scores are better. The default uses
+                accuracy for integer and one-hot labels and 1 - Brier loss / 2
+                for other distributions.
+            **kwargs: AsyncGEPA settings such as max_metric_calls, reflection_lm
+                and custom_candidate_proposer. Continuous rollouts are enabled
+                by default.
+
+        Returns:
+            An OptimizationResult with the selected question and search history.
+
+        Raises:
+            InvalidRequestError: A label does not match the options.
+            TypeError: Rollout settings were supplied alongside an explicit scheduler.
+
+        Examples:
+            Search for a better question using a loaded model and labeled rows.
+
+            >>> from social_jev import Query
+            >>> topic = Query("Which policy area?", ["Transport", "Education"])
+            >>> best = model.optimize(  # doctest: +SKIP
+            ...     query=topic, trainset=train_rows, valset=held_out_rows, max_metric_calls=50
+            ... )
+            >>> print(best.query.text)  # doctest: +SKIP
         """
         from async_gepa import optimize  # noqa: PLC0415
 
@@ -697,8 +847,7 @@ class SocialJev:
 
         For multiple GPUs locally, launch the calling script with `torchrun`.
         Inside a compute-provider decorator, training launches its own GPU processes.
-        Each process participates in training; only the main process writes
-        the final Hugging Face export.
+        Only the main process writes the final Hugging Face export.
 
         Args:
             model: Hugging Face repository name, or a Path to a local Hugging
@@ -711,7 +860,7 @@ class SocialJev:
             trainset: Callable returning a fresh iterable of labeled Sample
                 objects. For remote training, load the dataset inside this callable
                 so fetching happens on the rented machine. Script-defined helper
-                functions can travel with it; imported modules must be installed
+                functions can travel with it. Imported modules must be installed
                 remotely. Captured in-memory data may also be serialized.
             valset: Optional callable returning validation samples.
             evals: Optional named benchmarks evaluated using the current model
@@ -721,13 +870,29 @@ class SocialJev:
             run_dir: Directory for logs and resumable checkpoints. Defaults
                 to `artifacts/train-<date>--<time>` when omitted or None.
             final_save_to: Optional destination for the final BF16 model.
-                A Path saves locally; a string uploads to a Hugging Face
-                repository with private repository creation requested.
+                A Path saves locally. A string uploads to a Hugging Face
+                repository and requests private visibility at creation.
                 None skips this export. Resumable checkpoints are still
                 saved in run_dir.
 
-        Returns:
-            None. Outputs are saved before training resources are released.
+        Raises:
+            RuntimeError: No CUDA device is available for training.
+            ConfigurationError: A saved head needs permission to run, or a new
+                head was supplied when resuming a training checkpoint.
+
+        Examples:
+            Train the decision head for 100 updates. Supply a function that
+            returns a fresh iterable of labeled samples for each pass.
+
+            >>> from pathlib import Path
+            >>> from social_jev import SocialJev
+            >>> from social_jev.training import TrainConfig
+            >>> SocialJev.train(  # doctest: +SKIP
+            ...     model="social-jev/social-jev-0.6B-preview",
+            ...     trainset=load_samples,
+            ...     config=TrainConfig(steps=100),
+            ...     final_save_to=Path("topic-model"),
+            ... )
         """
         inputs = {
             "config": config,

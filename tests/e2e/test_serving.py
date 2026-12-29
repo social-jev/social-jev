@@ -16,10 +16,11 @@ import torch
 from aiohttp import test_utils, web
 from transformers import PreTrainedTokenizerFast
 
-from social_jev import Processor, Query, Request, SocialJev
+from social_jev import Query, Request, SocialJev
 from social_jev.data import (
     CollateStep,
     EncodedRequests,
+    Processor,
     PromptBatch,
     TokenizedSample,
     TokenizeStep,
