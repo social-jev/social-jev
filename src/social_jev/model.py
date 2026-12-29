@@ -666,7 +666,7 @@ class SocialJev:
             **kwargs,
         )
         return OptimizationResult(
-            query=adapter.candidate_query(result.candidates[result.best_idx]),
+            query=adapter.candidate_to_query(result.candidates[result.best_idx]),
             result=result,
         )
 
