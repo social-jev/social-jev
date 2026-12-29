@@ -1,6 +1,5 @@
 """Configure post-training and choose the per-query training loss."""
 
-from ..data import Sample
 from .loss import BrierCrossEntropy, BrierLoss, CrossEntropy, FocalLoss, Loss
 from .trainer import Trainer
 
@@ -12,6 +11,5 @@ __all__ = [
     "CrossEntropy",
     "FocalLoss",
     "Loss",
-    "Sample",
     "TrainConfig",
 ]
