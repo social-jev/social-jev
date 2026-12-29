@@ -311,13 +311,13 @@ def test_local_state_pooling_transport(monkeypatch):
     source = iter(prompts * 2)
     parent = Mock()
     parent.next.side_effect = lambda: next(source, None)
-    batches = engine.prepare_submissions(
+    submission_batches = engine.prepare_submissions(
         CollateStep(parent, config.submission_batch_size, PromptBatch)
     )
-    requests = next(batches)
-    assert len(requests) == 2
-    assert len(next(batches)) == 2
-    assert [asyncio.run(engine.submit_prompts(request)) for request, _, _ in requests] == [
+    submissions = next(submission_batches)
+    assert len(submissions) == 2
+    assert len(next(submission_batches)) == 2
+    assert [asyncio.run(engine.submit_prompts(payload)) for payload, _, _ in submissions] == [
         [3, 4],
         [3, 4],
     ]

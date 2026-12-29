@@ -225,9 +225,9 @@ class InferenceQueue:
                 return None
             return asyncio.run_coroutine_threadsafe(close(), self.loop)
 
-    def submit(self, requests):
+    def submit(self, submission_batches):
         """One transfer between threads carries all consecutive available results."""
-        responses = self.ordered_results(requests)
+        responses = self.ordered_results(submission_batches)
         try:
             while (batch := self.next_response(responses).result()) is not None:
                 yield from batch
@@ -236,8 +236,8 @@ class InferenceQueue:
             if cleanup is not None:
                 cleanup.result()
 
-    async def asubmit(self, requests):
-        responses = self.ordered_results(requests)
+    async def asubmit(self, submission_batches):
+        responses = self.ordered_results(submission_batches)
         try:
             while (batch := await asyncio.wrap_future(self.next_response(responses))) is not None:
                 yield batch

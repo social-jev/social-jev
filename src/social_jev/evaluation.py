@@ -88,7 +88,7 @@ def get_metrics_by_name(metrics: Metrics | None) -> dict[str, Metric]:
     return metrics_by_name
 
 
-def validate_eval_setup(rows, queries, metric_names) -> None:
+def validate_eval_setup(rows, queries, metrics_by_name) -> None:
     """Reject ambiguous query sources and unknown metric selections."""
     has_metrics = ["metrics" in row for row in rows]
     # metric names must appear in every row or no rows
@@ -101,19 +101,19 @@ def validate_eval_setup(rows, queries, metric_names) -> None:
             msg = "Supply queries either in data or through queries=, not both."
             raise ValueError(msg)
 
-        unknown = set(row.get("metrics", metric_names)) - set(metric_names)
+        unknown = set(row.get("metrics", metrics_by_name)) - set(metrics_by_name)
         if unknown:
             msg = f"Unknown metrics: {sorted(unknown)}"
             raise ValueError(msg)
 
 
 def select_metric_names(
-    label: QueryLabel, names: list[str] | None, metrics: dict[str, Metric]
+    label: QueryLabel, names: list[str] | None, metrics_by_name: dict[str, Metric]
 ) -> list[str]:
     """Apply the label default only when neither the caller nor the row selects metrics."""
     if names is None:
         return [default_metric(label).__name__]
-    if any(metrics[name] is accuracy for name in names):
+    if any(metrics_by_name[name] is accuracy for name in names):
         index_of_correct_option(label)
     return names
 

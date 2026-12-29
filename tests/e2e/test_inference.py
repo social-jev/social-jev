@@ -360,13 +360,13 @@ def test_transformers_prepares_the_next_batch_during_inference(checkpoint, monke
     prepare_submissions = model.engine.prepare_submissions
 
     def observe_preparation(batches):
-        submissions = prepare_submissions(batches)
-        yield next(submissions)
+        submission_batches = prepare_submissions(batches)
+        yield next(submission_batches)
         assert first_forward.wait(5)
-        second_batch = next(submissions)
+        second_batch = next(submission_batches)
         second_prepared.set()
         yield second_batch
-        yield from submissions
+        yield from submission_batches
 
     def wait_for_preparation(_model, _inputs):
         first_forward.set()
