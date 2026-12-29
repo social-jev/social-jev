@@ -15,7 +15,7 @@ from .utils import (
     print_job_completion,
     print_job_connection_info,
     remote_requirements,
-    write_temporary_pickled_arguments,
+    temporary_arguments_file,
 )
 
 if TYPE_CHECKING:
@@ -110,7 +110,7 @@ class HuggingFaceJobs(ComputeProvider):
             )
             requirements.extend(["fastapi", "uvicorn"])
             entrypoint = "serve_hub_endpoint"
-        with write_temporary_pickled_arguments(serialized_call) as arguments_path:
+        with temporary_arguments_file(serialized_call) as arguments_path:
             arguments_mount = api.sync_job_volume(
                 str(arguments_path.parent),
                 "/socialjev-job",

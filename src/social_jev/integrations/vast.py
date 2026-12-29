@@ -24,7 +24,7 @@ from .utils import (
     print_job_completion,
     print_job_connection_info,
     remote_requirements,
-    write_temporary_pickled_arguments,
+    temporary_arguments_file,
 )
 
 DEFAULT_IMAGE = "vastai/base-image:cuda-13.2-mini-py312-2026-10-23"
@@ -156,7 +156,7 @@ class VastAI(ComputeProvider):
         endpoint = startup is not None
         vast = VastSDK()
         with (
-            write_temporary_pickled_arguments(serialized_call) as arguments_path,
+            temporary_arguments_file(serialized_call) as arguments_path,
             ExitStack() as setup,
         ):
             instance_id = self.rent_or_reuse_instance(vast, setup, endpoint=endpoint)
