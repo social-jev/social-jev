@@ -666,8 +666,9 @@ class SocialJev:
     @staticmethod
     def train(  # noqa: PLR0913 -- public training inputs and output destinations.
         *,
-        model: str | Path,
+        model: str | Path | SocialJevSpec,
         revision: str | None = None,
+        trust_remote_code: bool = False,
         trainset: Callable[[], Iterable[Sample]],
         valset: Callable[[], Iterable[Sample]] | None = None,
         evals: dict[str, OnlineEval] | None = None,
@@ -692,9 +693,12 @@ class SocialJev:
 
         Args:
             model: Hugging Face repository name, or a Path to a local Hugging
-                Face model or DCP training checkpoint.
+                Face model or DCP training checkpoint. Pass a SocialJevSpec to
+                train a new decision head on a pretrained backbone.
             revision: Repository revision to load. Applies to Hugging Face
                 repositories.
+            trust_remote_code: Allow the saved head's Python code to run. Supplying
+                a replacement head skips the saved class.
             trainset: Callable returning a fresh iterable of labeled Sample
                 objects. For remote training, load the dataset inside this callable
                 so fetching happens on the rented machine. Script-defined helper
@@ -720,6 +724,7 @@ class SocialJev:
             "config": config,
             "model": model,
             "revision": revision,
+            "trust_remote_code": trust_remote_code,
             "trainset": trainset,
             "valset": valset,
             "evals": evals,
