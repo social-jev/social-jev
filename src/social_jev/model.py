@@ -84,14 +84,14 @@ class DecisionHead(nn.Module):
     """
 
     @dataclass(frozen=True, kw_only=True)
-    class Definition:
+    class Spec:
         """The class name and source code of a custom decision head."""
 
         class_name: str
         source: str
 
         @classmethod
-        def from_class(cls, head_class: type[nn.Module]) -> DecisionHead.Definition:
+        def from_class(cls, head_class: type[nn.Module]) -> DecisionHead.Spec:
             """Read the source code of a custom decision head."""
             if not isinstance(head_class, type) or not issubclass(head_class, nn.Module):
                 message = "Pass a torch.nn.Module class as decision_head."
@@ -116,19 +116,19 @@ class DecisionHead(nn.Module):
 
     @dataclass(frozen=True, kw_only=True)
     class Config:
-        """The backbone output width and optional custom head definition."""
+        """The backbone output width and optional custom head spec."""
 
         input_dim: int
-        definition: DecisionHead.Definition | None = None
+        spec: DecisionHead.Spec | None = None
 
         def load_saved_class(self, *, trust_remote_code: bool) -> type[nn.Module] | None:
             """Load a custom head from a trusted checkpoint, or return None for the linear head."""
-            if self.definition is None:
+            if self.spec is None:
                 return None
             if trust_remote_code is not True:
                 message = "Review the decision head and set trust_remote_code=True to load it."
                 raise ConfigurationError(message)
-            return self.definition.load_class()
+            return self.spec.load_class()
 
     @classmethod
     def from_config(
@@ -138,7 +138,7 @@ class DecisionHead(nn.Module):
         head_class: type[nn.Module] | None = None,
     ) -> nn.Module:
         """Create the default linear head or the custom head specified by the model."""
-        if config.definition is None:
+        if config.spec is None:
             return cls(config)
         if head_class is None:
             message = "Use from_pretrained() to load the custom decision head from this checkpoint."
@@ -193,7 +193,7 @@ class SocialJevSpec:
     def __init__(self, backbone: str | Path, decision_head: type[nn.Module] | None = None):
         self.backbone = backbone
         self.decision_head = (
-            DecisionHead.Definition.from_class(decision_head) if decision_head is not None else None
+            DecisionHead.Spec.from_class(decision_head) if decision_head is not None else None
         )
 
 
@@ -243,21 +243,19 @@ class SocialJevModel(PreTrainedModel):
         def decision_head_config(self) -> DecisionHead.Config:
             saved_head = getattr(self, "decision_head", None)
             if saved_head is None or saved_head["type"] == "linear":
-                definition = None
+                spec = None
             elif saved_head["type"] == "custom":
-                definition = DecisionHead.Definition(
+                spec = DecisionHead.Spec(
                     class_name=saved_head["class_name"], source=saved_head["source"]
                 )
             else:
                 message = f"Unknown decision head type: {saved_head['type']}."
                 raise ConfigurationError(message)
-            return DecisionHead.Config(
-                input_dim=self.backbone_config.hidden_size, definition=definition
-            )
+            return DecisionHead.Config(input_dim=self.backbone_config.hidden_size, spec=spec)
 
-        def replace_decision_head(self, definition: DecisionHead.Definition) -> None:
+        def replace_decision_head(self, spec: DecisionHead.Spec) -> None:
             """Use the supplied class in place of the checkpoint's decision head."""
-            self.decision_head = {"type": "custom", **asdict(definition)}
+            self.decision_head = {"type": "custom", **asdict(spec)}
             # preview checkpoints point AutoModel to a model that only supports a linear head
             self.__dict__.pop("auto_map", None)
 

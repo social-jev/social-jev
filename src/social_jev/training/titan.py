@@ -155,7 +155,7 @@ class TitanModel(SocialJevModel, Configurable):
     class Config(BaseModel.Config):
         checkpoint: str
         train_backbone: bool
-        decision_head: DecisionHead.Definition | None = None
+        decision_head: DecisionHead.Spec | None = None
         trust_remote_code: bool = False
 
         def update_from_config(self, *, config, **kwargs):
@@ -445,7 +445,7 @@ class TitanTrainer(TorchTitanTrainer):
         evals: dict[str, OnlineEval],
         run_dir,
         *,
-        decision_head: DecisionHead.Definition | None = None,
+        decision_head: DecisionHead.Spec | None = None,
         trust_remote_code: bool = False,
     ):
         """Build the training runtime for the supplied checkpoint and datasets.

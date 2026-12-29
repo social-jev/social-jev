@@ -687,7 +687,7 @@ def test_training_logs_metrics_and_plain_text(tmp_path, caplog):
     downstream.close.assert_called_once()
 
 
-def test_training_uses_only_the_requested_definition(checkpoint):
+def test_training_uses_only_the_requested_head_spec(checkpoint):
     path = checkpoint / "config.json"
     config = json.loads(path.read_text())
     config["auto_map"] = {"AutoModel": "model.SocialJevModel"}

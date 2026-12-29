@@ -78,13 +78,13 @@ def test_dcp_restores_custom_head(checkpoint, custom_model, monkeypatch):
     with pytest.raises(ConfigurationError, match="trust_remote_code"):
         social_jev.SocialJev.from_pretrained(checkpoint)
     loaded_classes = []
-    load_class = DecisionHead.Definition.load_class
+    load_class = DecisionHead.Spec.load_class
 
-    def track_load(definition):
-        loaded_classes.append(definition.class_name)
-        return load_class(definition)
+    def track_load(spec):
+        loaded_classes.append(spec.class_name)
+        return load_class(spec)
 
-    monkeypatch.setattr(DecisionHead.Definition, "load_class", track_load)
+    monkeypatch.setattr(DecisionHead.Spec, "load_class", track_load)
     with pytest.warns(UserWarning, match="torch.distributed"):
         loaded = social_jev.SocialJev.from_pretrained(checkpoint, trust_remote_code=True)
     assert loaded_classes == ["GatedHead"]
