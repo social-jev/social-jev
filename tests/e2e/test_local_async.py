@@ -164,9 +164,9 @@ def test_preparing_prompts_together_does_not_tie_their_completion(monkeypatch, f
         return [prompt_id]
 
     async def run():
-        prepared = iter([[Submission(prompt_id, 1, 4) for prompt_id in range(6)]])
+        submission_batches = iter([[Submission(prompt_id, 1, 4) for prompt_id in range(6)]])
         queue = InferenceQueue(config, submit_fn=submit)
-        responses = queue.ordered_results(prepared)
+        responses = queue.ordered_results(submission_batches)
         async with asyncio.timeout(5):
             scores = [score async for batch in responses for score in batch]
         assert scores == submitted == list(range(6))

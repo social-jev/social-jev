@@ -15,7 +15,7 @@ from ..exceptions import InferenceError
 from .attention import BATCH_ATTENTION_LAYOUTS
 
 if TYPE_CHECKING:
-    from .pooling import ScalarPooler
+    from .pooling import DecisionHeadPooler
 
 
 @dataclass
@@ -57,7 +57,7 @@ class StateSplitModelState(DefaultModelState):
 
     def __init__(self, vllm_config, model, encoder_cache, device):
         super().__init__(vllm_config, model, encoder_cache, device)
-        self.pooler: ScalarPooler = model.pooler
+        self.pooler: DecisionHeadPooler = model.pooler
         self.request_layouts = {}
         self.build_batch_attention_layout = BATCH_ATTENTION_LAYOUTS[
             self.model_config.hf_config.state_split_attention_backend

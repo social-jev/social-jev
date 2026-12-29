@@ -226,17 +226,17 @@ def test_online_dataset_factory_preserves_query_labels_and_metric_selection(chec
     loaded = SocialJev.from_pretrained(checkpoint)
     evaluation = orchestrator(loaded.processor.tokenizer, benchmark, Mock()).tasks[0]
     evaluation.reset_results()
-    requests, labels, selected_metrics = (
+    requests, labels, metric_names_by_query = (
         evaluation.requests,
         evaluation.labels,
-        evaluation.selected_metrics,
+        evaluation.metric_names_by_query,
     )
     evaluation.reset_results()
     assert evaluation.requests == requests
     assert evaluation.labels == labels
-    assert evaluation.selected_metrics == selected_metrics
+    assert evaluation.metric_names_by_query == metric_names_by_query
     loaded.stop()
     assert requests[0].state == "A"
     assert [query.text for query in requests[0].queries] == ["First?", "Second?"]
     assert labels == [1, [0.75, 0.25]]
-    assert selected_metrics == [["brier_loss"], ["brier_loss"]]
+    assert metric_names_by_query == [["brier_loss"], ["brier_loss"]]

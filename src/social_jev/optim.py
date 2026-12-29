@@ -178,7 +178,7 @@ class GEPAAdapter:
         self.query = query
         self.metric = metric
 
-    def candidate_query(self, candidate: dict[str, str]) -> Query:
+    def candidate_to_query(self, candidate: dict[str, str]) -> Query:
         """Decode a GEPA candidate and verify its option count."""
         query = Query.model_validate_json(candidate["query"])
         if len(query.options) != len(self.query.options):
@@ -221,14 +221,14 @@ class GEPAAdapter:
             }
         return probabilities, score, trace
 
-    def evaluation_batch(self, query, batch, rows, *, capture_traces):
+    def evaluation_batch(self, query, batch, predictions_by_request, *, capture_traces):
         """Assemble scores and reflection traces in example order."""
         result = EvaluationBatch(
             outputs=[],
             scores=[],
             trajectories=[] if capture_traces else None,
         )
-        for example, (prediction,) in zip(batch, rows, strict=True):
+        for example, (prediction,) in zip(batch, predictions_by_request, strict=True):
             output, score, trace = self.score(
                 query,
                 example,
@@ -243,10 +243,12 @@ class GEPAAdapter:
 
     def evaluate(self, batch, candidate, capture_traces=False):
         """Evaluate a batch for GEPA's standard loop."""
-        query = self.candidate_query(candidate)
+        query = self.candidate_to_query(candidate)
         requests = self.prepare_requests(query, batch)
-        rows = self.model.query(requests)
-        return self.evaluation_batch(query, batch, rows, capture_traces=capture_traces)
+        predictions_by_request = self.model.query(requests)
+        return self.evaluation_batch(
+            query, batch, predictions_by_request, capture_traces=capture_traces
+        )
 
     def make_reflective_dataset(self, candidate, eval_batch, components_to_update):  # noqa: ARG002
         """Make training traces available to GEPA's proposer."""
@@ -257,7 +259,9 @@ class AsyncGEPAAdapter(GEPAAdapter):
     """Await model requests for GEPA's continuous rollout scheduler."""
 
     async def evaluate(self, batch, candidate, capture_traces=False):
-        query = self.candidate_query(candidate)
+        query = self.candidate_to_query(candidate)
         requests = self.prepare_requests(query, batch)
-        rows = await self.model.aquery(requests)
-        return self.evaluation_batch(query, batch, rows, capture_traces=capture_traces)
+        predictions_by_request = await self.model.aquery(requests)
+        return self.evaluation_batch(
+            query, batch, predictions_by_request, capture_traces=capture_traces
+        )

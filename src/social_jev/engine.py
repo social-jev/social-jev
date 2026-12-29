@@ -70,7 +70,7 @@ class InferenceEngine(ABC):
             inference_config=inference_config, submit_fn=self.submit_prompts
         )
 
-    def prepare_requests(self, batches):
+    def prepare_submissions(self, batches):
         """Submit each batch together by default."""
         while (batch := batches.next()) is not None:
             yield [Submission(batch.prompts, len(batch.prompts), batch.num_tokens)]
@@ -84,7 +84,7 @@ class InferenceEngine(ABC):
         """Release the engine and its background event loop."""
 
     def process(self, batches: CollateStep[PromptBatch]) -> Iterator[float]:
-        return self.queue.submit(self.prepare_requests(batches))
+        return self.queue.submit(self.prepare_submissions(batches))
 
     def aprocess(self, batches: CollateStep[PromptBatch]) -> AsyncGenerator[list[float]]:
-        return self.queue.asubmit(self.prepare_requests(batches))
+        return self.queue.asubmit(self.prepare_submissions(batches))

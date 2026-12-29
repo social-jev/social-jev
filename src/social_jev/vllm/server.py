@@ -120,12 +120,12 @@ class OnlineVLLM(InferenceEngine):
         self.queue.start()
         self.client = HttpClient(self.url)
         try:
-            self.wait_ready()
+            self.wait_until_ready()
         except BaseException:
             self.stop()
             raise
 
-    def wait_ready(self):
+    def wait_until_ready(self):
         """Wait for model readiness while detecting startup failures."""
         while True:
             if self.server_process.poll() is not None:

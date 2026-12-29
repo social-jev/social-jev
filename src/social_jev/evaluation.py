@@ -73,7 +73,7 @@ class OnlineEval:
 # --- Dataset and metric preparation ------------------------------------------
 
 
-def get_named_metrics(metrics: Metrics | None) -> dict[str, Metric]:
+def get_metrics_by_name(metrics: Metrics | None) -> dict[str, Metric]:
     """Use explicit metric keys or callable names."""
     if metrics is None:
         return {"accuracy": accuracy, "brier_loss": brier_loss}
@@ -81,14 +81,14 @@ def get_named_metrics(metrics: Metrics | None) -> dict[str, Metric]:
         return metrics
     functions = metrics if isinstance(metrics, list) else [metrics]
     # Callable also covers objects without names; those require explicit dictionary keys.
-    named_metrics = {getattr(metric, "__name__"): metric for metric in functions}  # noqa: B009
-    if len(named_metrics) != len(functions):
+    metrics_by_name = {getattr(metric, "__name__"): metric for metric in functions}  # noqa: B009
+    if len(metrics_by_name) != len(functions):
         msg = "Metrics share a function name. Pass a dict with distinct names."
         raise ValueError(msg)
-    return named_metrics
+    return metrics_by_name
 
 
-def validate_eval_setup(rows, queries, metric_names) -> None:
+def validate_eval_setup(rows, queries, metrics_by_name) -> None:
     """Reject ambiguous query sources and unknown metric selections."""
     has_metrics = ["metrics" in row for row in rows]
     # metric names must appear in every row or no rows
@@ -101,19 +101,19 @@ def validate_eval_setup(rows, queries, metric_names) -> None:
             msg = "Supply queries either in data or through queries=, not both."
             raise ValueError(msg)
 
-        unknown = set(row.get("metrics", metric_names)) - set(metric_names)
+        unknown = set(row.get("metrics", metrics_by_name)) - set(metrics_by_name)
         if unknown:
             msg = f"Unknown metrics: {sorted(unknown)}"
             raise ValueError(msg)
 
 
-def select_metrics(
-    label: QueryLabel, names: list[str] | None, metrics: dict[str, Metric]
+def select_metric_names(
+    label: QueryLabel, names: list[str] | None, metrics_by_name: dict[str, Metric]
 ) -> list[str]:
     """Apply the label default only when neither the caller nor the row selects metrics."""
     if names is None:
         return [default_metric(label).__name__]
-    if any(metrics[name] is accuracy for name in names):
+    if any(metrics_by_name[name] is accuracy for name in names):
         index_of_correct_option(label)
     return names
 
@@ -126,12 +126,12 @@ def create_eval_requests(data, *, queries, metrics):
     elif queries is not None:
         queries = list(queries)
 
-    named_metrics = get_named_metrics(metrics)
-    validate_eval_setup(rows, queries, named_metrics)
-    names = None if metrics is None else list(named_metrics)
+    metrics_by_name = get_metrics_by_name(metrics)
+    validate_eval_setup(rows, queries, metrics_by_name)
+    names = None if metrics is None else list(metrics_by_name)
     requests = []
     labels = []
-    selected_metrics = []
+    metric_names_by_query = []
     for row in rows:
         row_queries = (
             queries if queries is not None else [Query(text=row["query"], options=row["options"])]
@@ -144,8 +144,10 @@ def create_eval_requests(data, *, queries, metrics):
         for query, label in zip(row_queries, row_labels, strict=True):
             validate_label(label, num_options=len(query.options))
             labels.append(label)
-            selected_metrics.append(select_metrics(label, row.get("metrics", names), named_metrics))
-    return requests, labels, selected_metrics, named_metrics
+            metric_names_by_query.append(
+                select_metric_names(label, row.get("metrics", names), metrics_by_name)
+            )
+    return requests, labels, metric_names_by_query, metrics_by_name
 
 
 # --- Scoring and calibration -------------------------------------------------
@@ -196,7 +198,7 @@ def compute_calibration(
 
 
 def score_evaluation(  # noqa: PLR0913 -- shared evaluation inputs.
-    probabilities, *, requests, labels, selected_metrics, named_metrics, calibration_bins
+    probabilities, *, requests, labels, metric_names_by_query, metrics_by_name, calibration_bins
 ):
     """Score ordered query probabilities identically online and offline."""
     queries = [query for request in requests for query in request.queries]
@@ -208,8 +210,8 @@ def score_evaluation(  # noqa: PLR0913 -- shared evaluation inputs.
         for query, values in zip(queries, probabilities, strict=True)
     ]
     scores = {}
-    for name, metric in named_metrics.items():
-        indices = [index for index, names in enumerate(selected_metrics) if name in names]
+    for name, metric in metrics_by_name.items():
+        indices = [index for index, names in enumerate(metric_names_by_query) if name in names]
         if indices:
             scores[name] = metric(
                 [probabilities[index] for index in indices],
@@ -242,7 +244,7 @@ def evaluate(model, *, data, queries=None, metrics=None, calibration_bins=10):
         message = "calibration_bins must be a positive integer."
         raise ValueError(message)
 
-    requests, labels, selected_metrics, named_metrics = create_eval_requests(
+    requests, labels, metric_names_by_query, metrics_by_name = create_eval_requests(
         data, queries=queries, metrics=metrics
     )
     predictions = [prediction for results in model.query(requests) for prediction in results]
@@ -255,7 +257,7 @@ def evaluate(model, *, data, queries=None, metrics=None, calibration_bins=10):
         probabilities,
         requests=requests,
         labels=labels,
-        selected_metrics=selected_metrics,
-        named_metrics=named_metrics,
+        metric_names_by_query=metric_names_by_query,
+        metrics_by_name=metrics_by_name,
         calibration_bins=calibration_bins,
     )

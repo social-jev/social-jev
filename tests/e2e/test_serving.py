@@ -19,7 +19,7 @@ from transformers import PreTrainedTokenizerFast
 from social_jev import Processor, Query, Request, SocialJev
 from social_jev.data import (
     CollateStep,
-    Encoded,
+    EncodedRequests,
     PromptBatch,
     TokenizedSample,
     TokenizeStep,
@@ -205,7 +205,7 @@ def test_readiness_rejects_another_server_with_the_same_model():
     engine.queue.start()
     try:
         with pytest.raises(RuntimeError, match="Another server"):
-            engine.wait_ready()
+            engine.wait_until_ready()
     finally:
         engine.queue.close(engine.client.close)
 
@@ -338,8 +338,12 @@ def prompt_batches(engine, prompts):
 
 
 async def submit_prompts(engine, prompts):
-    requests = engine.prepare_requests(prompt_batches(engine, prompts))
-    return [score async for scores in engine.queue.ordered_results(requests) for score in scores]
+    submission_batches = engine.prepare_submissions(prompt_batches(engine, prompts))
+    return [
+        score
+        async for scores in engine.queue.ordered_results(submission_batches)
+        for score in scores
+    ]
 
 
 def submission_server(strategy="option"):
@@ -438,13 +442,13 @@ def test_http_batches_preserve_whole_prompts(monkeypatch):
     monkeypatch.setenv("SOCIAL_JEV_MAX_OUTSTANDING_TOKENS", "12")
     client = submission_server()
     inputs = [prompt_with_length(i, length) for i, length in enumerate([4, 4, 4, 9, 13, 5, 7])]
-    batches = [
-        request
-        for batch in client.prepare_requests(prompt_batches(client, inputs))
-        for request in batch
+    submissions = [
+        submission
+        for batch in client.prepare_submissions(prompt_batches(client, inputs))
+        for submission in batch
     ]
-    assert [request.token_count for request in batches] == [8, 4, 9, 13, 12]
-    assert [sample for request in batches for sample in request.payload] == inputs
+    assert [submission.token_count for submission in submissions] == [8, 4, 9, 13, 12]
+    assert [sample for submission in submissions for sample in submission.payload] == inputs
 
 
 @pytest.mark.parametrize(("concurrency", "budget"), [(2, 100), (4, 8)])
@@ -545,9 +549,9 @@ def test_partial_posts_share_the_prompt_budget(monkeypatch):
     engine = submission_server()
     prompts = [prompt_with_length(i) for i in range(5)]
     assert [
-        request.prompt_count
-        for batch in engine.prepare_requests(prompt_batches(engine, prompts))
-        for request in batch
+        submission.prompt_count
+        for batch in engine.prepare_submissions(prompt_batches(engine, prompts))
+        for submission in batch
     ] == [3, 2]
     both_running = asyncio.Event()
     active = []
@@ -601,7 +605,7 @@ def test_preparation_and_decoding_overlap_http(monkeypatch, strategy):  # noqa: 
 
     async def run():
         client.submit_options = client.submit_states = submit
-        encoded = Encoded(prompt_batches(client, prompts()), requests)
+        encoded = EncodedRequests(prompt_batches(client, prompts()), requests)
         async with asyncio.timeout(10):
             client.queue.loop = asyncio.get_running_loop()
             results = Processor.__new__(Processor).adecode(client.aprocess(encoded.inputs), encoded)
@@ -723,7 +727,7 @@ def test_online_shutdown_drains_pending_submissions_before_closing_http(monkeypa
         client.stop()
     assert events == ["cancel", "close"]
     assert not client.queue.thread.is_alive()
-    assert client.queue.outstanding_requests == 0
+    assert client.queue.outstanding_submissions == 0
     with pytest.raises(RuntimeError, match="stopped"):
         next(scores)
 

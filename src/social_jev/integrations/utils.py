@@ -19,7 +19,7 @@ def remote_requirements(requirements: list[str]) -> list[str]:
 
 
 @contextmanager
-def write_temporary_pickled_arguments(serialized_call):
+def temporary_arguments_file(serialized_call):
     """A temporary argument file for upload to a remote job."""
     with TemporaryDirectory(prefix="socialjev-arguments-") as directory:
         arguments_path = Path(directory, "arguments.pkl")
