@@ -39,6 +39,9 @@ class Backbone(torch.nn.Module):
     def __init__(self, **_kwargs):
         super().__init__()
 
+    def load_weights(self, weights):
+        return {name for name, _ in weights}
+
 
 @pytest.fixture
 def state_worker(monkeypatch):
@@ -67,7 +70,9 @@ def state_worker(monkeypatch):
         },
         "vllm.v1.worker.gpu.model_states.default": {"DefaultModelState": DefaultState},
         "vllm.model_executor.layers.pooler": {"Pooler": torch.nn.Module},
-        "vllm.model_executor.model_loader.weight_utils": {"default_weight_loader": None},
+        "vllm.model_executor.model_loader.weight_utils": {
+            "default_weight_loader": torch.Tensor.copy_
+        },
         "vllm.model_executor.models.adapters": {"as_embedding_model": lambda cls: cls},
         "vllm.model_executor.models.qwen3": {"Qwen3ForCausalLM": Backbone},
     }
@@ -138,7 +143,7 @@ def test_model_selects_batch_preparation(state_worker, state_split):
     if state_split:
         config.state_split_attention_backend = "flex"
     settings = SimpleNamespace(
-        model_config=SimpleNamespace(hf_config=config),
+        model_config=SimpleNamespace(hf_config=config, trust_remote_code=False),
         use_v2_model_runner=state_split,
         with_hf_config=lambda *_args, **_kwargs: config,
     )
@@ -186,6 +191,40 @@ def test_state_warmup(state_worker, backend, monkeypatch):
     request.req_id = "real-passage"
     with pytest.raises(InferenceError, match="requires an attention layout"):
         state.add_request(1, request)
+
+
+@torch.no_grad()
+def test_custom_head_scores_the_same_options_in_both_layouts(state_worker, custom_model):
+    config = custom_model.config
+    settings = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=config, trust_remote_code=True),
+        with_hf_config=lambda *_args, **_kwargs: config,
+    )
+    model = state_worker.pooling.PoolingModel(vllm_config=settings)
+    custom_model.decision_head.scale.fill_(3.0)
+    weights = custom_model.state_dict()
+    model.load_weights(weights.items())
+    pooler = model.pooler
+    torch.testing.assert_close(
+        pooler.decision_head.state_dict(), custom_model.decision_head.state_dict()
+    )
+    hidden = torch.randn(10, custom_model.config.backbone_config.hidden_size)
+    positions = torch.tensor([1, 3, 4, 7, 9])
+    expected = torch.cat([custom_model.decision_head(hidden[i : i + 1]) for i in positions])
+
+    cursor = SimpleNamespace(last_token_indices_gpu=positions)
+    option_scores = pooler(hidden, SimpleNamespace(get_pooling_cursor=lambda: cursor))
+    pooler.state_split_metadata = SimpleNamespace(option_positions=positions, option_counts=[2, 3])
+    state_scores = pooler(hidden, None)
+
+    assert [len(row) for row in option_scores] == [1] * 5
+    assert [len(row) for row in state_scores] == [2, 3]
+    torch.testing.assert_close(torch.cat(option_scores), expected)
+    torch.testing.assert_close(torch.cat(state_scores), expected)
+
+    del weights["decision_head.scale"]
+    with pytest.raises(ConfigurationError, match="scale"):
+        model.load_weights(weights.items())
 
 
 def test_score_reordered_states(state_worker):

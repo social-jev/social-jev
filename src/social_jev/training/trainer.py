@@ -12,6 +12,7 @@ from unittest.mock import patch
 import torch
 import torch.distributed as dist
 
+from ..model import SocialJevSpec
 from .loss import FocalLoss, Loss
 from .lr_schedule import LRSchedule, WarmupStableDecay
 
@@ -78,7 +79,8 @@ class Trainer:
         self,
         config: Trainer.Config,
         *,
-        model: str | Path,
+        model: str | Path | SocialJevSpec,
+        trust_remote_code: bool = False,
         trainset,
         valset=None,
         evals: dict[str, OnlineEval] | None = None,
@@ -86,7 +88,8 @@ class Trainer:
         run_dir: str | Path | None = None,
     ):
         self.config = config
-        self.model = model
+        self.model = model if isinstance(model, SocialJevSpec) else SocialJevSpec(model)
+        self.trust_remote_code = trust_remote_code
         self.revision = revision
         self.trainset = trainset
         self.valset = valset
@@ -106,10 +109,11 @@ class Trainer:
             message = "TorchTitan training requires a CUDA device."
             raise RuntimeError(message)
 
+        backbone = self.model.backbone
         checkpoint = (
-            Path(self.model).expanduser().resolve()
-            if isinstance(self.model, Path)
-            else Path(snapshot_download(str(self.model), revision=self.revision))
+            backbone.expanduser().resolve()
+            if isinstance(backbone, Path)
+            else Path(snapshot_download(backbone, revision=self.revision))
         )
         environment = {}
         if "LOCAL_RANK" not in os.environ:
@@ -132,12 +136,14 @@ class Trainer:
             trained = None
             try:
                 trainer = TitanTrainer.from_checkpoint(
-                    checkpoint,
-                    self.config,
-                    self.trainset,
-                    self.valset,
-                    self.evals,
-                    self.run_dir,
+                    checkpoint=checkpoint,
+                    config=self.config,
+                    trainset=self.trainset,
+                    valset=self.valset,
+                    evals=self.evals,
+                    run_dir=self.run_dir,
+                    decision_head=self.model.decision_head,
+                    trust_remote_code=self.trust_remote_code,
                 )
                 trainer.checkpointer.load()
                 if final_save_to is None and dist.get_rank() == 0:

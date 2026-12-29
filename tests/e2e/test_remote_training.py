@@ -86,7 +86,7 @@ import sys
 from pathlib import Path
 
 import torch
-from social_jev import SocialJev
+from social_jev import SocialJev, SocialJevSpec
 from social_jev.integrations.core import ComputeProvider, execute_decorated_user_function
 from social_jev.training import TrainConfig
 from social_jev.training.trainer import Trainer
@@ -94,11 +94,13 @@ from social_jev.training.trainer import Trainer
 
 def capture_training(self, *, final_save_to):
     rank = os.environ["RANK"]
+    head = self.model.decision_head.load_class()(8)
     (self.run_dir / f"rank-{rank}.json").write_text(json.dumps({
         "rank": rank,
         "world_size": os.environ["WORLD_SIZE"],
         "samples": list(self.trainset()),
-        "model": self.model,
+        "model": self.model.backbone,
+        "head_shape": list(head(torch.ones(4, 8)).shape),
         "steps": self.config.steps,
         "final_save_to": final_save_to,
     }))
@@ -125,10 +127,10 @@ class LocalProvider(ComputeProvider):
 
 
 @LocalProvider()
-def workflow(directory):
+def workflow(directory, model):
     with (directory / "workflow.log").open("a") as output:
         output.write("before training\\n")
-    SocialJev.train(model="model", config=TrainConfig(steps=7), trainset=lambda: iter(["sample"]),
+    SocialJev.train(model=model, config=TrainConfig(steps=7), trainset=lambda: iter(["sample"]),
                     run_dir=directory, final_save_to="org/repo")
     with (directory / "workflow.log").open("a") as output:
         output.write("after training\\n")
@@ -137,7 +139,16 @@ def workflow(directory):
 
 if __name__ == "__main__":
     torch.cuda.device_count = lambda: int(sys.argv[2])
-    assert workflow(Path(sys.argv[1])) == "finished"
+    class LocalHead(torch.nn.Module):
+        def __init__(self, hidden_size):
+            super().__init__()
+            self.linear = torch.nn.Linear(hidden_size, 1)
+
+        def forward(self, hidden):
+            return self.linear(hidden).squeeze(-1)
+
+    spec = SocialJevSpec(backbone="model", decision_head=LocalHead)
+    assert workflow(Path(sys.argv[1]), spec) == "finished"
 """)
     for count in (1, 2):
         directory = tmp_path / str(count)
@@ -154,6 +165,7 @@ if __name__ == "__main__":
                 "world_size": str(count),
                 "samples": ["sample"],
                 "model": "model",
+                "head_shape": [4],
                 "steps": 7,
                 "final_save_to": "org/repo",
             }

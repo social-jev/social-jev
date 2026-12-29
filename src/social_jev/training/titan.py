@@ -38,7 +38,8 @@ from torchtitan.trainer import Trainer as TorchTitanTrainer
 from transformers import AutoTokenizer
 
 from ..data import SampleStep, packed_batches
-from ..model import SocialJevModel, is_dcp_checkpoint
+from ..exceptions import ConfigurationError
+from ..model import DecisionHead, SocialJevModel, is_dcp_checkpoint
 from .evaluation import ValAndEvalOrchestrator, autocast
 from .logging import Logger, metadata_metrics
 from .loss import Loss  # noqa: TC001 -- runtime configuration field type.
@@ -148,10 +149,14 @@ class TitanLoader(BaseDataLoader):
 class TitanModel(SocialJevModel, Configurable):
     """Adapt the existing Transformers model to TorchTitan's construction hooks."""
 
+    has_new_head = False
+
     @dataclass(kw_only=True, slots=True)
     class Config(BaseModel.Config):
         checkpoint: str
         train_backbone: bool
+        decision_head: DecisionHead.Spec | None = None
+        trust_remote_code: bool = False
 
         def update_from_config(self, *, config, **kwargs):
             """Read architecture settings from the checkpoint."""
@@ -163,7 +168,21 @@ class TitanModel(SocialJevModel, Configurable):
             return count, 6 * count + 12 * config.num_hidden_layers * config.hidden_size * seq_len
 
     def __init__(self, config):
-        super().__init__(SocialJevModel.Config.from_pretrained(config.checkpoint))
+        model_config = SocialJevModel.Config.from_pretrained(config.checkpoint)
+        if config.decision_head is None:
+            head_class = model_config.decision_head_config.load_saved_class(
+                trust_remote_code=config.trust_remote_code
+            )
+        else:
+            if is_dcp_checkpoint(Path(config.checkpoint)):
+                message = "Cannot replace the decision head on resume. Start from an HF export."
+                raise ConfigurationError(message)
+            model_config.replace_decision_head(config.decision_head)
+            head_class = config.decision_head.load_class()
+
+        super().__init__(model_config, decision_head_class=head_class)
+        # transformers calls init_weights before torchtitan allocates the training tensors
+        self.has_new_head = config.decision_head is not None
         self.backbone.set_attn_implementation("flex_attention")
         self.backbone.requires_grad_(config.train_backbone)
 
@@ -171,10 +190,26 @@ class TitanModel(SocialJevModel, Configurable):
         """The Transformers layers use the torch module interface."""
 
     def init_weights(self, *, buffer_device=None):
-        """Restore the rotary buffers discarded by meta construction."""
+        """Initialize tensors that will not be restored from the checkpoint."""
         rotary = self.backbone.rotary_emb
         with torch.device(buffer_device or rotary.inv_freq.device):
             self.backbone.rotary_emb = type(rotary)(rotary.config)
+
+        if self.has_new_head:
+            self.initialize_decision_head()
+
+    def initialize_decision_head(self) -> None:
+        """Initialize the replacement head on rank zero and share its weights across ranks."""
+        distributed = dist.is_initialized() and dist.get_world_size() > 1
+        weights = {}
+        if not distributed or dist.get_rank() == 0:
+            head_class = type(self.decision_head)
+            weights = head_class(self.config.decision_head_config.input_dim).state_dict()
+        set_model_state_dict(
+            self.decision_head,
+            weights,
+            options=StateDictOptions(full_state_dict=True, broadcast_from_rank0=distributed),
+        )
 
     def to_hf(self, tokenizer) -> SocialJevModel | None:
         """Collect an ordinary Transformers model on rank zero."""
@@ -190,7 +225,9 @@ class TitanModel(SocialJevModel, Configurable):
                 weights[name] = tensor.to(dtype=torch.bfloat16)
         # attach collected tensors without allocating another set of weights
         with torch.device("meta"):
-            model = SocialJevModel(deepcopy(self.config))
+            model = SocialJevModel(
+                deepcopy(self.config), decision_head_class=type(self.decision_head)
+            )
         model.load_state_dict(weights, assign=True)
         # checkpoints omit these nonpersistent rotary buffers
         rotary = model.backbone.rotary_emb
@@ -236,12 +273,7 @@ class TrainingCheckpointManager(CheckpointManager):
             return False
         assert self.initial_load_path is not None
         if self.initial_load_in_hf:
-            weights = get_model_state_dict(self.model)
-            dcp.load(
-                weights,
-                storage_reader=dcp.HuggingFaceStorageReader(self.initial_load_path),
-            )
-            set_model_state_dict(self.model, weights)
+            self.load_hf_weights(self.initial_load_path)
         else:
             # titan selects and restores all registered training state
             self.dcp_load(
@@ -252,6 +284,18 @@ class TrainingCheckpointManager(CheckpointManager):
             )
         self.loaded = True
         return True
+
+    def load_hf_weights(self, path: str) -> None:
+        """Load only the backbone weights when training a new decision head."""
+        weights = get_model_state_dict(self.model)
+        pretrained = weights
+        if self.model.has_new_head:
+            pretrained = {
+                name: value for name, value in weights.items() if name.startswith("backbone.")
+            }
+        dcp.load(pretrained, storage_reader=dcp.HuggingFaceStorageReader(path))
+        weights.update(pretrained)
+        set_model_state_dict(self.model, weights)
 
     def save(self, curr_step, last_step=False):
         """Save training state and its configuration/tokenizer assets."""
@@ -400,6 +444,9 @@ class TitanTrainer(TorchTitanTrainer):
         valset,
         evals: dict[str, OnlineEval],
         run_dir,
+        *,
+        decision_head: DecisionHead.Spec | None = None,
+        trust_remote_code: bool = False,
     ):
         """Build the training runtime for the supplied checkpoint and datasets.
 
@@ -410,6 +457,8 @@ class TitanTrainer(TorchTitanTrainer):
             valset: Optional callable supplying validation samples.
             evals: Named benchmarks evaluated during training.
             run_dir: Directory for training logs and checkpoints.
+            decision_head: Optional replacement for the checkpoint's head.
+            trust_remote_code: Allow the saved head's Python code to run.
 
         Returns:
             A configured TorchTitan trainer, ready to load its checkpoint.
@@ -450,6 +499,8 @@ class TitanTrainer(TorchTitanTrainer):
                 model=TitanModel.Config(
                     checkpoint=str(checkpoint),
                     train_backbone=config.backbone_lr is not None,
+                    decision_head=decision_head,
+                    trust_remote_code=trust_remote_code,
                 ),
                 parallelize_fn=partial(parallelize, compute_dtype=getattr(torch, config.dtype)),
                 pipelining_fn=None,
