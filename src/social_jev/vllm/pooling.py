@@ -22,27 +22,29 @@ from .batching import StateSplitModelState
 
 
 class ScalarPooler(Pooler):
-    """Apply the trained decision head to completed candidates' terminal tokens.
+    """The vLLM pooler that scores each option at its final token.
 
     Args:
         config: Checkpoint backbone and trained head settings.
+        trust_remote_code: Allow the saved head's Python code to run.
 
     Examples:
         >>> pooler = ScalarPooler(config)  # doctest: +SKIP
     """
 
-    def __init__(self, config):
-        """Create the replicated scalar head on the worker's allocation device."""
+    def __init__(self, config, *, trust_remote_code: bool = False):
         super().__init__()
         self.state_split_metadata = None
-        self.decision_head = DecisionHead(config.decision_head_config)
+        head_config = config.decision_head_config
+        head_class = head_config.load_saved_class(trust_remote_code=trust_remote_code)
+        self.decision_head = DecisionHead.from_config(head_config, head_class=head_class)
 
     def get_supported_tasks(self):
         """Expose scalar logits through vLLM's pooling transport."""
         return {"embed"}
 
     def forward(self, hidden_states, pooling_metadata):
-        """Select the final token and return raw logits without normalization."""
+        """Score all options in the batch and group the scores by prompt."""
         batch = self.state_split_metadata
         self.state_split_metadata = None
         if batch is None:
@@ -50,7 +52,7 @@ class ScalarPooler(Pooler):
         else:
             indices = batch.option_positions
         hidden = hidden_states[indices]
-        dtype = next(self.decision_head.parameters()).dtype
+        dtype = next(self.decision_head.parameters(), hidden).dtype
         scores = self.decision_head(hidden.to(dtype)).float()
         return list(scores.split(1 if batch is None else batch.option_counts))
 
@@ -80,7 +82,9 @@ class PoolingModel(as_embedding_model(Qwen3ForCausalLM)):  # ty: ignore[unsuppor
             config.backbone_config, architectures=["Qwen3ForCausalLM"]
         )
         super().__init__(vllm_config=backbone_view, prefix=prefix)
-        self.pooler = ScalarPooler(config)
+        self.pooler = ScalarPooler(
+            config, trust_remote_code=vllm_config.model_config.trust_remote_code
+        )
         self.state_split = state_split
 
     def get_model_state_cls(self):
@@ -90,17 +94,21 @@ class PoolingModel(as_embedding_model(Qwen3ForCausalLM)):  # ty: ignore[unsuppor
     def load_weights(self, weights):
         """Route backbone weights to native loading and head weights to the pooler."""
         loaded_head = set()
-        parameters = dict(self.pooler.decision_head.named_parameters())
+        # custom heads can store persistent buffers alongside their parameters
+        head_tensors = self.pooler.decision_head.state_dict(keep_vars=True)
 
         def backbone_weights():
             """Consume the checkpoint once while loading the trained head parameters."""
             for name, value in weights:
                 if name.startswith("decision_head."):
                     suffix = name.removeprefix("decision_head.")
-                    default_weight_loader(parameters[suffix], value)
+                    default_weight_loader(head_tensors.pop(suffix), value)
                     loaded_head.add(f"pooler.decision_head.{suffix}")
                 else:
                     yield name.replace("backbone.", "model.", 1), value
 
         loaded = super().load_weights(backbone_weights())
+        if head_tensors:
+            message = f"Missing decision head tensors: {sorted(head_tensors)}"
+            raise ConfigurationError(message)
         return loaded | loaded_head

@@ -20,10 +20,19 @@ pytestmark = [
 
 
 @requires_gpu
+@pytest.mark.parametrize(
+    ("custom", "splitting_strategy"), [(False, "option"), (True, "option"), (True, "state")]
+)
 @pytest.mark.filterwarnings("ignore:(FA4 |Could not import FlashAttention).*Using .*:UserWarning")
 def test_native_vllm_checkpoint_loading_offline_and_online(  # noqa: C901 -- Exercise both native backend lifecycles.
     checkpoint,
+    custom_model,
+    custom,
+    splitting_strategy,
 ):
+    if custom:
+        custom_model.decision_head.scale.fill_(3.0)
+        custom_model.save_pretrained(checkpoint)
     request = Request(state=" ".join(["S"] * 80), queries=[Query(text="Q", options=["A", "B"])])
     items = [
         request,
@@ -38,13 +47,14 @@ def test_native_vllm_checkpoint_loading_offline_and_online(  # noqa: C901 -- Exe
 import json
 import sys
 from social_jev import Request, SocialJev
-model = SocialJev.from_pretrained(sys.argv[1])
+model = SocialJev.from_pretrained(sys.argv[1], trust_remote_code=sys.argv[2] == "True")
 items = [Request.model_validate(item) for item in json.load(sys.stdin)]
 results = model.query(items)
 print(json.dumps([[result.probabilities for result in group] for group in results]))
 model.stop()
 """,
             str(checkpoint),
+            str(custom),
         ],
         input=json.dumps([item.model_dump() for item in items]),
         capture_output=True,
@@ -74,10 +84,11 @@ model.stop()
         model = SocialJev.from_pretrained(
             checkpoint,
             backend="vllm",
-            splitting_strategy="option",
+            splitting_strategy=splitting_strategy,
             serve=serve,
-            max_num_batched_tokens=16,
+            max_num_batched_tokens=16 if splitting_strategy == "option" else 512,
             max_num_seqs=1,
+            **({"trust_remote_code": True} if custom else {}),
         )
         try:
             actual = model.query(request)
