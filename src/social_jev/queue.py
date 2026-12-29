@@ -124,7 +124,7 @@ class InferenceQueue:
 
     # --- Concurrent submission and ordered delivery --------------------------
 
-    def start_submission_task(self, submit_requests):
+    def start_producer_task(self, submit_requests):
         if self.stopping:
             message = "Inference has stopped"
             raise InferenceError(message)
@@ -171,7 +171,7 @@ class InferenceQueue:
                         submission_tasks.append(task)
                         submission_available.set()
 
-        producer_task = self.start_submission_task(submit_requests)
+        producer_task = self.start_producer_task(submit_requests)
         producer_task.add_done_callback(lambda _: submission_available.set())
         try:
             while submission_tasks or not producer_task.done():
