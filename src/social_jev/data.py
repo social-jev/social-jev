@@ -90,7 +90,7 @@ class Sample:
         InvalidRequestError: The labels do not match the questions or options.
 
     Examples:
-        >>> from social_jev.training import Sample
+        >>> from social_jev import Sample
         >>> sample = Sample(
         ...     messages=[
         ...         {"role": "state", "content": "Two bus routes opened."},
@@ -143,8 +143,7 @@ class Sample:
             An unlabeled sample with options in the original order.
 
         Examples:
-            >>> from social_jev import Query, Request
-            >>> from social_jev.training import Sample
+            >>> from social_jev import Query, Request, Sample
             >>> topic = Query("Which policy area?", ["Transport", "Education"])
             >>> sample = Sample.from_request(Request(state="More buses.", queries=[topic]))
             >>> sample.messages[-1]
@@ -878,7 +877,7 @@ class Processor:
             The Jinja template used to format documents, questions and options.
 
         Examples:
-            >>> from social_jev import Processor
+            >>> from social_jev.data import Processor
             >>> print("messages" in Processor.template())
             True
         """

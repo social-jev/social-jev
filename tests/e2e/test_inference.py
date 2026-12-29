@@ -7,8 +7,8 @@ import torch
 from pydantic import ValidationError
 from transformers import AutoConfig, AutoTokenizer, PreTrainedTokenizerFast
 
-from social_jev import Processor, Query, Request, SocialJev
-from social_jev.data import FormatStep, Sample, SampleStep, TokenizedSample, packed_batches
+from social_jev import Query, Request, Sample, SocialJev
+from social_jev.data import FormatStep, Processor, SampleStep, TokenizedSample, packed_batches
 from social_jev.exceptions import ConfigurationError, InferenceError
 
 

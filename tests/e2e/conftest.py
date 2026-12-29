@@ -5,7 +5,8 @@ from tokenizers import Tokenizer, models, pre_tokenizers
 from torch import nn
 from transformers import PreTrainedTokenizerFast
 
-from social_jev import Processor, SocialJevSpec
+from social_jev import SocialJevSpec
+from social_jev.data import Processor
 from social_jev.model import SocialJevModel
 
 
