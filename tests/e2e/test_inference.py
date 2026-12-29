@@ -357,10 +357,10 @@ def test_transformers_prepares_the_next_batch_during_inference(checkpoint, monke
     model = SocialJev.from_pretrained(checkpoint, batch_size=2)
     first_forward = Event()
     second_prepared = Event()
-    prepare_requests = model.engine.prepare_requests
+    prepare_submissions = model.engine.prepare_submissions
 
     def observe_preparation(batches):
-        submissions = prepare_requests(batches)
+        submissions = prepare_submissions(batches)
         yield next(submissions)
         assert first_forward.wait(5)
         second_batch = next(submissions)
@@ -372,7 +372,7 @@ def test_transformers_prepares_the_next_batch_during_inference(checkpoint, monke
         first_forward.set()
         assert second_prepared.wait(5)
 
-    monkeypatch.setattr(model.engine, "prepare_requests", observe_preparation)
+    monkeypatch.setattr(model.engine, "prepare_submissions", observe_preparation)
     model.engine.model.register_forward_pre_hook(wait_for_preparation)
     try:
         assert model.processor.inference_config is model.engine.queue.inference_config

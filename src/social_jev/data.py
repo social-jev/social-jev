@@ -426,7 +426,7 @@ class PromptBatch:
 
 
 @dataclass
-class Encoded:
+class EncodedRequests:
     """Candidate inputs and their document/question output grouping."""
 
     inputs: CollateStep[PromptBatch]
@@ -805,7 +805,7 @@ class Processor:
         """Read the bundled linear-head template used when exporting checkpoints."""
         return files("social_jev").joinpath("templates/messages.jinja").read_text()
 
-    def encode(self, requests: Request | Iterable[Request]) -> Encoded:
+    def encode(self, requests: Request | Iterable[Request]) -> EncodedRequests:
         """Prepare a single-use iterator over unpadded candidate sequences."""
         if isinstance(requests, Request):
             requests = [requests]
@@ -832,10 +832,12 @@ class Processor:
             batch_type=PromptBatch,
             max_tokens=self.inference_config.max_outstanding_tokens,
         )
-        return Encoded(batches, requests if isinstance(requests, list) else pending_requests)
+        return EncodedRequests(
+            batches, requests if isinstance(requests, list) else pending_requests
+        )
 
     @staticmethod
-    def decode(scores: Iterable[float], encoded: Encoded) -> Iterator[list[QueryResult]]:
+    def decode(scores: Iterable[float], encoded: EncodedRequests) -> Iterator[list[QueryResult]]:
         """Yield results for each request as its scores become available."""
         try:
             yield from encoded.results(scores)
@@ -844,7 +846,7 @@ class Processor:
                 scores.close()
 
     async def adecode(
-        self, score_batches: AsyncGenerator[list[float]], encoded: Encoded
+        self, score_batches: AsyncGenerator[list[float]], encoded: EncodedRequests
     ) -> AsyncGenerator[list[QueryResult]]:
         """A request can span several score batches under option splitting."""
         remaining_scores: deque[float] = deque()

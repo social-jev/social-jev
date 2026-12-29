@@ -21,7 +21,7 @@ from ..model import DecisionHead
 from .batching import StateSplitModelState
 
 
-class ScalarPooler(Pooler):
+class DecisionHeadPooler(Pooler):
     """The vLLM pooler that scores each option at its final token.
 
     Args:
@@ -29,7 +29,7 @@ class ScalarPooler(Pooler):
         trust_remote_code: Allow the saved head's Python code to run.
 
     Examples:
-        >>> pooler = ScalarPooler(config)  # doctest: +SKIP
+        >>> pooler = DecisionHeadPooler(config)  # doctest: +SKIP
     """
 
     def __init__(self, config, *, trust_remote_code: bool = False):
@@ -82,7 +82,7 @@ class PoolingModel(as_embedding_model(Qwen3ForCausalLM)):  # ty: ignore[unsuppor
             config.backbone_config, architectures=["Qwen3ForCausalLM"]
         )
         super().__init__(vllm_config=backbone_view, prefix=prefix)
-        self.pooler = ScalarPooler(
+        self.pooler = DecisionHeadPooler(
             config, trust_remote_code=vllm_config.model_config.trust_remote_code
         )
         self.state_split = state_split

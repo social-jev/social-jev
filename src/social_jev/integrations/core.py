@@ -192,15 +192,15 @@ class RemoteInferenceClient:
         response = await self.client.request("POST", "query", body=body)
         return QUERY_RESULTS.validate_json(response)
 
-    def prepare_requests(self, requests):
+    def prepare_submissions(self, requests):
         for batch in batched(requests, self.queue.inference_config.submission_batch_size):
             yield [Submission(payload=list(batch), prompt_count=len(batch), token_count=0)]
 
     def query(self, requests):
-        return self.queue.submit(self.prepare_requests(requests))
+        return self.queue.submit(self.prepare_submissions(requests))
 
     async def aquery(self, requests):
-        responses = self.queue.asubmit(self.prepare_requests(requests))
+        responses = self.queue.asubmit(self.prepare_submissions(requests))
         async with aclosing(responses):
             async for predictions in responses:
                 for prediction in predictions:

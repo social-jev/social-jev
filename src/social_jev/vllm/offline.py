@@ -52,19 +52,19 @@ class OfflineVLLM(InferenceEngine):
         self.max_model_len = self.llm.model_config.max_model_len
 
     @override
-    def prepare_requests(self, batches):
+    def prepare_submissions(self, batches):
         """Tokenization and layout construction run outside the vLLM event loop."""
         while (batch := batches.next()) is not None:
             yield [
                 Submission(
-                    payload=(prompt.ids, self.parameters(prompt)),
+                    payload=(prompt.ids, self.pooling_params_for_prompt(prompt)),
                     prompt_count=1,
                     token_count=len(prompt),
                 )
                 for prompt in batch.prompts
             ]
 
-    def parameters(self, prompt: TokenizedSample):
+    def pooling_params_for_prompt(self, prompt: TokenizedSample):
         if self.splitting_strategy == "state":
             return state_pooling_params(prompt, self.attention_backend)
         return self.pooling_params
