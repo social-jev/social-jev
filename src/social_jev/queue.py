@@ -43,6 +43,8 @@ class InferenceQueue:
         self.stopping = False
         self.shutdown_lock = threading.Lock()
 
+    # --- Startup and shutdown ------------------------------------------------
+
     @staticmethod
     def run_event_loop(loop):
         try:
@@ -87,6 +89,8 @@ class InferenceQueue:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
+    # --- Submission limits ---------------------------------------------------
+
     async def acquire_submission_capacity(self, prompt_count: int, token_count: int):
         # One oversized prompt can run alone.
         while (
@@ -117,6 +121,8 @@ class InferenceQueue:
         # TaskGroup ignores a cancelled child, but its missing result invalidates this call.
         if completed.cancelled() and not submission_task.cancelling():
             submission_task.cancel()
+
+    # --- Concurrent submission and ordered delivery --------------------------
 
     def start_submission_task(self, submit_requests):
         if self.stopping:
@@ -197,6 +203,8 @@ class InferenceQueue:
             results.extend(completed.result())
             available_result_slots.release()
         return results
+
+    # --- Synchronous and asynchronous iteration ------------------------------
 
     def next_response(self, responses):
         async def receive():

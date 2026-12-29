@@ -13,6 +13,8 @@ from vllm.v1.attention.backends.flex_attention import (
     FlexAttentionMetadataBuilder,
 )
 
+# --- FlexAttention settings and masks ----------------------------------------
+
 
 def flex_attention_settings(architecture):
     # We measured A100, L40S, H100 and B200. Devices with the same compute
@@ -140,15 +142,12 @@ def flex_mask(bounds, device, block_shape):
     )
 
 
+# --- Batch token offsets -----------------------------------------------------
+
+
 def cumulative_lengths(lengths):
     """Convert lengths to offsets, e.g. [3, 5, 2] becomes [0, 3, 8, 10]."""
     return np.asarray([0, *np.cumsum(lengths)], dtype=np.int32)
-
-
-def build_flex_batch_attention_layout(layouts, lengths, device):
-    bounds = batch_bounds(layouts, lengths)
-    block_shape, forward = flex_settings_for_device(device)
-    return flex_mask(bounds, device, block_shape), forward
 
 
 def batch_bounds(layouts, lengths):
@@ -163,6 +162,9 @@ def batch_bounds(layouts, lengths):
             for offset, layout in zip(cumulative_lengths(lengths)[:-1], layouts, strict=True)
         ]
     )
+
+
+# --- State splitting in vLLM -------------------------------------------------
 
 
 class StateSplitAttention(FlexAttentionImpl):
@@ -221,6 +223,15 @@ class StateSplitBackend(FlexAttentionBackend):
     @staticmethod
     def get_impl_cls():
         return StateSplitAttention
+
+
+# --- Batch layouts by attention backend --------------------------------------
+
+
+def build_flex_batch_attention_layout(layouts, lengths, device):
+    bounds = batch_bounds(layouts, lengths)
+    block_shape, forward = flex_settings_for_device(device)
+    return flex_mask(bounds, device, block_shape), forward
 
 
 def build_fa4_batch_attention_layout(layouts, lengths, device):

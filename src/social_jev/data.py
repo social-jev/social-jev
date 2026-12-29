@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
 
 
-# --- Labels ------------------------------------------------------------------
+# --- Label validation and interpretation -------------------------------------
 
 
 def validate_label(label: QueryLabel, *, num_options: int) -> None:
@@ -71,7 +71,7 @@ def index_of_correct_option(label: QueryLabel) -> int:
     return next(index for index, probability in enumerate(label) if probability == 1)
 
 
-# --- Data objects ------------------------------------------------------------
+# --- Raw and tokenized samples -----------------------------------------------
 
 
 @dataclass
@@ -299,6 +299,9 @@ class TokenizedSample:
         yield chunk
 
 
+# --- Training and inference batches ------------------------------------------
+
+
 @dataclass
 class InferenceBatch:
     """Padded option sequences for ordinary Transformers inference."""
@@ -419,6 +422,9 @@ class PromptBatch:
         return cls(samples, sum(map(len, samples)))
 
 
+# --- Prediction reconstruction -----------------------------------------------
+
+
 @dataclass
 class Encoded:
     """Candidate inputs and their document/question output grouping."""
@@ -456,7 +462,7 @@ class Encoded:
             raise InferenceError(message)
 
 
-# --- Pipeline steps ----------------------------------------------------------
+# --- Data pipeline steps -----------------------------------------------------
 
 
 class Step[T](ABC):
@@ -745,7 +751,7 @@ class CollateStep[T: Batch](Step[T]):
         return self.batch_type.from_samples(samples) if samples else None
 
 
-# --- Entry points ------------------------------------------------------------
+# --- Training data pipeline --------------------------------------------------
 
 
 def packed_batches(
@@ -761,6 +767,9 @@ def packed_batches(
     split = SplitStep(tokens, split_on="query", seq_len=seq_len)
     packed = PackAndPadStep(split, seq_len, tokenizer.pad_token_id, pad=pad)
     return CollateStep(packed, batch_size=local_batch_size, batch_type=TrainingBatch)
+
+
+# --- Inference data pipeline -------------------------------------------------
 
 
 class Processor:

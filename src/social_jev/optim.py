@@ -14,7 +14,7 @@ from .data import validate_label
 from .metrics import brier_loss, default_metric
 from .types import Query, Request
 
-# --- Reflection configuration ------------------------------------------------
+# --- Query rewrite instructions and response format --------------------------
 
 
 DEFAULT_REFLECTION_MODEL = "openrouter/z-ai/glm-5.3-flash"
@@ -77,7 +77,7 @@ class ReflectedQuery(Query):
         return options
 
 
-# --- Utilities ---------------------------------------------------------------
+# --- GEPA scheduling and candidate generation --------------------------------
 
 
 def get_scheduler_kwargs(kwargs):
@@ -165,7 +165,7 @@ def render_reflection_prompt(template, candidate, reflective_dataset):
     return re.sub(r"<curr_param>|<side_info>", lambda match: values[match[0]], template)
 
 
-# --- Optimization adapters ---------------------------------------------------
+# --- Candidate scoring and feedback ------------------------------------------
 
 
 class GEPAAdapter:

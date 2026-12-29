@@ -34,7 +34,7 @@ def autocast(device, compute_dtype, *, distributed):
     )
 
 
-# --- Validation --------------------------------------------------------------
+# --- Validation loss ---------------------------------------------------------
 
 
 class Validation(TitanValidator):
@@ -190,7 +190,7 @@ class Validation(TitanValidator):
             model.train()
 
 
-# --- Evaluation --------------------------------------------------------------
+# --- Benchmark evaluation ----------------------------------------------------
 
 
 class Evaluation(Validation):
@@ -274,7 +274,7 @@ class Evaluation(Validation):
         logger.info("evaluate step: %s  %s", step, metrics)
 
 
-# --- Orchestration -----------------------------------------------------------
+# --- Validation and evaluation scheduling ------------------------------------
 
 
 class ValAndEvalOrchestrator(TitanValidator):

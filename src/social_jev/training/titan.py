@@ -55,7 +55,7 @@ if TYPE_CHECKING:
     from .trainer import Trainer
 
 
-# --- TorchTitan adapters -----------------------------------------------------
+# --- Learning rate schedule --------------------------------------------------
 
 
 class Schedule(LRSchedulersContainer):
@@ -72,6 +72,9 @@ class Schedule(LRSchedulersContainer):
                 return self.lr_schedule(current_step, training_steps)
 
             return Schedule(optimizers, multiplier)
+
+
+# --- Tokenization and data loading -------------------------------------------
 
 
 class TitanTokenizer(Configurable):
@@ -144,6 +147,9 @@ class TitanLoader(BaseDataLoader):
     def load_state_dict(self, state_dict):
         """Resume from the saved batch position."""
         self.consumed = state_dict["consumed"]
+
+
+# --- Model initialization, sharding and export -------------------------------
 
 
 class TitanModel(SocialJevModel, Configurable):
@@ -253,6 +259,9 @@ def parallelize(model, *, parallel_dims, compute_dtype, **kwargs):
     return model
 
 
+# --- Training checkpoints ----------------------------------------------------
+
+
 class TrainingCheckpointManager(CheckpointManager):
     """Load the requested source once and save complete checkpoints."""
 
@@ -307,7 +316,7 @@ class TrainingCheckpointManager(CheckpointManager):
         return saved
 
 
-# --- Training execution ------------------------------------------------------
+# --- Gradient measurement and clipping ---------------------------------------
 
 
 def num_params_with_grad(module: torch.nn.Module) -> int:
@@ -347,6 +356,9 @@ def clip_gradients(
         metrics["grad_norm/backbone"] = backbone_grad_norm
         metrics["grad_rms/backbone"] = backbone_grad_norm / math.sqrt(num_backbone_params)
     return norm, metrics
+
+
+# --- Trainer setup and training steps ----------------------------------------
 
 
 class TitanTrainer(TorchTitanTrainer):

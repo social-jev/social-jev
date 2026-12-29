@@ -150,6 +150,17 @@ class OnlineVLLM(InferenceEngine):
             raise DeploymentError(message)
 
     @override
+    def stop(self):
+        try:
+            self.queue.close(self.client.close)
+        finally:
+            if self.server_process.poll() is None:
+                os.killpg(self.server_process.pid, signal.SIGTERM)
+                self.server_process.wait()
+
+    # --- Prompt submission over HTTP -----------------------------------------
+
+    @override
     async def submit_prompts(self, prompts) -> list[float]:
         if self.splitting_strategy == "state":
             return await self.submit_states(prompts)
@@ -177,12 +188,3 @@ class OnlineVLLM(InferenceEngine):
         response = await self.client.request("POST", "pooling", body=body)
         entries = sorted(orjson.loads(response)["data"], key=lambda entry: entry["index"])
         return [entry["data"][0] for entry in entries]
-
-    @override
-    def stop(self):
-        try:
-            self.queue.close(self.client.close)
-        finally:
-            if self.server_process.poll() is None:
-                os.killpg(self.server_process.pid, signal.SIGTERM)
-                self.server_process.wait()

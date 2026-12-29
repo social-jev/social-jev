@@ -46,11 +46,7 @@ if TYPE_CHECKING:
     from .types import EvaluationResult, Metrics, Query, QueryResult
 
 
-# --- Utilities ---------------------------------------------------------------
-
-
-async def collect_results(results: AsyncIterator[list[QueryResult]]) -> list[list[QueryResult]]:
-    return [result async for result in results]
+# --- Distributed checkpoint loading ------------------------------------------
 
 
 def is_dcp_checkpoint(source: str | Path) -> bool:
@@ -73,7 +69,7 @@ def load_dcp_weights(source: Path, names: Iterable[str]) -> dict[str, torch.Tens
     return weights
 
 
-# --- Model architecture ------------------------------------------------------
+# --- Decision heads ----------------------------------------------------------
 
 
 class DecisionHead(nn.Module):
@@ -177,6 +173,9 @@ class DecisionHead(nn.Module):
     def forward(self, hidden_states):
         """Return one score per candidate hidden state."""
         return self.network(hidden_states).squeeze(-1)
+
+
+# --- Model architecture ------------------------------------------------------
 
 
 class SocialJevSpec:
@@ -349,7 +348,11 @@ class SocialJevModel(PreTrainedModel):
 AutoConfig.register(SocialJevModel.Config.model_type, SocialJevModel.Config)
 
 
-# --- Public API --------------------------------------------------------------
+# --- Training and inference with SocialJev -----------------------------------
+
+
+async def collect_results(results: AsyncIterator[list[QueryResult]]) -> list[list[QueryResult]]:
+    return [result async for result in results]
 
 
 class SocialJev:
@@ -400,6 +403,8 @@ class SocialJev:
             message = "Remote clients process requests on the server."
             raise AttributeError(message)
         return self.local_processor
+
+    # --- Model loading and shutdown ------------------------------------------
 
     @classmethod
     def from_pretrained(  # noqa: C901 -- resolve the model and backend together.
@@ -552,6 +557,12 @@ class SocialJev:
         """The remote server's HTTPS address, or None for a local model."""
         return getattr(self.engine, "endpoint", None)
 
+    def stop(self):
+        """Release a local model, or request remote deployment shutdown for all clients."""
+        self.engine.stop()
+
+    # --- Synchronous and asynchronous queries --------------------------------
+
     @overload
     def query(
         self, requests: Request | Iterable[Request], *, streaming: Literal[False] = False
@@ -598,6 +609,8 @@ class SocialJev:
 
         return results if streaming else collect_results(results)
 
+    # --- Evaluation and query optimization -----------------------------------
+
     def evaluate(
         self,
         *,
@@ -630,7 +643,7 @@ class SocialJev:
         """
         from async_gepa import optimize  # noqa: PLC0415
 
-        from social_jev.optim import (  # noqa: PLC0415
+        from .optim import (  # noqa: PLC0415
             AsyncGEPAAdapter,
             GEPAAdapter,
             get_proposer_kwargs,
@@ -657,9 +670,7 @@ class SocialJev:
             result=result,
         )
 
-    def stop(self):
-        """Release a local model, or request remote deployment shutdown for all clients."""
-        self.engine.stop()
+    # --- Training and export -------------------------------------------------
 
     @staticmethod
     def train(  # noqa: PLR0913 -- public training inputs and output destinations.

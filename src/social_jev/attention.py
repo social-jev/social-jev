@@ -22,6 +22,9 @@ def message_spans(boundaries, roles):
         start = end
 
 
+# --- Attention masks for packed training batches -----------------------------
+
+
 def attention_metadata(batch):
     metadata = torch.full((*batch.input_ids.shape, 4), -1, dtype=torch.long)
     for row, (boundaries, roles) in enumerate(
@@ -58,6 +61,9 @@ class AttentionMask:
         self.value = create_block_mask(
             allowed, batch_size, None, length, length, device=batch.input_ids.device
         )
+
+
+# --- Attention layouts for individual prompts --------------------------------
 
 
 def visibility_bounds(boundaries, roles):

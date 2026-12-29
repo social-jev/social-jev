@@ -21,8 +21,8 @@ import cloudpickle
 import orjson
 from pydantic import TypeAdapter
 
-from social_jev.engine import InferenceEngine
-from social_jev.exceptions import (
+from ..engine import InferenceEngine
+from ..exceptions import (
     EXCEPTION_HEADER,
     ConfigurationError,
     DeploymentError,
@@ -31,19 +31,18 @@ from social_jev.exceptions import (
     SocialJevError,
     format_failures,
 )
-from social_jev.http import HttpClient
-from social_jev.queue import InferenceQueue, Submission
-from social_jev.types import QueryResult, Request
-
+from ..http import HttpClient
+from ..queue import InferenceQueue, Submission
+from ..types import QueryResult, Request
 from .utils import delete_authentication_token
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from social_jev.model import SocialJev
+    from ..model import SocialJev
 
 
-# --- Shared interfaces -------------------------------------------------------
+# --- Remote jobs and compute providers ---------------------------------------
 
 
 class RemoteJob(Protocol):
@@ -86,8 +85,7 @@ class ComputeProvider(ABC):
         def decorate(function):
             @wraps(function)
             def deploy_model(*args, **kwargs):
-                from social_jev.model import SocialJev  # noqa: PLC0415
-
+                from ..model import SocialJev  # noqa: PLC0415
                 from .utils import save_authentication_token  # noqa: PLC0415
 
                 serialized_call = cloudpickle.dumps((function, args, kwargs))
@@ -115,7 +113,7 @@ class ComputeProvider(ABC):
         raise NotImplementedError
 
 
-# --- Function execution ------------------------------------------------------
+# --- Remote function execution -----------------------------------------------
 
 
 def execute_decorated_user_function(serialized_call: bytes) -> bytes:

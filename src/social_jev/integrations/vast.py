@@ -371,7 +371,7 @@ def wait_for_ssh(vast: Any, instance_id: int, deadline: float) -> tuple[str, int
     raise DeploymentError(message)
 
 
-# --- Remote execution and result delivery ------------------------------------
+# --- Inference endpoint startup and cleanup ----------------------------------
 
 
 def serve_instance_endpoint(job_directory: str, on_completion: str) -> None:
@@ -461,6 +461,9 @@ def remove_instance_endpoint(job_directory: str) -> None:
             with suppress(ProcessLookupError):
                 os.killpg(int(process_group.read_text()), signal.SIGKILL)
         shutil.rmtree(directory)
+
+
+# --- Job execution and result delivery ---------------------------------------
 
 
 def execute_and_close_instance(job_directory: str, on_completion: str = "stop") -> None:
