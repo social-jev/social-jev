@@ -67,5 +67,5 @@ def brier_loss(predictions: list[list[float]], labels: list[QueryLabel]) -> floa
 
 
 def default_metric(label: QueryLabel):
-    """Score a single correct option by accuracy and a distribution by Brier loss."""
+    """Choose accuracy for a single correct option and Brier loss for other labels."""
     return accuracy if has_single_correct_option(label) else brier_loss

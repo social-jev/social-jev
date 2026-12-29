@@ -59,6 +59,7 @@ type NonEmptyString = Annotated[str, StringConstraints(strip_whitespace=True, mi
 
 
 def validate_language(code: str) -> str:
+    """Check that the dataset language has a two-letter ISO 639-1 code."""
     if code not in LANGUAGE_CODES:
         message = (
             f"We couldn't recognise the language code {code!r}. "
@@ -188,6 +189,7 @@ class Donation:
         @field_validator("dataset_description", "tasks_description")
         @classmethod
         def validate_description(cls, value: str) -> str:
+            """Trim the description and enforce both the word and character minimums."""
             value = value.strip()
             if (
                 len(value) < MIN_DESCRIPTION_CHARACTERS

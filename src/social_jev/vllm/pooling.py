@@ -1,4 +1,4 @@
-"""Native vLLM Qwen3 execution with a replicated trained scalar pooler."""
+"""Option scoring with vLLM's Qwen3 backbone and the checkpoint's decision head."""
 
 from vllm.model_executor.layers.pooler import (
     Pooler,
@@ -22,14 +22,9 @@ from .batching import StateSplitModelState
 
 
 class DecisionHeadPooler(Pooler):
-    """The vLLM pooler that scores each option at its final token.
+    """The component of SocialJev's vLLM model that scores answer options.
 
-    Args:
-        config: Checkpoint backbone and trained head settings.
-        trust_remote_code: Allow the saved head's Python code to run.
-
-    Examples:
-        >>> pooler = DecisionHeadPooler(config)  # doctest: +SKIP
+    Each option is represented by the hidden state of its final token.
     """
 
     def __init__(self, config, *, trust_remote_code: bool = False):
@@ -44,7 +39,10 @@ class DecisionHeadPooler(Pooler):
         return {"embed"}
 
     def forward(self, hidden_states, pooling_metadata):
-        """Score all options in the batch and group the scores by prompt."""
+        """Apply the decision head to all options in one pass.
+
+        Return one tensor per prompt, with scores in option order.
+        """
         batch = self.state_split_metadata
         self.state_split_metadata = None
         if batch is None:
@@ -59,19 +57,10 @@ class DecisionHeadPooler(Pooler):
 
 # vLLM creates the embedding model class at runtime.
 class PoolingModel(as_embedding_model(Qwen3ForCausalLM)):  # ty: ignore[unsupported-base]
-    """Use vLLM's native Qwen3 backbone and the checkpoint's decision head.
-
-    Args:
-        vllm_config: Engine-supplied model configuration.
-        prefix: Engine-supplied parameter prefix.
-
-    Examples:
-        >>> from social_jev.vllm.plugin import register
-        >>> register()  # doctest: +SKIP
-    """
+    """SocialJev's vLLM model, with a Qwen3 backbone and a decision head on each device."""
 
     def __init__(self, *, vllm_config, prefix=""):
-        """Replace the embedding wrapper's default pooler with scalar scoring."""
+        """Replace the default embedding pooler with the checkpoint's decision head."""
         config = vllm_config.model_config.hf_config
         state_split = getattr(config, "state_split_attention_backend", None) is not None
         if state_split and not vllm_config.use_v2_model_runner:

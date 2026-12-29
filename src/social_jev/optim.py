@@ -61,7 +61,7 @@ Evaluation feedback:
 
 
 class ReflectedQuery(Query):
-    """A rewrite must preserve the original number of options."""
+    """A proposed rewrite with the same number of answer options as the original question."""
 
     # use pydantic's constructor so the validator receives the original option count
     __init__ = BaseModel.__init__
@@ -69,6 +69,7 @@ class ReflectedQuery(Query):
     @field_validator("options")
     @classmethod
     def validate_option_count(cls, options: list[str], info: ValidationInfo) -> list[str]:
+        """Reject rewrites that add or remove answer options."""
         assert info.context is not None
         expected = info.context["option_count"]
         if len(options) != expected:
@@ -81,7 +82,7 @@ class ReflectedQuery(Query):
 
 
 def get_scheduler_kwargs(kwargs):
-    """Extract continuous rollout settings, respecting an explicit scheduler."""
+    """Use the supplied scheduler or configure continuous rollouts from the given limits."""
     rollout_kwargs = {
         name: kwargs.pop(name)
         for name in ("max_in_flight_rollouts", "max_in_flight_proposals", "max_proposal_age")
@@ -158,6 +159,7 @@ def make_default_proposer(template, model_kwargs):
 
 
 def render_reflection_prompt(template, candidate, reflective_dataset):
+    """Insert the candidate and its evaluation feedback into the reflection prompt."""
     values = {
         "<curr_param>": candidate["query"],
         "<side_info>": json.dumps(reflective_dataset["query"], ensure_ascii=False),
@@ -169,7 +171,7 @@ def render_reflection_prompt(template, candidate, reflective_dataset):
 
 
 class GEPAAdapter:
-    """Evaluate rewritten queries using the configured SocialJev model."""
+    """The interface GEPA uses to score candidate questions and collect feedback."""
 
     propose_new_texts = None
 
@@ -187,7 +189,7 @@ class GEPAAdapter:
         return query
 
     def prepare_requests(self, query: Query, batch) -> list[Request]:
-        """Validate every label in the batch before submitting the candidate query."""
+        """Build one request per example and validate labels before scoring the batch."""
         requests = []
         for example in batch:
             validate_label(example["label"], num_options=len(query.options))
@@ -256,9 +258,10 @@ class GEPAAdapter:
 
 
 class AsyncGEPAAdapter(GEPAAdapter):
-    """Await model requests for GEPA's continuous rollout scheduler."""
+    """The GEPA adapter for scheduling multiple candidate evaluations concurrently."""
 
     async def evaluate(self, batch, candidate, capture_traces=False):
+        """Score a candidate asynchronously and keep predictions in example order."""
         query = self.candidate_to_query(candidate)
         requests = self.prepare_requests(query, batch)
         predictions_by_request = await self.model.aquery(requests)

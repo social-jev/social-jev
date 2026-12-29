@@ -67,6 +67,7 @@ class OnlineEval:
     calibration_bins: int = 10
 
     def __post_init__(self):
+        """Check that the benchmark can be read again at the next evaluation."""
         if type(self.calibration_bins) is not int or self.calibration_bins < 1:
             message = "calibration_bins must be a positive integer."
             raise ValueError(message)
@@ -82,7 +83,7 @@ class OnlineEval:
 
 
 def get_metrics_by_name(metrics: Metrics | None) -> dict[str, Metric]:
-    """Use explicit metric keys or callable names."""
+    """Map each metric name to its function, using explicit names when supplied."""
     if metrics is None:
         return {"accuracy": accuracy, "brier_loss": brier_loss}
     if isinstance(metrics, dict):
@@ -118,7 +119,10 @@ def validate_eval_setup(rows, queries, metrics_by_name) -> None:
 def select_metric_names(
     label: QueryLabel, names: list[str] | None, metrics_by_name: dict[str, Metric]
 ) -> list[str]:
-    """Apply the label default only when neither the caller nor the row selects metrics."""
+    """Use the label's default metric only when no metric names were supplied.
+
+    Reject incompatible requests for accuracy before running inference.
+    """
     if names is None:
         return [default_metric(label).__name__]
     if any(metrics_by_name[name] is accuracy for name in names):
@@ -164,11 +168,10 @@ def create_eval_requests(data, *, queries, metrics):
 def compute_calibration(
     probabilities: Sequence[Sequence[float]], labels: Sequence[QueryLabel], *, bins: int
 ) -> CalibrationMetrics:
-    """Compute top-option ECE with an already validated positive bin count.
+    """Compare confidence in the chosen option with its mean reference probability.
 
-    Vector labels are interpreted as target probabilities, not normalized here.
-    Integer labels and their one-hot equivalents give identical measurements.
-    No user-supplied metrics are needed for this calculation.
+    Weight each bin by its question count and round the overall error to two
+    decimal places. Empty bins have no confidence or accuracy.
     """
     groups: list[list[tuple[float, float]]] = [[] for _ in range(bins)]
     for prediction, label in zip(probabilities, labels, strict=True):
@@ -208,7 +211,7 @@ def compute_calibration(
 def score_evaluation(  # noqa: PLR0913 -- shared evaluation inputs.
     probabilities, *, requests, labels, metric_names_by_query, metrics_by_name, calibration_bins
 ):
-    """Score ordered query probabilities identically online and offline."""
+    """Score each metric's selected questions and regroup the answers by request."""
     queries = [query for request in requests for query in request.queries]
     predictions = [
         QueryResult(

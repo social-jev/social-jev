@@ -203,7 +203,7 @@ def serve_hub_endpoint(job_directory: str, bucket: str, folder: str) -> None:
 
 
 class HuggingFaceJob:
-    """Job observation and return-value retrieval through the Hub bucket."""
+    """A Hugging Face job with logs and a private bucket for its return value."""
 
     def __init__(self, api, job, bucket: str, folder: str):
         self.api = api
@@ -212,6 +212,7 @@ class HuggingFaceJob:
         self.folder = folder
 
     def print_connection_info(self) -> None:
+        """Print the job ID and the command for following the logs."""
         print_job_connection_info(
             job_id=f"{self.job.owner.name}/{self.job.id}",
             watch_command=(
@@ -221,6 +222,7 @@ class HuggingFaceJob:
         print(f"Result: hf://buckets/{self.bucket}/{self.folder}/result.pkl", flush=True)
 
     def result(self) -> bytes:
+        """Read the result from the private bucket and delete it after a successful transfer."""
         from huggingface_hub import HfFileSystem  # noqa: PLC0415
 
         job_id, namespace = self.job.id, self.job.owner.name

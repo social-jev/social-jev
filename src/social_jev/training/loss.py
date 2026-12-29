@@ -143,6 +143,7 @@ class BrierCrossEntropy(Loss):
     cross_entropy: CrossEntropy = field(default_factory=CrossEntropy, init=False)
 
     def __post_init__(self):
+        """Check that both losses receive a nonnegative weight."""
         if not 0.0 <= self.brier_weight <= 1.0:
             message = "brier_weight must be between 0 and 1."
             raise ValueError(message)

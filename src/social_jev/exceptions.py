@@ -77,6 +77,7 @@ REMOTE_EXCEPTIONS = {
 
 
 def format_failures(failures: tuple[Exception, ...], *, remote: bool = False) -> str:
+    """List each failure, keeping third-party error details in the server logs for remote calls."""
     lines = []
     for failure in failures:
         detail = (
@@ -89,6 +90,7 @@ def format_failures(failures: tuple[Exception, ...], *, remote: bool = False) ->
 
 
 def combine_failures(failures: tuple[Exception, ...]) -> SocialJevError:
+    """Keep a common SocialJev error type when possible and include every failure message."""
     first = failures[0]
     message = format_failures(failures)
     if isinstance(first, SocialJevError) and all(

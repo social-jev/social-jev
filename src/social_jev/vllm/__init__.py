@@ -45,11 +45,12 @@ def resolve_attention_backend(attention_backend):  # noqa: C901 -- keep backend 
 
 
 def config_dict(config):
-    """vLLM accepts both dataclass instances and dictionaries for its settings."""
+    """Copy vLLM settings from a dataclass or mapping into a dictionary."""
     return asdict(config) if is_dataclass(config) else dict(config or {})
 
 
 def batch_invariance_enabled() -> bool:
+    """Read whether vLLM should produce batch-invariant results."""
     try:
         return bool(int(os.getenv("VLLM_BATCH_INVARIANT", "0")))
     except ValueError as error:
@@ -115,7 +116,11 @@ def engine_settings(*, splitting_strategy="state", attention_backend="auto", **k
 
 
 def state_pooling_params(sample: TokenizedSample, attention_backend: str):
-    """Prepare one complete passage for the local or HTTP engine."""
+    """Build pooling parameters for one document and all its questions.
+
+    Both local inference and the HTTP server derive the attention layout
+    and option positions from the same tokenized sample.
+    """
     from vllm import PoolingParams  # noqa: PLC0415
 
     # We measured that sending the full attention layout over HTTP took

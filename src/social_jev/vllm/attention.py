@@ -19,6 +19,7 @@ from vllm.v1.attention.backends.flex_attention import (
 def flex_attention_settings(architecture):
     # We measured A100, L40S, H100 and B200. Devices with the same compute
     # capability, such as H200 and RTX 4090, share these settings but were not tested.
+    """Choose FlexAttention block sizes and kernel settings for this GPU architecture."""
     if architecture == (9, 0):
         return (64, 64), {"BLOCK_M": 64, "BLOCK_N": 64, "num_stages": 2, "num_warps": 4}
     if architecture == (10, 0):
@@ -30,6 +31,7 @@ def flex_attention_settings(architecture):
 
 @cache
 def flex_settings_for_device(device):
+    """Cache the block shape and compiled attention function for one device."""
     architecture = (
         torch.cuda.get_device_capability(device) if torch.device(device).type == "cuda" else None
     )
@@ -168,8 +170,10 @@ def batch_bounds(layouts, lengths):
 
 
 class StateSplitAttention(FlexAttentionImpl):
+    """The vLLM attention layer that keeps each option independent within a document."""
+
     def do_kv_cache_update(self, layer, key, value, kv_cache, slot_mapping):
-        """Every request completes in a single forward."""
+        """Skip caching because the complete prompt is scored in one forward pass."""
         del layer, key, value, kv_cache, slot_mapping
 
     @override
@@ -185,6 +189,7 @@ class StateSplitAttention(FlexAttentionImpl):
         output_scale=None,
         output_block_scale=None,
     ):
+        """Apply the batch's attention kernel to real tokens and ignore padding."""
         del layer, kv_cache, output_scale, output_block_scale
         batch = attn_metadata
         if batch is None:  # vLLM dummy profiling forward
@@ -202,26 +207,32 @@ class StateSplitMetadataBuilder(FlexAttentionMetadataBuilder):
     # Even batches of identical length can require different attention
     # masks and lookup table sizes. Our attention implementation cannot
     # safely replay a CUDA graph across these batches.
+    """A vLLM metadata builder for batches whose attention masks can change at fixed lengths."""
+
     _cudagraph_support = AttentionCGSupport.NEVER
 
 
 class StateSplitBackend(FlexAttentionBackend):
-    """Reuse the Flex backend interface. StateSplitAttention calls the selected kernel."""
+    """The vLLM backend for scoring all questions about a document in one prompt."""
 
     @classmethod
     def supports_batch_invariance(cls) -> bool:
+        """Report that changing the batch can change numerical results."""
         return False
 
     @staticmethod
     def get_name():
+        """Return the backend name used in vLLM settings."""
         return "CUSTOM"
 
     @staticmethod
     def get_builder_cls():
+        """Select the metadata builder that disables CUDA graph replay."""
         return StateSplitMetadataBuilder
 
     @staticmethod
     def get_impl_cls():
+        """Select the attention layer for complete document prompts."""
         return StateSplitAttention
 
 
@@ -229,12 +240,14 @@ class StateSplitBackend(FlexAttentionBackend):
 
 
 def build_flex_batch_attention_layout(layouts, lengths, device):
+    """Build a shared block mask and select the compiled FlexAttention function."""
     bounds = batch_bounds(layouts, lengths)
     block_shape, forward = flex_settings_for_device(device)
     return flex_mask(bounds, device, block_shape), forward
 
 
 def build_fa4_batch_attention_layout(layouts, lengths, device):
+    """Combine per-document block tables and token offsets for one FA4 call."""
     from .kernels.flash_attention_4 import attend  # noqa: PLC0415 -- optional GPU kernel.
 
     query_size, key_size = layouts[0]["block_shape"]
@@ -260,6 +273,7 @@ def build_fa4_batch_attention_layout(layouts, lengths, device):
 
 
 def build_fa3_batch_attention_layout(layouts, lengths, device):
+    """Map message, document and question spans to the rows of the FA3 batch."""
     from .kernels.flash_attention_3 import attend  # noqa: PLC0415 -- optional GPU kernel.
 
     def tensor(array):

@@ -50,7 +50,7 @@ if TYPE_CHECKING:
 
 
 def is_dcp_checkpoint(source: str | Path) -> bool:
-    """Identify a local distributed checkpoint."""
+    """Check for the metadata file that identifies a local distributed checkpoint."""
     return isinstance(source, Path) and (source / ".metadata").is_file()
 
 
@@ -73,11 +73,7 @@ def load_dcp_weights(source: Path, names: Iterable[str]) -> dict[str, torch.Tens
 
 
 class DecisionHead(nn.Module):
-    """The default linear classifier that assigns one score to each option.
-
-    Args:
-        config: Dimensions of the hidden states to score.
-    """
+    """The default linear layer that maps each option's hidden state to a score."""
 
     @dataclass(frozen=True, kw_only=True)
     class Spec:
@@ -171,7 +167,7 @@ class DecisionHead(nn.Module):
         self.network = nn.Sequential(nn.Linear(config.input_dim, 1))
 
     def forward(self, hidden_states):
-        """Return one score per candidate hidden state."""
+        """Project each option's final hidden state to a single logit."""
         return self.network(hidden_states).squeeze(-1)
 
 
@@ -220,31 +216,13 @@ class SocialJevSpec:
 
 
 class SocialJevModel(PreTrainedModel):
-    """A Qwen3 backbone and a decision head that scores each option.
-
-    Args:
-        config: Backbone and decision head settings for this checkpoint.
-        decision_head_class: The custom class supplied for training or loaded from the checkpoint.
-
-    Examples:
-        >>> model = SocialJevModel.from_pretrained(model)  # doctest: +SKIP
-    """
+    """A Qwen3 backbone with a decision head that scores the final token of each option."""
 
     class Config(PretrainedConfig):
-        """Configure the Qwen3 backbone and derive the input width of the decision head.
-
-        Args:
-            backbone_config: Saved Qwen3 settings.
-            **kwargs: Hugging Face checkpoint metadata.
-
-        Examples:
-            >>> config = SocialJevModel.Config(backbone_config={"hidden_size": 16})
-            >>> config.backbone_config.hidden_size
-            16
-        """
+        """The checkpoint settings for the backbone and its decision head."""
 
         model_type = "social_jev"
-        """Architecture identifier preserved in mert exports."""
+        """Model type used to load SocialJev checkpoints with AutoConfig."""
         sub_configs: ClassVar = {"backbone_config": BackboneConfig}
         """Configuration types used by the nested backbone."""
 
@@ -257,12 +235,13 @@ class SocialJevModel(PreTrainedModel):
             self.backbone_config.tie_word_embeddings = False
 
         def get_text_config(self, decoder=None, encoder=None):
-            """Expose the nested text configuration to HF and vLLM introspection."""
+            """Return the backbone settings used by Transformers and vLLM."""
             del decoder, encoder
             return self.backbone_config
 
         @property
         def decision_head_config(self) -> DecisionHead.Config:
+            """The saved head specification with its input width taken from the backbone."""
             saved_head = getattr(self, "decision_head", None)
             if saved_head is None or saved_head["type"] == "linear":
                 spec = None
@@ -282,7 +261,7 @@ class SocialJevModel(PreTrainedModel):
             self.__dict__.pop("auto_map", None)
 
     config_class = Config
-    """Configuration class for scalar-head checkpoints."""
+    """Configuration class for checkpoints with a linear or custom decision head."""
     base_model_prefix = "backbone"
     """Checkpoint prefix for backbone parameters."""
     _supports_sdpa = True
@@ -342,7 +321,11 @@ class SocialJevModel(PreTrainedModel):
             self.tokenizer.save_pretrained(save_directory)
 
     def forward(self, batch: InferenceBatch | TrainingBatch):
-        """Return a tensor of scores arranged by query and option."""
+        """Score the final token of every option in one forward pass.
+
+        Training rows contain one score per option, with padding set to negative
+        infinity. Transformers inference returns a single score per prompt.
+        """
         input_ids = batch.input_ids
         if isinstance(batch, TrainingBatch):
             attention_mask = {"full_attention": AttentionMask(batch).value}
@@ -375,6 +358,7 @@ AutoConfig.register(SocialJevModel.Config.model_type, SocialJevModel.Config)
 
 
 async def collect_results(results: AsyncIterator[list[QueryResult]]) -> list[list[QueryResult]]:
+    """Collect the ordered answer stream for a non-streaming aquery() call."""
     return [result async for result in results]
 
 
@@ -457,8 +441,8 @@ class SocialJev:
                 backend among "fa4", "fa3" and "flex". Leave this at "auto"
                 for Transformers.
             **kwargs: Backend-specific settings, such as batch_size for
-                Transformers or max_model_len for vLLM. For a checkpoint with a custom
-                head, review its code before passing trust_remote_code=True.
+                Transformers or max_model_len for vLLM. A saved custom head
+                requires trust_remote_code=True. Review its Python code first.
 
         Returns:
             A model ready to classify documents.
@@ -893,7 +877,8 @@ class SocialJev:
 
         Raises:
             RuntimeError: No CUDA device is available for training.
-            ConfigurationError: The saved custom head requires permission to run.
+            ConfigurationError: A saved head needs permission to run, or a new
+                head was supplied when resuming a training checkpoint.
 
         Examples:
             Train the decision head for 100 updates. Supply a function that

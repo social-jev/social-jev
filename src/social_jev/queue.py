@@ -16,13 +16,19 @@ if TYPE_CHECKING:
 
 
 class Submission[T](NamedTuple):
+    """One call to the backend and the prompt and token counts it reserves in the queue."""
+
     payload: T
     prompt_count: int
     token_count: int
 
 
 class InferenceQueue:
-    """Calls share capacity. Each call retains its own result order."""
+    """A shared queue that limits how much work reaches one inference backend.
+
+    Calls draw from the same capacity. Each has its own stream of results
+    in submission order, even when later submissions finish first.
+    """
 
     def __init__(self, inference_config: InferenceEngine.Config, submit_fn):
         self.inference_config = inference_config
@@ -47,12 +53,14 @@ class InferenceQueue:
 
     @staticmethod
     def run_event_loop(loop):
+        """Run the queue loop until shutdown and close it on its own thread."""
         try:
             loop.run_forever()
         finally:
             loop.close()
 
     def start(self):
+        """Start the background loop shared by synchronous and asynchronous callers."""
         self.loop = asyncio.new_event_loop()
         self.thread = threading.Thread(target=self.run_event_loop, args=(self.loop,), daemon=True)
         self.thread.start()
@@ -64,10 +72,13 @@ class InferenceQueue:
         self.request_loop_stop.atexit = False
 
     def stop_event_loop(self):
+        """Stop the local loop and wait for its thread to exit."""
         self.request_loop_stop()
         self.thread.join()
 
     def close(self, release_resources):
+        """Cancel pending work and release backend resources before stopping the loop."""
+
         async def shutdown():
             await self.cancel_pending_submissions()
             await release_resources()
@@ -93,6 +104,7 @@ class InferenceQueue:
 
     async def acquire_submission_capacity(self, prompt_count: int, token_count: int):
         # One oversized prompt can run alone.
+        """Wait for room and reserve capacity for one complete submission."""
         while (
             self.outstanding_submissions >= self.max_concurrent_submissions
             or (
@@ -114,6 +126,7 @@ class InferenceQueue:
         self.outstanding_tokens += token_count
 
     def release_submission_capacity(self, prompt_count, token_count, producer_task, completed):
+        """Free capacity on completion so new work can start before results are collected."""
         self.outstanding_submissions -= 1
         self.outstanding_prompts -= prompt_count
         self.outstanding_tokens -= token_count
@@ -125,6 +138,7 @@ class InferenceQueue:
     # --- Concurrent submission and ordered delivery --------------------------
 
     def start_producer_task(self, submit_requests):
+        """Start one producer per call and track it until its submissions finish."""
         if self.stopping:
             message = "Inference has stopped"
             raise InferenceError(message)
@@ -143,7 +157,11 @@ class InferenceQueue:
         return producer_task
 
     async def ordered_results(self, submission_batches):
-        """Each preparation step can supply several independently submitted requests."""
+        """Submit work concurrently and yield completed results in input order.
+
+        Bound the number of undelivered results separately from the number of
+        running submissions so a slow reader cannot retain the entire dataset.
+        """
         submission_tasks = deque()
         submission_available = asyncio.Event()
         # Bound retained results when an earlier request or the consumer is slow.
@@ -189,7 +207,10 @@ class InferenceQueue:
 
     @staticmethod
     async def collect_completed_results(submission_tasks, available_result_slots, producer_task):
-        """Only consecutive completed results can be delivered in order."""
+        """Wait for the oldest submission, then drain consecutive completed tasks.
+
+        Stop at the first unfinished task, even if later results are ready.
+        """
         if not submission_tasks[0].done():
             await asyncio.wait((submission_tasks[0],))
         results = []
@@ -205,6 +226,8 @@ class InferenceQueue:
     # --- Synchronous and asynchronous iteration ------------------------------
 
     def next_response(self, responses):
+        """Schedule the next read on the queue loop unless shutdown has started."""
+
         async def receive():
             return await anext(responses, None)
 
@@ -215,6 +238,8 @@ class InferenceQueue:
             return asyncio.run_coroutine_threadsafe(receive(), self.loop)
 
     def close_responses(self, responses):
+        """Schedule cleanup of an abandoned result stream on the queue loop."""
+
         async def close():
             # Cancellation also closes a receive already running on the owning loop.
             if not responses.ag_running:
@@ -226,7 +251,7 @@ class InferenceQueue:
             return asyncio.run_coroutine_threadsafe(close(), self.loop)
 
     def submit(self, submission_batches):
-        """One transfer between threads carries all consecutive available results."""
+        """Read ready results in batches and yield them individually in input order."""
         responses = self.ordered_results(submission_batches)
         try:
             while (batch := self.next_response(responses).result()) is not None:
@@ -237,6 +262,7 @@ class InferenceQueue:
                 cleanup.result()
 
     async def asubmit(self, submission_batches):
+        """Yield consecutive ready results as a batch on the caller's event loop."""
         responses = self.ordered_results(submission_batches)
         try:
             while (batch := await asyncio.wrap_future(self.next_response(responses))) is not None:

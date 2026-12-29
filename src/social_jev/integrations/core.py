@@ -77,6 +77,7 @@ class ComputeProvider(ABC):
             ...     return torch.cuda.get_device_name()
             >>> print(gpu_name())  # doctest: +SKIP
         """
+
         @wraps(function)
         def call_remote_function(*args, **kwargs):
             serialized_call = cloudpickle.dumps((function, args, kwargs))
@@ -225,18 +226,22 @@ class RemoteInferenceClient:
         self.queue.start()
 
     async def submit_requests(self, requests):
+        """Send complete requests to the endpoint and read the answers in request order."""
         body = orjson.dumps(REQUEST_LIST.dump_python(requests))
         response = await self.client.request("POST", "query", body=body)
         return QUERY_RESULTS.validate_json(response)
 
     def prepare_submissions(self, requests):
+        """Group requests for HTTP submission before the server tokenizes them."""
         for batch in batched(requests, self.queue.inference_config.submission_batch_size):
             yield [Submission(payload=list(batch), prompt_count=len(batch), token_count=0)]
 
     def query(self, requests):
+        """Yield one list of answers per request in input order."""
         return self.queue.submit(self.prepare_submissions(requests))
 
     async def aquery(self, requests):
+        """Unpack each completed HTTP batch into individual lists of answers."""
         responses = self.queue.asubmit(self.prepare_submissions(requests))
         async with aclosing(responses):
             async for predictions in responses:
@@ -244,6 +249,7 @@ class RemoteInferenceClient:
                     yield prediction
 
     def wait_until_ready(self, timeout: float = 1800) -> None:
+        """Poll the endpoint until its model is ready or the startup deadline expires."""
         deadline = monotonic() + timeout
         while monotonic() < deadline:
             try:
@@ -270,6 +276,7 @@ class RemoteInferenceClient:
         self.queue.close(self.client.close)
 
     async def request_shutdown(self):
+        """Cancel local submissions and ask the provider to stop the deployment."""
         await self.queue.cancel_pending_submissions()
         try:
             await self.client.request("POST", "stop", timeout=30)
@@ -279,7 +286,7 @@ class RemoteInferenceClient:
             raise
 
     def stop(self) -> None:
-        """Request shutdown without claiming that the provider has finished stopping."""
+        """Request deployment shutdown and close the client after acknowledgement."""
         if self.shutdown_requested:
             return
         asyncio.run_coroutine_threadsafe(self.request_shutdown(), self.queue.loop).result()
@@ -292,6 +299,7 @@ class RemoteInferenceClient:
 
 
 def exception_response(status: int, error: SocialJevError):
+    """Send the exception type and readable message while keeping private details in server logs."""
     from fastapi.responses import PlainTextResponse  # noqa: PLC0415
 
     message = str(error)
@@ -304,7 +312,7 @@ def exception_response(status: int, error: SocialJevError):
 
 
 class RemoteInferenceServer:
-    """One model shared by authenticated requests; shutdown belongs to its provider."""
+    """An authenticated HTTP server that shares one model across all clients."""
 
     def __init__(self, serialized_call: bytes, token: str, stop_deployment: Callable):
         from fastapi import Depends, FastAPI, Header, HTTPException  # noqa: PLC0415
@@ -339,6 +347,7 @@ class RemoteInferenceServer:
 
     @asynccontextmanager
     async def lifespan(self, _app):
+        """Load the model once at startup and release it when the server exits."""
         function, args, kwargs = cloudpickle.loads(self.serialized_call)
         model = await asyncio.to_thread(function, *args, **kwargs)
         self.model = await model if inspect.isawaitable(model) else model
@@ -349,9 +358,11 @@ class RemoteInferenceServer:
             await asyncio.to_thread(self.model.stop)
 
     async def ready(self):
+        """Report whether the deployment is still accepting requests."""
         return {"ready": not self.stopping}
 
     async def query(self, requests: list[Request]):
+        """Score a request batch and translate SocialJev failures into HTTP responses."""
         if self.stopping:
             return exception_response(503, DeploymentError("Endpoint is stopping"))
         try:
@@ -362,6 +373,7 @@ class RemoteInferenceServer:
             return exception_response(500, error)
 
     async def stop(self):
+        """Stop accepting requests and ask the provider to shut down the deployment."""
         from fastapi import Response  # noqa: PLC0415
 
         if self.stopping:

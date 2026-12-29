@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 
 
 type QueryLabel = int | Sequence[float]
-"""One query's label: an option index or probabilities over its options."""
+"""An option index or probability distribution for one question."""
 
 type Metric = Callable[[list[list[float]], list[QueryLabel]], float | int]
 """Compute a score from option probabilities and their query labels."""

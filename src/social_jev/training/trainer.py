@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 
 
 class Trainer:
-    """Load a checkpoint, train on labeled samples, and save the resulting model."""
+    """A training run with its starting checkpoint, datasets and output directory."""
 
     @dataclass(kw_only=True, frozen=True)
     class Config:

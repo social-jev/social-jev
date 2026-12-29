@@ -476,7 +476,7 @@ def remove_instance_endpoint(job_directory: str) -> None:
 
 
 def execute_and_close_instance(job_directory: str, on_completion: str = "stop") -> None:
-    """Function execution supervised on the rental, independent of the SSH watcher."""
+    """Run the uploaded function and manage result delivery independently of the SSH client."""
     from vastai import VastAI as VastSDK  # noqa: PLC0415 -- optional provider SDK.
 
     directory = Path(job_directory)
@@ -578,7 +578,7 @@ def stream_job_logs(job_directory: str) -> None:
 
 
 class VastJob:
-    """SSH observation and result retrieval for an independently running rental."""
+    """A running Vast.ai job whose logs and result are retrieved over SSH."""
 
     def __init__(
         self, instance_id: int, ssh: list[str], job_directory: str, on_completion: str = "stop"
@@ -589,6 +589,7 @@ class VastJob:
         self.on_completion = on_completion
 
     def print_connection_info(self) -> None:
+        """Print the rental details and the SSH command for following the job."""
         directory = shlex.quote(self.job_directory)
         print_job_connection_info(
             job_id=str(self.instance_id),
@@ -597,6 +598,7 @@ class VastJob:
         print(f"Result on instance {self.instance_id}: {self.job_directory}/result.pkl", flush=True)
 
     def result(self) -> bytes:
+        """Stream the job logs and acknowledge receipt of the serialized return value."""
         stream_logs_command = shlex.join(
             [
                 "/tmp/socialjev/bin/python",

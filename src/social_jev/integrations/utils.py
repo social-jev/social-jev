@@ -10,7 +10,7 @@ from ..exceptions import ConfigurationError
 
 
 def remote_requirements(requirements: list[str]) -> list[str]:
-    """The matching package release plus dependencies supplied by the caller."""
+    """Pin the remote package versions to the local installation and add user requirements."""
     return [
         f"social-jev[train,vllm,optim]=={version('social-jev')}",
         f"cloudpickle=={version('cloudpickle')}",
@@ -20,7 +20,7 @@ def remote_requirements(requirements: list[str]) -> list[str]:
 
 @contextmanager
 def temporary_arguments_file(serialized_call):
-    """A temporary argument file for upload to a remote job."""
+    """Write the serialized call to a file and delete the directory after upload."""
     with TemporaryDirectory(prefix="socialjev-arguments-") as directory:
         arguments_path = Path(directory, "arguments.pkl")
         arguments_path.write_bytes(serialized_call)
@@ -30,7 +30,7 @@ def temporary_arguments_file(serialized_call):
 def print_job_connection_info(
     *, job_id: str, watch_command: str, dashboard_url: str | None = None
 ) -> None:
-    """Connection details for watching a job after a client disconnects."""
+    """Print the job ID and the command for reconnecting to its logs."""
     print(
         f"Job submitted: {job_id}\n"
         "Streaming logs below. If this connection is lost, "
@@ -48,6 +48,7 @@ def print_job_completion(*, job_id: str, storage: str) -> None:
 
 
 def authentication_token_path(endpoint: str) -> Path:
+    """Return the local token path for this endpoint, ignoring a trailing slash."""
     filename = quote(endpoint.rstrip("/"), safe="")
     return Path.home() / ".social-jev" / "endpoints" / filename
 
@@ -71,4 +72,5 @@ def load_authentication_token(endpoint: str) -> str:
 
 
 def delete_authentication_token(endpoint: str) -> None:
+    """Remove the cached token for an endpoint that failed to start."""
     authentication_token_path(endpoint).unlink(missing_ok=True)

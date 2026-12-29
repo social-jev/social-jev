@@ -130,7 +130,7 @@ class Modal(ComputeProvider):
 
 
 class ModalJob:
-    """Modal's native function result and the local log-streaming session."""
+    """A detached Modal function call with its local log stream."""
 
     def __init__(self, app, call, session: ExitStack):
         self.app = app
@@ -138,6 +138,7 @@ class ModalJob:
         self.session = session
 
     def print_connection_info(self) -> None:
+        """Print the call ID, dashboard URL and command for following the app logs."""
         print_job_connection_info(
             job_id=self.call.object_id,
             watch_command=f"uv run modal app logs {self.app.app_id} --follow",
@@ -145,6 +146,7 @@ class ModalJob:
         )
 
     def result(self) -> bytes:
+        """Wait for the return value and close the local streaming session."""
         try:
             result = self.call.get()
         finally:
