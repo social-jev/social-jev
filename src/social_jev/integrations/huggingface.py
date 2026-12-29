@@ -40,7 +40,7 @@ class HuggingFaceJobs(ComputeProvider):
     Use @HuggingFaceJobs(...).endpoint() on a function returning a SocialJev
     model to deploy an HTTPS inference server instead. It remains available
     until model.stop() or the configured job timeout. Inference requests use
-    the server directly; their results are not saved to the argument bucket.
+    the server directly. Their results are not saved to the argument bucket.
 
     Prerequisites:
         - Install `social-jev[compute]` with `uv pip install`.
@@ -56,12 +56,21 @@ class HuggingFaceJobs(ComputeProvider):
             The default flavor is "h200". The submission credential is supplied
             remotely as HF_TOKEN unless secrets already specifies HF_TOKEN.
 
+    Raises:
+        ConfigurationError: The jobs-artifacts bucket is public.
+
     Examples:
-        >>> @HuggingFaceJobs(flavor="h200", timeout="1h")  # doctest: +SKIP
-        ... def main(model, requests):
-        ...     model = SocialJev.from_pretrained(model, backend="vllm")
+        Run a batch of requests in a single remote job.
+
+        >>> from social_jev import SocialJev
+        >>> from social_jev.integrations import HuggingFaceJobs
+        >>> @HuggingFaceJobs(flavor="h200", timeout="1h")
+        ... def classify(requests):
+        ...     model = SocialJev.from_pretrained(
+        ...         "social-jev/social-jev-0.6B-preview", backend="vllm"
+        ...     )
         ...     return model.query(requests)
-        >>> results = main(model, requests)  # doctest: +SKIP
+        >>> results = classify(requests)  # doctest: +SKIP
     """
 
     def __init__(self, *, requirements: list[str] | None = None, **kwargs: Any):

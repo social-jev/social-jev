@@ -46,10 +46,18 @@ class OnlineEval:
         calibration_bins: Number of confidence ranges used to compare the
             model's confidence with its correctness. Defaults to 10.
 
+    Raises:
+        TypeError: Data is a one-use iterator. Pass a function that creates it.
+        ValueError: The number of calibration bins is not a positive integer.
+
     Examples:
-        >>> benchmark = OnlineEval(  # doctest: +SKIP
-        ...     data=examples,
-        ...     metrics={"accuracy": accuracy},
+        Pass this benchmark to train() as evals={"policy": benchmark}.
+
+        >>> from social_jev import Query
+        >>> from social_jev.evaluation import OnlineEval
+        >>> benchmark = OnlineEval(
+        ...     data=[{"state": "Two bus routes opened.", "label": 0}],
+        ...     queries=Query("Which policy area?", ["Transport", "Education"]),
         ... )
     """
 

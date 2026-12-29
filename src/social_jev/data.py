@@ -76,7 +76,31 @@ def index_of_correct_option(label: QueryLabel) -> int:
 
 @dataclass
 class Sample:
-    """A complete request represented as role-tagged messages."""
+    """A document with its questions, answer options and optional labels.
+
+    Args:
+        messages: A state message followed by one or more query messages,
+            each followed by its options. Each message has role and content.
+        labels: One zero-based index or probability vector per question.
+            Supply a list even for a single question.
+        metadata: Categories used to break down reported losses.
+        query_ids: Original question positions for restoring order after packing.
+
+    Raises:
+        InvalidRequestError: The labels do not match the questions or options.
+
+    Examples:
+        >>> from social_jev.training import Sample
+        >>> sample = Sample(
+        ...     messages=[
+        ...         {"role": "state", "content": "Two bus routes opened."},
+        ...         {"role": "query", "content": "Which policy area?"},
+        ...         {"role": "option", "content": "Transport"},
+        ...         {"role": "option", "content": "Education"},
+        ...     ],
+        ...     labels=[0],
+        ... )
+    """
 
     messages: list[dict[str, str]]
     """Document, questions, and options in their original order."""
@@ -110,7 +134,22 @@ class Sample:
 
     @classmethod
     def from_request(cls, request: Request) -> Sample:
-        """Format a complete typed request into messages."""
+        """Format a request as a sequence of messages.
+
+        Args:
+            request: A document and its questions.
+
+        Returns:
+            An unlabeled sample with options in the original order.
+
+        Examples:
+            >>> from social_jev import Query, Request
+            >>> from social_jev.training import Sample
+            >>> topic = Query("Which policy area?", ["Transport", "Education"])
+            >>> sample = Sample.from_request(Request(state="More buses.", queries=[topic]))
+            >>> sample.messages[-1]
+            {'role': 'option', 'content': 'Education'}
+        """
         messages = [{"role": "state", "content": request.state}]
         for query in request.queries:
             messages.append({"role": "query", "content": query.text})
@@ -466,16 +505,34 @@ class EncodedRequests:
 
 
 class Step[T](ABC):
-    """Pull items from a preparation stage.
+    """A stage in a data pipeline that produces one item at a time.
+
+    Implement next() to read from a source or transform the output of
+    another step. Returning None signals the end of the stream.
 
     Examples:
-        >>> FormatStep([]).next() is None
-        True
+        >>> from social_jev.data import Step
+        >>> class Documents(Step[str]):
+        ...     def __init__(self, texts):
+        ...         self.texts = iter(texts)
+        ...     def next(self):
+        ...         return next(self.texts, None)
+        >>> list(iter(Documents(["First", "Second"]).next, None))
+        ['First', 'Second']
     """
 
     @abstractmethod
     def next(self) -> T | None:
-        """Return the next item, or None when exhausted."""
+        """Read one item from this stage.
+
+        Returns:
+            The next item, or None when the source is exhausted.
+
+        Examples:
+            >>> from social_jev.data import FormatStep
+            >>> FormatStep([]).next() is None
+            True
+        """
         ...
 
 
@@ -773,7 +830,7 @@ def packed_batches(
 
 
 class Processor:
-    """The link between a model's tokenizer, its inference engine and its answers.
+    """A request processor that converts documents to prompts and scores to answers.
 
     Use model.processor to reuse the settings of a locally loaded model.
     Each call to encode() creates an independent stream of prompt batches.

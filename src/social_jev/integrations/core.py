@@ -61,6 +61,22 @@ class ComputeProvider(ABC):
     """
 
     def __call__(self, function: Callable) -> Callable:
+        """Run the decorated function remotely each time it is called.
+
+        Args:
+            function: Function to send to the provider with its arguments.
+
+        Returns:
+            A function that waits for the remote job and returns its result.
+
+        Examples:
+            >>> from social_jev.integrations import Modal
+            >>> @Modal()
+            ... def gpu_name():
+            ...     import torch
+            ...     return torch.cuda.get_device_name()
+            >>> print(gpu_name())  # doctest: +SKIP
+        """
         @wraps(function)
         def call_remote_function(*args, **kwargs):
             serialized_call = cloudpickle.dumps((function, args, kwargs))
@@ -75,11 +91,32 @@ class ComputeProvider(ABC):
         """Submit an independent remote job without waiting for it to finish."""
 
     def endpoint(self) -> Callable:
-        """Decorate a model factory to deploy a persistent inference endpoint.
+        """Deploy a model once and reuse it across calls and clients.
 
-        Calling the factory starts the server and returns a SocialJev client.
-        The server remains available when the client exits. Call model.stop()
-        to shut down the deployment explicitly.
+        The decorated function must return a SocialJev model. Calling it
+        starts a deployment and caches the endpoint token on this machine.
+        The deployment can keep incurring charges after the client exits.
+
+        Returns:
+            A decorator that turns the model factory into a function returning
+            a connected SocialJev client.
+
+        Raises:
+            DeploymentError: The endpoint fails to become ready during startup.
+
+        Examples:
+            Start an endpoint for several requests and shut it down after use.
+
+            >>> from social_jev import SocialJev
+            >>> from social_jev.integrations import Modal
+            >>> @Modal().endpoint()
+            ... def deploy():
+            ...     return SocialJev.from_pretrained("social-jev/social-jev-0.6B-preview")
+            >>> model = deploy()  # doctest: +SKIP
+            >>> try:  # doctest: +SKIP
+            ...     results = model.query(requests)
+            ... finally:
+            ...     model.stop()
         """
 
         def decorate(function):

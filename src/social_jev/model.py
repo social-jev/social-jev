@@ -179,14 +179,37 @@ class DecisionHead(nn.Module):
 
 
 class SocialJevSpec:
-    """The model architecture to use for training.
+    """A pretrained backbone and the decision head to train on its outputs.
 
     Args:
-        backbone: Hugging Face model ID or local checkpoint directory.
-        decision_head: A PyTorch module class that scores each option. Its constructor
-            takes the backbone's hidden size. Each row must produce one score independent
-            of the other rows in the batch. Omit it to keep the checkpoint's head.
-            The saved class must be self-contained and can use torch, nn and F.
+        backbone: Hugging Face repository ID or Path to a local checkpoint.
+        decision_head: A torch.nn.Module class defined in a Python file.
+            Omit it to keep the checkpoint's head. The constructor receives
+            the backbone's hidden size. Given hidden states of shape
+            (num_options, hidden_size), return a floating tensor of shape
+            (num_options,). Score each row independently of its neighbors.
+            The checkpoint stores the class source with torch, nn and F
+            available when the class is loaded.
+
+    Raises:
+        ConfigurationError: The head is not a module class or its source
+            cannot be read.
+
+    Examples:
+        Define the head in a Python file and pass the spec as model to train().
+
+        >>> from torch import nn
+        >>> from social_jev import SocialJevSpec
+        >>> class TopicHead(nn.Module):
+        ...     def __init__(self, hidden_size):
+        ...         super().__init__()
+        ...         self.score = nn.Linear(hidden_size, 1)
+        ...
+        ...     def forward(self, hidden_states):
+        ...         return self.score(hidden_states).squeeze(-1)
+        >>> spec = SocialJevSpec(  # doctest: +SKIP
+        ...     "social-jev/social-jev-0.6B-preview", decision_head=TopicHead
+        ... )
     """
 
     def __init__(self, backbone: str | Path, decision_head: type[nn.Module] | None = None):
@@ -703,10 +726,42 @@ class SocialJev:
         metrics: Metrics | None = None,
         calibration_bins: int = 10,
     ) -> EvaluationResult:
-        """Score shared or per-row queries with named metrics on selected decisions.
+        """Compare the model's predictions with labeled answers.
 
-        By default, report accuracy for integer and one-hot labels and Brier loss
-        for other distributions. Each score covers only its selected queries.
+        Args:
+            data: Rows containing state and label. For one question, supply an
+                option index or a probability vector. For multiple questions,
+                supply one label per question in query order.
+            queries: A question or list of questions shared by all rows. Omit
+                this argument when each row supplies its own query and options.
+            metrics: A scoring function, a list of functions, or a mapping from
+                names to functions. By default, integer and one-hot labels use
+                accuracy. Other probability distributions use Brier loss.
+                Each function receives probability vectors and labels in query
+                order and returns one aggregate score. To select metrics per row,
+                include a list of metric names under "metrics" in every row.
+            calibration_bins: Number of bins for comparing confidence with accuracy.
+
+        Returns:
+            An EvaluationResult with scores, predictions, reference labels and
+            calibration measurements. Each score covers only the questions
+            assigned to that metric.
+
+        Raises:
+            InvalidRequestError: A label does not match the question's options.
+            ConfigurationError: Accuracy was selected for a distribution without
+                a single correct option.
+            ValueError: Query sources conflict, a metric name is unknown, or the
+                calibration bin count is invalid.
+
+        Examples:
+            Evaluate a loaded model against a distribution of annotator votes.
+
+            >>> from social_jev import Query
+            >>> topic = Query("Which policy area?", ["Transport", "Education"])
+            >>> data = [{"state": "The city added school buses.", "label": [0.8, 0.2]}]
+            >>> result = model.evaluate(data=data, queries=topic)  # doctest: +SKIP
+            >>> print(result.scores["brier_loss"])  # doctest: +SKIP
         """
         return evaluate(
             self, data=data, queries=queries, metrics=metrics, calibration_bins=calibration_bins
@@ -715,15 +770,42 @@ class SocialJev:
     def optimize(
         self, *, query: Query, trainset, valset=None, metric=None, **kwargs
     ) -> OptimizationResult:
-        """Optimize a query and its options against labeled examples using AsyncGEPA.
+        """Improve a question and its answer options using labeled examples.
 
-        By default, maximize accuracy for integer and one-hot labels and
-        1 - Brier loss / 2 for other distributions. A custom metric supplies
-        per-example scores and optional feedback for the reflection model.
+        By default, AsyncGEPA sends examples and predictions to a reflection
+        model on OpenRouter. This requires OPENROUTER_API_KEY and may incur
+        charges. Use a custom proposer to control how rewrites are generated.
 
-        Pass GEPA lists or data loaders as trainset and valset. Continuous rollouts
-        are enabled by default and use the async vLLM backend. Other optimizer
-        arguments, including the sampling strategy and budget, go to AsyncGEPA.
+        Args:
+            query: Starting question. Rewrites keep the number of options fixed.
+            trainset: List or GEPA data loader of examples with state and label.
+                An optional explanation gives the reflection model more context.
+            valset: Optional held-out examples for selecting a rewrite.
+            metric: Function called with one prediction vector and one label,
+                each in a list. Return a pair of a one-element score list and
+                optional feedback. Higher scores are better. The default uses
+                accuracy for integer and one-hot labels and 1 - Brier loss / 2
+                for other distributions.
+            **kwargs: AsyncGEPA settings such as max_metric_calls, reflection_lm
+                and custom_candidate_proposer. Continuous rollouts are enabled
+                by default.
+
+        Returns:
+            An OptimizationResult with the selected question and search history.
+
+        Raises:
+            InvalidRequestError: A label does not match the options.
+            TypeError: Rollout settings were supplied alongside an explicit scheduler.
+
+        Examples:
+            Search for a better question using a loaded model and labeled rows.
+
+            >>> from social_jev import Query
+            >>> topic = Query("Which policy area?", ["Transport", "Education"])
+            >>> best = model.optimize(  # doctest: +SKIP
+            ...     query=topic, trainset=train_rows, valset=held_out_rows, max_metric_calls=50
+            ... )
+            >>> print(best.query.text)  # doctest: +SKIP
         """
         from async_gepa import optimize  # noqa: PLC0415
 
@@ -781,8 +863,7 @@ class SocialJev:
 
         For multiple GPUs locally, launch the calling script with `torchrun`.
         Inside a compute-provider decorator, training launches its own GPU processes.
-        Each process participates in training; only the main process writes
-        the final Hugging Face export.
+        Only the main process writes the final Hugging Face export.
 
         Args:
             model: Hugging Face repository name, or a Path to a local Hugging
@@ -795,7 +876,7 @@ class SocialJev:
             trainset: Callable returning a fresh iterable of labeled Sample
                 objects. For remote training, load the dataset inside this callable
                 so fetching happens on the rented machine. Script-defined helper
-                functions can travel with it; imported modules must be installed
+                functions can travel with it. Imported modules must be installed
                 remotely. Captured in-memory data may also be serialized.
             valset: Optional callable returning validation samples.
             evals: Optional named benchmarks evaluated using the current model
@@ -805,13 +886,28 @@ class SocialJev:
             run_dir: Directory for logs and resumable checkpoints. Defaults
                 to `artifacts/train-<date>--<time>` when omitted or None.
             final_save_to: Optional destination for the final BF16 model.
-                A Path saves locally; a string uploads to a Hugging Face
-                repository with private repository creation requested.
+                A Path saves locally. A string uploads to a Hugging Face
+                repository and requests private visibility at creation.
                 None skips this export. Resumable checkpoints are still
                 saved in run_dir.
 
-        Returns:
-            None. Outputs are saved before training resources are released.
+        Raises:
+            RuntimeError: No CUDA device is available for training.
+            ConfigurationError: The saved custom head requires permission to run.
+
+        Examples:
+            Train the decision head for 100 updates. Supply a function that
+            returns a fresh iterable of labeled samples for each pass.
+
+            >>> from pathlib import Path
+            >>> from social_jev import SocialJev
+            >>> from social_jev.training import TrainConfig
+            >>> SocialJev.train(  # doctest: +SKIP
+            ...     model="social-jev/social-jev-0.6B-preview",
+            ...     trainset=load_samples,
+            ...     config=TrainConfig(steps=100),
+            ...     final_save_to=Path("topic-model"),
+            ... )
         """
         inputs = {
             "config": config,

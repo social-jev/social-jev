@@ -48,13 +48,13 @@ class VastAI(ComputeProvider):
     Use @VastAI(...).endpoint() on a function returning a SocialJev model to
     deploy an HTTPS inference server instead. It remains running until
     model.stop(), which applies on_completion. This uses the base image's
-    Cloudflare tunnel; custom images must provide the cloudflared executable.
+    Cloudflare tunnel. Custom images must provide the cloudflared executable.
 
     Prerequisites:
-        - Install the compute dependencies:
+        - Install the compute dependencies with
           `uv pip install "social-jev[compute]"`.
         - Create a Vast.ai account and add credit.
-        - Create an API key in the Vast.ai console, then configure it locally:
+        - Create an API key in the Vast.ai console, then configure it locally with
           `uv run vastai set api-key KEY`.
         - Add this machine's SSH public key under SSH Keys in the Vast.ai
           console. Make its matching private key available to your SSH client.
@@ -73,15 +73,24 @@ class VastAI(ComputeProvider):
             files on a reused instance. Failed deliveries always stop.
         **kwargs: Vast instance options such as image and disk. Disk defaults
             to 40 GB and is also used to price offers. With a custom image, set
-            onstart_cmd to its startup command; SSH mode does not run the image's
+            onstart_cmd to its startup command. SSH mode does not run the image's
             entrypoint automatically.
 
+    Raises:
+        ConfigurationError: The GPU count, price limit or completion policy is invalid.
+
     Examples:
-        >>> @VastAI()  # doctest: +SKIP
-        ... def main(model, requests):
-        ...     model = SocialJev.from_pretrained(model, backend="vllm")
+        Run a batch of requests in a single remote job.
+
+        >>> from social_jev import SocialJev
+        >>> from social_jev.integrations import VastAI
+        >>> @VastAI(gpu="H100_SXM", num_gpus=1)
+        ... def classify(requests):
+        ...     model = SocialJev.from_pretrained(
+        ...         "social-jev/social-jev-0.6B-preview", backend="vllm"
+        ...     )
         ...     return model.query(requests)
-        >>> results = main(model, requests)  # doctest: +SKIP
+        >>> results = classify(requests)  # doctest: +SKIP
     """
 
     def __init__(
