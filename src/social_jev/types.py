@@ -65,9 +65,7 @@ class Query(BaseModel):
     """Reject unsupported query fields instead of silently ignoring them."""
 
     text: str
-    """Question defining the classification task."""
     options: list[str] = Field(min_length=2)
-    """Distinct candidate answers in their supplied order."""
 
     def __init__(
         self, text: str | None = None, options: list[str] | None = None, **data: object
@@ -103,9 +101,7 @@ class Request(BaseModel):
     """
 
     state: str
-    """Document text to classify."""
     queries: list[Query] = Field(min_length=1)
-    """Questions to answer about the document, in output order."""
 
 
 class QueryResult(BaseModel):
@@ -127,9 +123,7 @@ class QueryResult(BaseModel):
     """
 
     choice: str
-    """Candidate answer with the highest probability."""
     probabilities: dict[str, float]
-    """Probabilities normalized over the supplied candidate answers."""
 
 
 # --- Evaluation results ------------------------------------------------------

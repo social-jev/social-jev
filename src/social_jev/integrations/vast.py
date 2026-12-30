@@ -328,7 +328,7 @@ def stop_instance(vast: Any, instance_id: int) -> None:
     """Stop compute while retaining the instance's disk."""
     response = vast.stop_instance(id=instance_id)
     if not response["success"]:
-        message = f"Could not stop Vast instance {instance_id}; check the Vast console"
+        message = f"Could not stop Vast.ai instance {instance_id}; check the Vast.ai console"
         raise DeploymentError(message)
 
 
@@ -513,12 +513,7 @@ def execute_and_close_instance(job_directory: str, on_completion: str = "stop") 
                 destroy_instance(vast, instance_id)
             else:
                 print(f"Stopping Vast instance {instance_id}; disk retained.", flush=True)
-                response = vast.stop_instance(id=instance_id)
-                if not response["success"]:
-                    message = (
-                        f"Could not stop Vast.ai instance {instance_id}; check the Vast.ai console"
-                    )
-                    raise DeploymentError(message)
+                stop_instance(vast, instance_id)
 
 
 def wait_for_result_receipt(directory: Path, grace_seconds: float = 60) -> bool:

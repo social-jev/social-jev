@@ -131,8 +131,6 @@ class Validation(TitanValidator):
     @torch.no_grad()
     def validate(self, model_parts, step):
         """Measure loss on this rank's share of the data and exclude placeholder batches."""
-        if not self.should_validate(step):
-            return
         model = model_parts[0].eval()
         self.device = model.device
         try:
@@ -237,18 +235,17 @@ class Evaluation(Validation):
             raise ValueError(message)
         if self.group is not None and dist.get_rank(self.group) != 0:
             return
-        result = score_evaluation(
+        scores, calibration = score_evaluation(
             [values for _, values in predictions],
-            requests=self.requests,
             labels=self.labels,
             metric_names_by_query=self.metric_names_by_query,
             metrics_by_name=self.metrics_by_name,
             calibration_bins=self.evaluation.calibration_bins,
         )
         metrics = {
-            f"evaluation_metrics/{self.name}/{name}": score for name, score in result.scores.items()
+            f"evaluation_metrics/{self.name}/{name}": score for name, score in scores.items()
         }
-        metrics[f"evaluation_metrics/{self.name}/ece"] = result.calibration.ece
+        metrics[f"evaluation_metrics/{self.name}/ece"] = calibration.ece
         self.metrics_processor.logger.log(metrics, step)
         logger.info("evaluate step: %s  %s", step, metrics)
 
@@ -264,12 +261,19 @@ class ValAndEvalOrchestrator(TitanValidator):
         """The datasets, loss and update intervals used to schedule evaluation."""
 
         valset: Callable[[], Iterable[Sample]] | None
+        """Callable that opens a fresh validation dataset, or None to skip validation loss."""
         loss_function: Loss
+        """Per-question loss used to evaluate the held-out samples."""
         val_steps: int | None
+        """Updates between validation passes. None runs only at the start and end."""
         total_steps: int
+        """Final training step, when all configured tasks run regardless of interval."""
         compute_dtype: torch.dtype = torch.bfloat16
+        """Precision for the forward pass during validation and evaluation."""
         evals: dict[str, OnlineEval] = field(default_factory=dict)
+        """Benchmarks keyed by the names used in the training logs."""
         eval_steps: int | None = 10
+        """Updates between benchmark runs. None runs only at the start and end."""
 
         @property
         def is_enabled(self) -> bool:

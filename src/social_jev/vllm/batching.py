@@ -23,10 +23,15 @@ class StateSplitMetadata:
     """The option positions and attention layout for one scheduled vLLM batch."""
 
     option_positions: torch.Tensor
+    """Rows of the scheduled hidden states that end an option."""
     option_counts: list[int]
+    """Number of scores to return for each prompt in scheduler order."""
     num_tokens: int
+    """Number of scheduled tokens before padding."""
     attention_layout: object
+    """Which tokens each scheduled token can attend to, in the selected backend's format."""
     attention: Callable
+    """Kernel that applies the layout to the queries, keys and values in each layer."""
 
     @classmethod
     def from_requests(cls, request_layouts, batch, device, build_batch_attention_layout):
