@@ -7,8 +7,8 @@ import torch
 from pydantic import ValidationError
 from transformers import AutoConfig, AutoTokenizer, PreTrainedTokenizerFast
 
-from social_jev import Processor, Query, Request, SocialJev
-from social_jev.data import FormatStep, Sample, SampleStep, TokenizedSample, packed_batches
+from social_jev import Query, Request, Sample, SocialJev
+from social_jev.data import FormatStep, Processor, SampleStep, TokenizedSample, packed_batches
 from social_jev.exceptions import ConfigurationError, InferenceError
 
 
@@ -357,22 +357,22 @@ def test_transformers_prepares_the_next_batch_during_inference(checkpoint, monke
     model = SocialJev.from_pretrained(checkpoint, batch_size=2)
     first_forward = Event()
     second_prepared = Event()
-    prepare_requests = model.engine.prepare_requests
+    prepare_submissions = model.engine.prepare_submissions
 
     def observe_preparation(batches):
-        submissions = prepare_requests(batches)
-        yield next(submissions)
+        submission_batches = prepare_submissions(batches)
+        yield next(submission_batches)
         assert first_forward.wait(5)
-        second_batch = next(submissions)
+        second_batch = next(submission_batches)
         second_prepared.set()
         yield second_batch
-        yield from submissions
+        yield from submission_batches
 
     def wait_for_preparation(_model, _inputs):
         first_forward.set()
         assert second_prepared.wait(5)
 
-    monkeypatch.setattr(model.engine, "prepare_requests", observe_preparation)
+    monkeypatch.setattr(model.engine, "prepare_submissions", observe_preparation)
     model.engine.model.register_forward_pre_hook(wait_for_preparation)
     try:
         assert model.processor.inference_config is model.engine.queue.inference_config

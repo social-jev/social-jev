@@ -567,7 +567,7 @@ def test_closing_remote_iterator_cancels_pending_posts(monkeypatch, asynchronous
             assert next(predictions) == ["first"]
             predictions.close()
         assert cancelled.is_set()
-        assert client.queue.outstanding_requests == 0
+        assert client.queue.outstanding_submissions == 0
     finally:
         client.close()
 
@@ -618,7 +618,7 @@ def test_remote_stream_resumes_after_break_and_cleanup_survives_stop(remote_stre
     model.stop()
     stream.close()
     assert events == ["cancel", "stop"]
-    assert model.engine.queue.outstanding_requests == 0
+    assert model.engine.queue.outstanding_submissions == 0
     assert not model.engine.queue.thread.is_alive()
 
 
@@ -637,7 +637,7 @@ def test_async_remote_stream_resumes_after_break_and_cleanup_survives_stop(remot
 
     asyncio.run(consume())
     assert events == ["cancel", "stop"]
-    assert model.engine.queue.outstanding_requests == 0
+    assert model.engine.queue.outstanding_submissions == 0
     assert not model.engine.queue.thread.is_alive()
 
 
@@ -751,15 +751,15 @@ def test_submission_failures(asynchronous, failures, expected_type):
         raise error
 
     queue = InferenceQueue(InferenceEngine.Config(max_concurrent_submissions=2), fail)
-    requests = iter([[Submission(error, 1, 1) for error in failures]])
+    submission_batches = iter([[Submission(error, 1, 1) for error in failures]])
 
     async def collect():
-        return [result async for result in queue.asubmit(requests)]
+        return [result async for result in queue.asubmit(submission_batches)]
 
     def submit():
         if asynchronous:
             return asyncio.run(collect())
-        return list(queue.submit(requests))
+        return list(queue.submit(submission_batches))
 
     queue.start()
     try:

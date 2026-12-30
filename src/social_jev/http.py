@@ -10,7 +10,7 @@ from .exceptions import EXCEPTION_HEADER, REMOTE_EXCEPTIONS
 
 
 class HttpClient:
-    """One connection pool per inference client, owned by its event loop."""
+    """An HTTP connection pool shared by one inference client on its event loop."""
 
     def __init__(
         self,
@@ -40,6 +40,7 @@ class HttpClient:
         expected_status: int | None = None,
     ) -> bytes:
         # The first request runs on the loop that will reuse these connections.
+        """Return the response bytes or raise the SocialJev error identified by the server."""
         if self.session is None:
             self.session = aiohttp.ClientSession(base_url=self.endpoint)
 
@@ -71,5 +72,6 @@ class HttpClient:
             return await response.read()
 
     async def close(self) -> None:
+        """Close the session on the event loop that opened it."""
         if self.session is not None:
             await self.session.close()

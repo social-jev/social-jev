@@ -15,21 +15,27 @@ from ..exceptions import InferenceError
 from .attention import BATCH_ATTENTION_LAYOUTS
 
 if TYPE_CHECKING:
-    from .pooling import ScalarPooler
+    from .pooling import DecisionHeadPooler
 
 
 @dataclass
 class StateSplitMetadata:
-    """Rows to score in the order vLLM scheduled the prompts."""
+    """The option positions and attention layout for one scheduled vLLM batch."""
 
     option_positions: torch.Tensor
+    """Rows of the scheduled hidden states that end an option."""
     option_counts: list[int]
+    """Number of scores to return for each prompt in scheduler order."""
     num_tokens: int
+    """Number of scheduled tokens before padding."""
     attention_layout: object
+    """Which tokens each scheduled token can attend to, in the selected backend's format."""
     attention: Callable
+    """Kernel that applies the layout to the queries, keys and values in each layer."""
 
     @classmethod
     def from_requests(cls, request_layouts, batch, device, build_batch_attention_layout):
+        """Map complete prompts to token rows in the order chosen by vLLM."""
         prompts = [request_layouts[request_id] for request_id in batch.req_ids]
         offsets = np.asarray(batch.query_start_loc_np[: len(prompts) + 1])
         lengths = np.diff(offsets)
@@ -53,11 +59,11 @@ class StateSplitMetadata:
 
 
 class StateSplitModelState(DefaultModelState):
-    """Align passage layouts and option endpoints with the token order scheduled by vLLM."""
+    """The per-request layouts and current batch metadata used by the vLLM model."""
 
     def __init__(self, vllm_config, model, encoder_cache, device):
         super().__init__(vllm_config, model, encoder_cache, device)
-        self.pooler: ScalarPooler = model.pooler
+        self.pooler: DecisionHeadPooler = model.pooler
         self.request_layouts = {}
         self.build_batch_attention_layout = BATCH_ATTENTION_LAYOUTS[
             self.model_config.hf_config.state_split_attention_backend
@@ -65,6 +71,7 @@ class StateSplitModelState(DefaultModelState):
         self.scheduled_input = None
 
     def add_request(self, req_index, new_req_data):
+        """Store the prompt layout, synthesizing a causal layout only for vLLM warmup."""
         super().add_request(req_index, new_req_data)
         layout = new_req_data.pooling_params.extra_kwargs
         if layout is None:
@@ -84,10 +91,12 @@ class StateSplitModelState(DefaultModelState):
         self.request_layouts[new_req_data.req_id] = layout
 
     def remove_request(self, req_id):
+        """Drop the layout when vLLM removes its request."""
         super().remove_request(req_id)
         self.request_layouts.pop(req_id, None)
 
     def preprocess_state(self, input_batch, *args, **kwargs):
+        """Align option positions and attention ranges with the scheduled tokens."""
         super().preprocess_state(input_batch, *args, **kwargs)
         self.scheduled_input = input_batch
         self.pooler.state_split_metadata = StateSplitMetadata.from_requests(
@@ -106,6 +115,7 @@ class StateSplitModelState(DefaultModelState):
         ubatch_idx=0,
         model_specific_attn_metadata=None,
     ):
+        """Share batch metadata across layers only for the input that supplied it."""
         del cudagraph_mode, block_tables, slot_mappings, kv_cache_config
         del for_capture, ubatch_idx, model_specific_attn_metadata
         batch = self.pooler.state_split_metadata if input_batch is self.scheduled_input else None

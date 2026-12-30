@@ -1,4 +1,4 @@
-"""Packed visibility masks and logical token positions."""
+"""Token visibility within packed training rows and multi-question inference prompts."""
 
 from typing import TYPE_CHECKING
 
@@ -22,7 +22,11 @@ def message_spans(boundaries, roles):
         start = end
 
 
+# --- Attention masks for packed training batches -----------------------------
+
+
 def attention_metadata(batch):
+    """Record the role, message, document and question of each token in a packed row."""
     metadata = torch.full((*batch.input_ids.shape, 4), -1, dtype=torch.long)
     for row, (boundaries, roles) in enumerate(
         zip(batch.message_boundaries, batch.roles, strict=True)
@@ -39,6 +43,12 @@ def attention_metadata(batch):
 
 
 class AttentionMask:
+    """The attention mask that isolates documents and answer options in packed training rows.
+
+    An option can attend to its document, its question and its own tokens so
+    far. It cannot see competing options or questions from another document.
+    """
+
     def __init__(self, batch: "TrainingBatch"):
         metadata = attention_metadata(batch)
         batch_size, length = batch.input_ids.shape
@@ -60,6 +70,9 @@ class AttentionMask:
         )
 
 
+# --- Attention layouts for individual prompts --------------------------------
+
+
 def visibility_bounds(boundaries, roles):
     """Describe the state, query and own-message spans visible to each token."""
     bounds = np.empty((boundaries[-1] + 1, 5), dtype=np.int32)
@@ -74,11 +87,12 @@ def visibility_bounds(boundaries, roles):
 
 
 def flex_attention_layout(boundaries, roles):
+    """Serialize the token ranges needed to build a FlexAttention mask."""
     return {"bounds": visibility_bounds(boundaries, roles).tobytes()}
 
 
 def fa3_attention_layout(boundaries, roles):
-    """Index the three disjoint attention calculations: own message, state and query."""
+    """Index the separate FA3 passes over each message, its document and its question."""
     layout = {}
     query_regions = []
     query_start = query_end = 0
@@ -122,10 +136,12 @@ FA4_KEY_BLOCK_SIZE = 128
 def fa4_block_shape(architecture):
     # We tested H100 and B200. B300 and Thor follow the same two-stage
     # query block rule as B200 in the FlashAttention bundled with vLLM 0.33.
+    """Select the query and key tile sizes for the GPU architecture."""
     return (256 if architecture[0] in (10, 11) else 128, FA4_KEY_BLOCK_SIZE)
 
 
 def fa4_attention_layout(boundaries, roles):
+    """Store visible token ranges and tile indices for one FA4 prompt."""
     bounds = visibility_bounds(boundaries, roles)
     block_shape = fa4_block_shape(torch.cuda.get_device_capability())
     # FA4 numbers keys from zero within each state. Only the other four
@@ -185,7 +201,7 @@ ATTENTION_LAYOUTS = {
 
 
 class AttentionLayout:
-    """Visibility data for one prompt in the chosen backend's representation."""
+    """The visible token ranges for one prompt, encoded for the selected attention kernel."""
 
     def __init__(self, sample, backend):
         self.visibility = ATTENTION_LAYOUTS[backend](sample.message_boundaries, sample.roles)

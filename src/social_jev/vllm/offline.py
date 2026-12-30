@@ -1,4 +1,4 @@
-"""Offline vLLM pooling for the fixed scalar classification method."""
+"""Local inference through the vLLM Python API."""
 
 import asyncio
 from itertools import count
@@ -18,16 +18,7 @@ from . import SUBMISSION_SETTINGS, state_pooling_params
 
 
 class OfflineVLLM(InferenceEngine):
-    """Load a local vLLM model for synchronous or asynchronous inference.
-
-    Args:
-        model: Self-contained scalar checkpoint.
-
-    Examples:
-        >>> from social_jev.vllm import engine_settings
-        >>> engine = OfflineVLLM(model, **engine_settings())  # doctest: +SKIP
-        >>> engine.stop()  # doctest: +SKIP
-    """
+    """A local vLLM engine that schedules each prompt independently."""
 
     submission_settings = SUBMISSION_SETTINGS
 
@@ -47,30 +38,33 @@ class OfflineVLLM(InferenceEngine):
             raise
 
     async def start(self, model, settings):
+        """Create the async engine and read the context limit resolved by vLLM."""
         self.llm = AsyncLLM.from_engine_args(AsyncEngineArgs(model=str(model), **settings))
 
         self.max_model_len = self.llm.model_config.max_model_len
 
     @override
-    def prepare_requests(self, batches):
-        """Tokenization and layout construction run outside the vLLM event loop."""
+    def prepare_submissions(self, batches):
+        """Prepare prompts together and give each its own submission to the scheduler."""
         while (batch := batches.next()) is not None:
             yield [
                 Submission(
-                    payload=(prompt.ids, self.parameters(prompt)),
+                    payload=(prompt.ids, self.pooling_params_for_prompt(prompt)),
                     prompt_count=1,
                     token_count=len(prompt),
                 )
                 for prompt in batch.prompts
             ]
 
-    def parameters(self, prompt: TokenizedSample):
+    def pooling_params_for_prompt(self, prompt: TokenizedSample):
+        """Attach the document layout for state splitting or reuse the option parameters."""
         if self.splitting_strategy == "state":
             return state_pooling_params(prompt, self.attention_backend)
         return self.pooling_params
 
     @override
     async def submit_prompts(self, request) -> list[float]:
+        """Submit one prompt to vLLM and return its option scores."""
         token_ids, params = request
         assert self.llm is not None
         output = None
@@ -85,10 +79,12 @@ class OfflineVLLM(InferenceEngine):
         return output.outputs.data.reshape(-1).tolist()
 
     async def release_model(self):
+        """Shut down the local vLLM engine on its event loop."""
         if self.llm is not None:
             self.llm.shutdown()
             self.llm = None
 
     @override
     def stop(self):
+        """Cancel pending submissions and shut down the engine."""
         self.queue.close(self.release_model)

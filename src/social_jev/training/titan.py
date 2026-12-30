@@ -55,31 +55,37 @@ if TYPE_CHECKING:
     from .trainer import Trainer
 
 
-# --- TorchTitan adapters -----------------------------------------------------
+# --- Learning rate schedule --------------------------------------------------
 
 
 class Schedule(LRSchedulersContainer):
-    """Apply the same learning-rate multiplier to each optimizer at every update."""
+    """A TorchTitan schedule that scales all optimizer learning rates by the same factor."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(LRSchedulersContainer.Config):
-        """Build TorchTitan schedulers from the caller's learning-rate function."""
+        """The function that maps an update number and run length to a learning rate multiplier."""
 
         lr_schedule: LRSchedule = field(default_factory=WarmupStableDecay)
+        """Multiplier for the base learning rates at a given update and run length."""
 
         def build(self, *, optimizers, training_steps):
+            """Bind the schedule to the optimizers and the total number of updates."""
+
             def multiplier(current_step):
                 return self.lr_schedule(current_step, training_steps)
 
             return Schedule(optimizers, multiplier)
 
 
+# --- Tokenization and data loading -------------------------------------------
+
+
 class TitanTokenizer(Configurable):
-    """Load the tokenizer saved with the source checkpoint."""
+    """The checkpoint tokenizer exposed through TorchTitan's tokenizer interface."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(BaseTokenizer.Config):
-        pass
+        """The TorchTitan settings for loading a tokenizer from the checkpoint."""
 
     def __init__(self, config, tokenizer_path):
         del config
@@ -89,12 +95,16 @@ class TitanTokenizer(Configurable):
 
 
 class TitanLoader(BaseDataLoader):
-    """Build packed CPU batches from a callable supplied to train()."""
+    """A per-rank stream of packed training batches prepared on the CPU."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(BaseDataLoader.Config):
+        """The training data source and the size of its shuffle buffer."""
+
         trainset: Callable[[], Iterable[Sample]]
+        """Callable that opens a fresh stream of samples at the start of each epoch."""
         shuffle_buffer_size: int = 256
+        """Maximum number of samples to choose from at each draw."""
 
     def __init__(  # noqa: PLR0913 -- torch titan loader interface.
         self,
@@ -117,6 +127,7 @@ class TitanLoader(BaseDataLoader):
         self.consumed = 0
 
     def __iter__(self):
+        """Skip batches already consumed and prepare the next batch while training runs."""
         batches = packed_batches(
             SampleStep(
                 self.config.trainset,
@@ -146,20 +157,29 @@ class TitanLoader(BaseDataLoader):
         self.consumed = state_dict["consumed"]
 
 
+# --- Model initialization, sharding and export -------------------------------
+
+
 class TitanModel(SocialJevModel, Configurable):
-    """Adapt the existing Transformers model to TorchTitan's construction hooks."""
+    """The SocialJev model with TorchTitan hooks for initialization and distributed training."""
 
     has_new_head = False
 
     @dataclass(kw_only=True, slots=True)
     class Config(BaseModel.Config):
+        """The source checkpoint, trainable components and optional replacement head."""
+
         checkpoint: str
+        """Local checkpoint directory containing the model configuration and weights."""
         train_backbone: bool
+        """Whether to update the backbone weights along with the decision head."""
         decision_head: DecisionHead.Spec | None = None
+        """Replacement head for a new run. Omit to keep the head stored in the checkpoint."""
         trust_remote_code: bool = False
+        """Allow execution of a custom head stored in the checkpoint."""
 
         def update_from_config(self, *, config, **kwargs):
-            """Read architecture settings from the checkpoint."""
+            """Leave the architecture unchanged. TitanModel reads it from the checkpoint."""
 
         def get_nparams_and_flops(self, model, seq_len):
             """Estimate training flops from the model size and attention length."""
@@ -187,7 +207,7 @@ class TitanModel(SocialJevModel, Configurable):
         self.backbone.requires_grad_(config.train_backbone)
 
     def verify_module_protocol(self):
-        """The Transformers layers use the torch module interface."""
+        """Skip TorchTitan's module check for the native Transformers layers."""
 
     def init_weights(self, *, buffer_device=None):
         """Initialize tensors that will not be restored from the checkpoint."""
@@ -253,12 +273,15 @@ def parallelize(model, *, parallel_dims, compute_dtype, **kwargs):
     return model
 
 
+# --- Training checkpoints ----------------------------------------------------
+
+
 class TrainingCheckpointManager(CheckpointManager):
-    """Load the requested source once and save complete checkpoints."""
+    """The training checkpoint reader and writer for model weights and optimizer state."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(CheckpointManager.Config):
-        pass
+        """The paths and save interval for resumable training checkpoints."""
 
     def __init__(self, config, **kwargs):
         super().__init__(config, **kwargs)
@@ -286,7 +309,7 @@ class TrainingCheckpointManager(CheckpointManager):
         return True
 
     def load_hf_weights(self, path: str) -> None:
-        """Load only the backbone weights when training a new decision head."""
+        """Restore pretrained weights, leaving a replacement decision head at its initial values."""
         weights = get_model_state_dict(self.model)
         pretrained = weights
         if self.model.has_new_head:
@@ -307,14 +330,16 @@ class TrainingCheckpointManager(CheckpointManager):
         return saved
 
 
-# --- Training execution ------------------------------------------------------
+# --- Gradient measurement and clipping ---------------------------------------
 
 
 def num_params_with_grad(module: torch.nn.Module) -> int:
+    """Count the parameter elements that received gradients in this update."""
     return sum(p.numel() for p in module.parameters() if p.grad is not None)
 
 
 def compute_grad_norm(module: torch.nn.Module) -> torch.Tensor:
+    """Compute the total gradient norm across all shards of a module."""
     grads = [p.grad for p in module.parameters() if p.grad is not None]
     norm = torch.nn.utils.get_total_norm(grads)
     return norm.full_tensor() if isinstance(norm, DTensor) else norm
@@ -349,13 +374,20 @@ def clip_gradients(
     return norm, metrics
 
 
+# --- Trainer setup and training steps ----------------------------------------
+
+
 class TitanTrainer(TorchTitanTrainer):
-    """Run TorchTitan with one loss item per query."""
+    """A TorchTitan trainer that averages the loss over questions across all ranks."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(TorchTitanTrainer.Config):
+        """The TorchTitan run settings with a per-question loss and output directory."""
+
         loss_fn: Loss
+        """Loss per question before averaging across devices and accumulation steps."""
         run_dir: str
+        """Directory for logs and checkpoints. Rank zero expands any date and time directives."""
 
     config: Config
     checkpointer: TrainingCheckpointManager

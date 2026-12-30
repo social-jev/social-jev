@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Iterable, Iterator, Sequence, Sized
 from dataclasses import dataclass
+from itertools import islice
 from statistics import fmean
 
 from .data import index_of_correct_option, validate_label
@@ -15,7 +16,6 @@ from .types import (
     Metrics,
     Query,
     QueryLabel,
-    QueryResult,
     Request,
 )
 
@@ -46,10 +46,18 @@ class OnlineEval:
         calibration_bins: Number of confidence ranges used to compare the
             model's confidence with its correctness. Defaults to 10.
 
+    Raises:
+        TypeError: Data is a one-use iterator. Pass a function that creates it.
+        ValueError: The number of calibration bins is not a positive integer.
+
     Examples:
-        >>> benchmark = OnlineEval(  # doctest: +SKIP
-        ...     data=examples,
-        ...     metrics={"accuracy": accuracy},
+        Pass this benchmark to train() as evals={"policy": benchmark}.
+
+        >>> from social_jev import Query
+        >>> from social_jev.evaluation import OnlineEval
+        >>> benchmark = OnlineEval(
+        ...     data=[{"state": "Two bus routes opened.", "label": 0}],
+        ...     queries=Query("Which policy area?", ["Transport", "Education"]),
         ... )
     """
 
@@ -59,6 +67,7 @@ class OnlineEval:
     calibration_bins: int = 10
 
     def __post_init__(self):
+        """Check that the benchmark can be read again at the next evaluation."""
         if type(self.calibration_bins) is not int or self.calibration_bins < 1:
             message = "calibration_bins must be a positive integer."
             raise ValueError(message)
@@ -73,22 +82,22 @@ class OnlineEval:
 # --- Dataset and metric preparation ------------------------------------------
 
 
-def get_named_metrics(metrics: Metrics | None) -> dict[str, Metric]:
-    """Use explicit metric keys or callable names."""
+def get_metrics_by_name(metrics: Metrics | None) -> dict[str, Metric]:
+    """Map each metric name to its function, using explicit names when supplied."""
     if metrics is None:
         return {"accuracy": accuracy, "brier_loss": brier_loss}
     if isinstance(metrics, dict):
         return metrics
     functions = metrics if isinstance(metrics, list) else [metrics]
     # Callable also covers objects without names; those require explicit dictionary keys.
-    named_metrics = {getattr(metric, "__name__"): metric for metric in functions}  # noqa: B009
-    if len(named_metrics) != len(functions):
+    metrics_by_name = {getattr(metric, "__name__"): metric for metric in functions}  # noqa: B009
+    if len(metrics_by_name) != len(functions):
         msg = "Metrics share a function name. Pass a dict with distinct names."
         raise ValueError(msg)
-    return named_metrics
+    return metrics_by_name
 
 
-def validate_eval_setup(rows, queries, metric_names) -> None:
+def validate_eval_setup(rows, queries, metrics_by_name) -> None:
     """Reject ambiguous query sources and unknown metric selections."""
     has_metrics = ["metrics" in row for row in rows]
     # metric names must appear in every row or no rows
@@ -101,19 +110,22 @@ def validate_eval_setup(rows, queries, metric_names) -> None:
             msg = "Supply queries either in data or through queries=, not both."
             raise ValueError(msg)
 
-        unknown = set(row.get("metrics", metric_names)) - set(metric_names)
+        unknown = set(row.get("metrics", metrics_by_name)) - set(metrics_by_name)
         if unknown:
             msg = f"Unknown metrics: {sorted(unknown)}"
             raise ValueError(msg)
 
 
-def select_metrics(
-    label: QueryLabel, names: list[str] | None, metrics: dict[str, Metric]
+def select_metric_names(
+    label: QueryLabel, names: list[str] | None, metrics_by_name: dict[str, Metric]
 ) -> list[str]:
-    """Apply the label default only when neither the caller nor the row selects metrics."""
+    """Use the label's default metric only when no metric names were supplied.
+
+    Reject incompatible requests for accuracy before running inference.
+    """
     if names is None:
         return [default_metric(label).__name__]
-    if any(metrics[name] is accuracy for name in names):
+    if any(metrics_by_name[name] is accuracy for name in names):
         index_of_correct_option(label)
     return names
 
@@ -126,12 +138,12 @@ def create_eval_requests(data, *, queries, metrics):
     elif queries is not None:
         queries = list(queries)
 
-    named_metrics = get_named_metrics(metrics)
-    validate_eval_setup(rows, queries, named_metrics)
-    names = None if metrics is None else list(named_metrics)
+    metrics_by_name = get_metrics_by_name(metrics)
+    validate_eval_setup(rows, queries, metrics_by_name)
+    names = None if metrics is None else list(metrics_by_name)
     requests = []
     labels = []
-    selected_metrics = []
+    metric_names_by_query = []
     for row in rows:
         row_queries = (
             queries if queries is not None else [Query(text=row["query"], options=row["options"])]
@@ -144,8 +156,10 @@ def create_eval_requests(data, *, queries, metrics):
         for query, label in zip(row_queries, row_labels, strict=True):
             validate_label(label, num_options=len(query.options))
             labels.append(label)
-            selected_metrics.append(select_metrics(label, row.get("metrics", names), named_metrics))
-    return requests, labels, selected_metrics, named_metrics
+            metric_names_by_query.append(
+                select_metric_names(label, row.get("metrics", names), metrics_by_name)
+            )
+    return requests, labels, metric_names_by_query, metrics_by_name
 
 
 # --- Scoring and calibration -------------------------------------------------
@@ -154,11 +168,10 @@ def create_eval_requests(data, *, queries, metrics):
 def compute_calibration(
     probabilities: Sequence[Sequence[float]], labels: Sequence[QueryLabel], *, bins: int
 ) -> CalibrationMetrics:
-    """Compute top-option ECE with an already validated positive bin count.
+    """Compare confidence in the chosen option with its mean reference probability.
 
-    Vector labels are interpreted as target probabilities, not normalized here.
-    Integer labels and their one-hot equivalents give identical measurements.
-    No user-supplied metrics are needed for this calculation.
+    Weight each bin by its question count and round the overall error to two
+    decimal places. Empty bins have no confidence or accuracy.
     """
     groups: list[list[tuple[float, float]]] = [[] for _ in range(bins)]
     for prediction, label in zip(probabilities, labels, strict=True):
@@ -195,42 +208,19 @@ def compute_calibration(
     )
 
 
-def score_evaluation(  # noqa: PLR0913 -- shared evaluation inputs.
-    probabilities, *, requests, labels, selected_metrics, named_metrics, calibration_bins
+def score_evaluation(
+    probabilities, *, labels, metric_names_by_query, metrics_by_name, calibration_bins
 ):
-    """Score ordered query probabilities identically online and offline."""
-    queries = [query for request in requests for query in request.queries]
-    predictions = [
-        QueryResult(
-            choice=query.options[max(range(len(values)), key=values.__getitem__)],
-            probabilities=dict(zip(query.options, values, strict=True)),
-        )
-        for query, values in zip(queries, probabilities, strict=True)
-    ]
+    """Compute the selected metrics and calibration across all questions."""
     scores = {}
-    for name, metric in named_metrics.items():
-        indices = [index for index, names in enumerate(selected_metrics) if name in names]
+    for name, metric in metrics_by_name.items():
+        indices = [index for index, names in enumerate(metric_names_by_query) if name in names]
         if indices:
             scores[name] = metric(
                 [probabilities[index] for index in indices],
                 [labels[index] for index in indices],
             )
-    # metrics use flat query lists; public results preserve request grouping
-    predictions_by_request = []
-    labels_by_request = []
-    offset = 0
-    for request in requests:
-        end = offset + len(request.queries)
-        predictions_by_request.append(predictions[offset:end])
-        labels_by_request.append(labels[offset:end])
-        offset = end
-
-    return EvaluationResult(
-        scores=scores,
-        predictions=predictions_by_request,
-        labels=labels_by_request,
-        calibration=compute_calibration(probabilities, labels, bins=calibration_bins),
-    )
+    return scores, compute_calibration(probabilities, labels, bins=calibration_bins)
 
 
 # --- Evaluation through the query API ----------------------------------------
@@ -242,20 +232,26 @@ def evaluate(model, *, data, queries=None, metrics=None, calibration_bins=10):
         message = "calibration_bins must be a positive integer."
         raise ValueError(message)
 
-    requests, labels, selected_metrics, named_metrics = create_eval_requests(
+    requests, labels, metric_names_by_query, metrics_by_name = create_eval_requests(
         data, queries=queries, metrics=metrics
     )
-    predictions = [prediction for results in model.query(requests) for prediction in results]
-    submitted_queries = [query for request in requests for query in request.queries]
+    predictions = model.query(requests)
     probabilities = [
-        [prediction.probabilities[option] for option in query.options]
-        for prediction, query in zip(predictions, submitted_queries, strict=True)
+        [answer.probabilities[option] for option in query.options]
+        for request, answers in zip(requests, predictions, strict=True)
+        for query, answer in zip(request.queries, answers, strict=True)
     ]
-    return score_evaluation(
+    scores, calibration = score_evaluation(
         probabilities,
-        requests=requests,
         labels=labels,
-        selected_metrics=selected_metrics,
-        named_metrics=named_metrics,
+        metric_names_by_query=metric_names_by_query,
+        metrics_by_name=metrics_by_name,
         calibration_bins=calibration_bins,
+    )
+    remaining_labels = iter(labels)
+    return EvaluationResult(
+        scores=scores,
+        predictions=predictions,
+        labels=[list(islice(remaining_labels, len(request.queries))) for request in requests],
+        calibration=calibration,
     )

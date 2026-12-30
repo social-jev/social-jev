@@ -1,4 +1,4 @@
-"""Typed document coding requests and results."""
+"""Questions, document requests and results returned by SocialJev."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 
 
 type QueryLabel = int | Sequence[float]
-"""One query's label: an option index or probabilities over its options."""
+"""An option index or probability distribution for one question."""
 
 type Metric = Callable[[list[list[float]], list[QueryLabel]], float | int]
 """Compute a score from option probabilities and their query labels."""
@@ -43,15 +43,21 @@ type QueryLosses = torch.Tensor
 
 
 class Query(BaseModel):
-    """A classification question with candidate answers.
+    """A question the model answers by choosing one of the supplied options.
 
     Args:
-        text: Question describing the classification task.
-        options: Nonempty list of distinct candidate answers.
+        text: The question to ask about each document.
+        options: At least two distinct answers. Their order determines how
+            integer labels and probability distributions are interpreted.
+
+    Raises:
+        pydantic.ValidationError: An argument is missing, fewer than two
+            options are supplied, or an option appears more than once.
 
     Examples:
-        >>> query = Query(text="Policy area?", options=["Transport", "Education"])
-        >>> query.options[0]
+        >>> from social_jev import Query
+        >>> topic = Query("Which policy area?", ["Transport", "Education"])
+        >>> topic.options[0]
         'Transport'
     """
 
@@ -59,9 +65,7 @@ class Query(BaseModel):
     """Reject unsupported query fields instead of silently ignoring them."""
 
     text: str
-    """Question defining the classification task."""
     options: list[str] = Field(min_length=2)
-    """Distinct candidate answers in their supplied order."""
 
     def __init__(
         self, text: str | None = None, options: list[str] | None = None, **data: object
@@ -79,54 +83,67 @@ class Query(BaseModel):
 
 
 class Request(BaseModel):
-    """A document and the classification questions to ask about it.
+    """A document and the questions the model should answer about it.
 
     Args:
-        state: Document text to classify.
-        queries: Nonempty list of questions about the document.
+        state: Text of the document.
+        queries: One or more questions. Answers follow this order.
+
+    Raises:
+        pydantic.ValidationError: The request has no questions or a question is invalid.
 
     Examples:
-        >>> query = Query(text="Policy area?", options=["Transport", "Education"])
-        >>> request = Request(state="The bus network expanded.", queries=[query])
-        >>> len(request.queries)
-        1
+        >>> from social_jev import Query, Request
+        >>> topic = Query("Which policy area?", ["Transport", "Education"])
+        >>> request = Request(state="The city added two bus routes.", queries=[topic])
+        >>> request.queries[0].text
+        'Which policy area?'
     """
 
     state: str
-    """Document text to classify."""
     queries: list[Query] = Field(min_length=1)
-    """Questions to answer about the document, in output order."""
 
 
 class QueryResult(BaseModel):
-    """The answer and option probabilities for one query.
+    """The model's answer to one question about one document.
 
-    Args:
-        choice: Candidate answer with the highest probability.
-        probabilities: Candidate answers mapped to their normalized probabilities.
+    Attributes:
+        choice: The option with the highest predicted probability.
+        probabilities: Each option's predicted probability, keyed by its text.
+            The probabilities sum to one across the options for this question.
 
     Examples:
-        >>> result = QueryResult(
-        ...     choice="Transport", probabilities={"Transport": 0.9, "Education": 0.1}
-        ... )
-        >>> result.choice
-        'Transport'
+        With a loaded model, inspect the probability of a specific answer.
+
+        >>> from social_jev import Query, Request
+        >>> topic = Query("Which policy area?", ["Transport", "Education"])
+        >>> request = Request(state="The city added two bus routes.", queries=[topic])
+        >>> answer = model.query(request)[0][0]  # doctest: +SKIP
+        >>> print(answer.probabilities["Education"])  # doctest: +SKIP
     """
 
     choice: str
-    """Candidate answer with the highest probability."""
     probabilities: dict[str, float]
-    """Probabilities normalized over the supplied candidate answers."""
 
 
 # --- Evaluation results ------------------------------------------------------
 
 
 class CalibrationBin(TypedDict):
-    """Top-option confidence and correctness in a lower-inclusive bin.
+    """A range of prediction confidences and the observed accuracy in that range.
 
-    The last bin also includes its upper boundary. For probability-vector
-    labels, accuracy is the mean target probability of the predicted option.
+    Attributes:
+        lower: Inclusive lower bound.
+        upper: Exclusive upper bound, except that the last bin includes 1.
+        observations: Number of questions in the bin.
+        confidence: Mean probability of the chosen answers, or None for an empty bin.
+        accuracy: Mean reference probability of the chosen answers, or None
+            for an empty bin. For integer labels this is the fraction correct.
+
+    Examples:
+        Count high-confidence answers in the last bin of an evaluation.
+
+        >>> print(result.calibration.bins[-1]["observations"])  # doctest: +SKIP
     """
 
     lower: float
@@ -138,7 +155,17 @@ class CalibrationBin(TypedDict):
 
 @dataclass
 class CalibrationMetrics:
-    """Binned top-option ECE and measurements; empty data has no ECE."""
+    """A comparison of the model's confidence with how often its answers are correct.
+
+    Attributes:
+        ece: Expected calibration error, or None when there are no predictions.
+            Each bin contributes its absolute confidence gap weighted by its
+            share of the questions.
+        bins: Confidence ranges in ascending order, including empty ranges.
+
+    Examples:
+        >>> print(result.calibration.ece)  # doctest: +SKIP
+    """
 
     ece: float | None
     bins: list[CalibrationBin]
@@ -146,13 +173,19 @@ class CalibrationMetrics:
 
 @dataclass
 class EvaluationResult:
-    """Scores and predictions from evaluating a labeled dataset.
+    """The scores and individual answers from a call to SocialJev.evaluate().
 
     Attributes:
-        scores: Results keyed by metric name.
-        predictions: Results grouped by dataset row, then query within that row.
-        labels: Reference labels grouped in the same way as predictions.
-        calibration: Comparison of prediction confidence and correctness.
+        scores: Aggregate score for each metric, keyed by name.
+        predictions: Model answers grouped by dataset row, then by question.
+        labels: Reference answers in the same order as predictions.
+        calibration: Confidence and accuracy by bin, and the overall calibration error.
+
+    Examples:
+        Compare the first prediction with its reference label.
+
+        >>> result = model.evaluate(data=rows, queries=topic)  # doctest: +SKIP
+        >>> print(result.predictions[0][0].choice, result.labels[0][0])  # doctest: +SKIP
     """
 
     scores: dict[str, float | int]
@@ -166,11 +199,18 @@ class EvaluationResult:
 
 @dataclass(frozen=True)
 class OptimizationResult:
-    """The selected query and the details of its optimization.
+    """The question and answer options selected by SocialJev.optimize().
 
     Attributes:
-        query: Best query and candidate answers found during optimization.
-        result: Original AsyncGEPA result, including its optimization history.
+        query: The highest-scoring rewrite, ready to use in a request.
+        result: The underlying AsyncGEPA result, including the candidate history.
+
+    Examples:
+        Use the selected wording to classify a new document.
+
+        >>> from social_jev import Request
+        >>> request = Request(state="New buses arrived.", queries=[best.query])  # doctest: +SKIP
+        >>> print(model.query(request)[0][0].choice)  # doctest: +SKIP
     """
 
     query: Query

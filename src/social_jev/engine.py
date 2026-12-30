@@ -17,20 +17,27 @@ if TYPE_CHECKING:
 
 
 class InferenceEngine(ABC):
-    """Preparation can run ahead while completed scores return in input order."""
+    """The shared interface for scoring prompt batches with a local model."""
 
     @dataclass(frozen=True, kw_only=True)
     class Config:
         """Preparation and submission limits shared by the processor and queue."""
 
         tokenization_batch_size: int = 64
+        """Maximum number of samples passed to the tokenizer at once."""
         submission_batch_size: int = 64
+        """Maximum prompts per batch, or documents per HTTP call to a remote model."""
         max_outstanding_prompts: int | None = None
+        """Total prompts allowed across all unfinished submissions."""
         max_outstanding_tokens: int | None = None
+        """Token budget shared by unfinished submissions. A larger prompt can run alone."""
         result_buffer_factor: int = 2
+        """Multiply the concurrency limit by this factor to cap undelivered submissions per call."""
         max_concurrent_submissions: int | None = None
+        """Maximum simultaneous calls to the backend across all callers."""
 
         def __post_init__(self):
+            """Check submission limits and cap each batch at the queue's prompt capacity."""
             if self.max_concurrent_submissions is None and self.max_outstanding_prompts is None:
                 message = "Set max_concurrent_submissions or max_outstanding_prompts."
                 raise ConfigurationError(message)
@@ -47,6 +54,7 @@ class InferenceEngine(ABC):
 
         @classmethod
         def from_environment(cls, settings, **overrides):
+            """Read only the limits used by this backend, then apply explicit overrides."""
             defaults = {
                 "TOKENIZATION_BATCH_SIZE": cls.tokenization_batch_size,
                 "SUBMISSION_BATCH_SIZE": cls.submission_batch_size,
@@ -70,21 +78,23 @@ class InferenceEngine(ABC):
             inference_config=inference_config, submit_fn=self.submit_prompts
         )
 
-    def prepare_requests(self, batches):
-        """Submit each batch together by default."""
+    def prepare_submissions(self, batches):
+        """Prepare one submission per batch unless the backend schedules prompts individually."""
         while (batch := batches.next()) is not None:
             yield [Submission(batch.prompts, len(batch.prompts), batch.num_tokens)]
 
     @abstractmethod
     async def submit_prompts(self, prompts, /) -> list[float]:
-        """Each submission returns scores in prompt order."""
+        """Score a single submission and return its option scores in prompt order."""
 
     @abstractmethod
     def stop(self):
         """Release the engine and its background event loop."""
 
     def process(self, batches: CollateStep[PromptBatch]) -> Iterator[float]:
-        return self.queue.submit(self.prepare_requests(batches))
+        """Stream individual option scores in input order."""
+        return self.queue.submit(self.prepare_submissions(batches))
 
     def aprocess(self, batches: CollateStep[PromptBatch]) -> AsyncGenerator[list[float]]:
-        return self.queue.asubmit(self.prepare_requests(batches))
+        """Stream batches of option scores asynchronously in input order."""
+        return self.queue.asubmit(self.prepare_submissions(batches))

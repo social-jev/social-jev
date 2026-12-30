@@ -228,7 +228,7 @@ def test_custom_head_scores_the_same_options_in_both_layouts(state_worker, custo
 
 
 def test_score_reordered_states(state_worker):
-    pooler = state_worker.pooling.ScalarPooler(
+    pooler = state_worker.pooling.DecisionHeadPooler(
         SocialJevModel.Config(backbone_config={"hidden_size": 1})
     )
     with torch.no_grad():
@@ -311,13 +311,13 @@ def test_local_state_pooling_transport(monkeypatch):
     source = iter(prompts * 2)
     parent = Mock()
     parent.next.side_effect = lambda: next(source, None)
-    batches = engine.prepare_requests(
+    submission_batches = engine.prepare_submissions(
         CollateStep(parent, config.submission_batch_size, PromptBatch)
     )
-    requests = next(batches)
-    assert len(requests) == 2
-    assert len(next(batches)) == 2
-    assert [asyncio.run(engine.submit_prompts(request)) for request, _, _ in requests] == [
+    submissions = next(submission_batches)
+    assert len(submissions) == 2
+    assert len(next(submission_batches)) == 2
+    assert [asyncio.run(engine.submit_prompts(payload)) for payload, _, _ in submissions] == [
         [3, 4],
         [3, 4],
     ]
@@ -382,7 +382,7 @@ def test_scheduled_states_preserve_masks_positions_and_raw_scores(checkpoint, st
                 hf_config=SimpleNamespace(state_split_attention_backend="flex")
             )
         )
-        pooler = state_worker.pooling.ScalarPooler(baseline.engine.model.config)
+        pooler = state_worker.pooling.DecisionHeadPooler(baseline.engine.model.config)
         state = state_worker.batching.StateSplitModelState(
             config, SimpleNamespace(pooler=pooler), None, "cpu"
         )

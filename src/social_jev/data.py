@@ -1,4 +1,4 @@
-"""Dataclass transformations exposed through a pull-based Processor chain."""
+"""Data preparation for inference, training and evaluation."""
 
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
 
 
-# --- Labels ------------------------------------------------------------------
+# --- Label validation and interpretation -------------------------------------
 
 
 def validate_label(label: QueryLabel, *, num_options: int) -> None:
@@ -57,12 +57,12 @@ def validate_label(label: QueryLabel, *, num_options: int) -> None:
 
 
 def has_single_correct_option(label: QueryLabel) -> bool:
-    """Does the validated label assign all probability to one option?"""
+    """Return whether a validated label assigns all probability to one option."""
     return isinstance(label, int) or all(probability in (0, 1) for probability in label)
 
 
 def index_of_correct_option(label: QueryLabel) -> int:
-    """Identify the reference option for an integer or one-hot label."""
+    """Return the zero-based index identified by an integer or one-hot label."""
     if isinstance(label, int):
         return label
     if not has_single_correct_option(label):
@@ -71,23 +71,41 @@ def index_of_correct_option(label: QueryLabel) -> int:
     return next(index for index, probability in enumerate(label) if probability == 1)
 
 
-# --- Data objects ------------------------------------------------------------
+# --- Raw and tokenized samples -----------------------------------------------
 
 
 @dataclass
 class Sample:
-    """A complete request represented as role-tagged messages."""
+    """A document with its questions, answer options and optional labels.
+
+    Args:
+        messages: A state message followed by one or more query messages,
+            each followed by its options. Each message has role and content.
+        labels: One zero-based index or probability vector per question.
+            Supply a list even for a single question.
+        metadata: Categories used to break down reported losses.
+        query_ids: Original question positions for restoring order after packing.
+
+    Raises:
+        InvalidRequestError: The labels do not match the questions or options.
+
+    Examples:
+        >>> from social_jev import Sample
+        >>> sample = Sample(
+        ...     messages=[
+        ...         {"role": "state", "content": "Two bus routes opened."},
+        ...         {"role": "query", "content": "Which policy area?"},
+        ...         {"role": "option", "content": "Transport"},
+        ...         {"role": "option", "content": "Education"},
+        ...     ],
+        ...     labels=[0],
+        ... )
+    """
 
     messages: list[dict[str, str]]
-    """Document, questions, and options in their original order."""
-
     labels: list[QueryLabel] | None = None
-    """One reference label per query."""
     metadata: dict[str, str] = field(default_factory=dict)
-    """Caller-supplied categories for reporting."""
-
     query_ids: list[int] = field(default_factory=list)
-    """Original query positions used to restore evaluation order after packing."""
 
     def __post_init__(self):  # noqa: C901 -- keep the label contract together.
         """Check that supplied labels match the query options."""
@@ -110,7 +128,21 @@ class Sample:
 
     @classmethod
     def from_request(cls, request: Request) -> Sample:
-        """Format a complete typed request into messages."""
+        """Format a request as a sequence of messages.
+
+        Args:
+            request: A document and its questions.
+
+        Returns:
+            An unlabeled sample with options in the original order.
+
+        Examples:
+            >>> from social_jev import Query, Request, Sample
+            >>> topic = Query("Which policy area?", ["Transport", "Education"])
+            >>> sample = Sample.from_request(Request(state="More buses.", queries=[topic]))
+            >>> sample.messages[-1]
+            {'role': 'option', 'content': 'Education'}
+        """
         messages = [{"role": "state", "content": request.state}]
         for query in request.queries:
             messages.append({"role": "query", "content": query.text})
@@ -120,12 +152,12 @@ class Sample:
 
 @dataclass
 class TokenizedSample:
-    """A tokenized request with message boundaries and roles."""
+    """A sequence of tokens with the role and final token position of each message."""
 
     ids: list[int]
     """Token IDs for the complete request."""
     message_boundaries: list[int]
-    """Inclusive terminal token index of each message, matching mert."""
+    """Index of the last token in each message."""
     roles: list[str]
     """Message roles aligned with their token boundaries."""
 
@@ -141,7 +173,7 @@ class TokenizedSample:
     def from_sample(
         cls, sample: Sample, tokenizer: PreTrainedTokenizerBase, *, ids: list[int] | None = None
     ) -> TokenizedSample:
-        """Use this conversation's token IDs, applying the template if needed."""
+        """Locate message boundaries in supplied token IDs or tokenize the sample first."""
         if ids is None:
             token_ids: list[int] = tokenizer.apply_chat_template(  # ty: ignore[invalid-assignment]
                 sample.messages, tokenize=True, return_dict=False
@@ -201,7 +233,7 @@ class TokenizedSample:
         return len(self.ids)
 
     def __getitem__(self, selection: slice) -> TokenizedSample:
-        """Slice messages while preserving mert's token offsets and boundaries."""
+        """Slice by message and shift token boundaries to start the new sequence at zero."""
         start, stop, _ = selection.indices(len(self.roles))
         stop = max(start, stop)
         offsets = [0, *(end + 1 for end in self.message_boundaries)]
@@ -233,6 +265,7 @@ class TokenizedSample:
         )
 
     def validate_length(self, max_model_len: int | None) -> None:
+        """Reject an inference prompt that exceeds the loaded model's token limit."""
         if max_model_len is not None and len(self) > max_model_len:
             message = f"Prompt has {len(self)} tokens, exceeding model capacity of {max_model_len}."
             raise InvalidRequestError(message)
@@ -299,6 +332,9 @@ class TokenizedSample:
         yield chunk
 
 
+# --- Training and inference batches ------------------------------------------
+
+
 @dataclass
 class InferenceBatch:
     """Padded option sequences for ordinary Transformers inference."""
@@ -329,13 +365,21 @@ class TrainingBatch:
     """Packed sequences for training, validation and online evaluation, with optional labels."""
 
     input_ids: torch.Tensor
+    """Token IDs for each packed row, including right padding."""
     position_ids: torch.Tensor
+    """Token positions within each document. Options for a question start at the same position."""
     message_boundaries: list[list[int]]
+    """Index of each message's last token within its packed row."""
     roles: list[list[str]]
+    """Message roles in the same order as the boundaries in each row."""
     metadata: list[dict[str, str]]
+    """Reporting categories for each question, in the same order as the labels."""
     option_indices: torch.Tensor
+    """Indices into option_positions for each question, with -1 for padding."""
     option_positions: torch.Tensor
+    """Batch row and final token position of each option, in scoring order."""
     labels: OptionLabels | None
+    """Target probabilities per question, with zeros in padded columns."""
     query_ids: list[int] = field(default_factory=list)
     """Original query positions aligned with the option rows."""
 
@@ -387,7 +431,7 @@ class TrainingBatch:
 
     @property
     def option_mask(self):
-        """Mark supplied options rather than padding columns."""
+        """A mask with True at each real option and False in padding columns."""
         return self.option_indices >= 0
 
     def to(self, device) -> TrainingBatch:
@@ -403,27 +447,40 @@ class TrainingBatch:
 
 
 class Batch(Protocol):
+    """The interface for building a batch from consecutive tokenized samples."""
+
     @classmethod
     def from_samples(cls, samples: list[TokenizedSample]) -> Self: ...
 
 
 @dataclass
 class PromptBatch:
-    """Unpadded prompts for one inference preparation step."""
+    """A collection of unpadded prompts with a shared token count for queue admission."""
 
     prompts: list[TokenizedSample]
+    """Unpadded prompts in the order their scores are expected."""
     num_tokens: int
+    """Total number of tokens across all prompts in the batch."""
 
     @classmethod
     def from_samples(cls, samples: list[TokenizedSample]) -> PromptBatch:
+        """Count tokens across all prompts before submitting the batch."""
         return cls(samples, sum(map(len, samples)))
 
 
+# --- Prediction reconstruction -----------------------------------------------
+
+
 @dataclass
-class Encoded:
-    """Candidate inputs and their document/question output grouping."""
+class EncodedRequests:
+    """A stream of prompt batches paired with the requests needed to decode their scores.
+
+    For a lazy source, the processor records requests as it reads them. The
+    decoder removes each request once it has received all its option scores.
+    """
 
     inputs: CollateStep[PromptBatch]
+    """Single-use stream of tokenized prompts in submission order."""
     requests: list[Request] | deque[Request]
     """Original requests used to reconstruct nested results."""
 
@@ -456,25 +513,20 @@ class Encoded:
             raise InferenceError(message)
 
 
-# --- Pipeline steps ----------------------------------------------------------
+# --- Data pipeline steps -----------------------------------------------------
 
 
 class Step[T](ABC):
-    """Pull items from a preparation stage.
-
-    Examples:
-        >>> FormatStep([]).next() is None
-        True
-    """
+    """A pipeline stage that reads from a source or transforms the output of another stage."""
 
     @abstractmethod
     def next(self) -> T | None:
-        """Return the next item, or None when exhausted."""
+        """Return the next item, or None when the source is exhausted."""
         ...
 
 
 class SampleStep(Step[Sample]):
-    """Read and shuffle a bounded stream before selecting this rank's samples."""
+    """A shuffled sample stream partitioned among data-parallel processes."""
 
     def __init__(
         self,
@@ -495,11 +547,13 @@ class SampleStep(Step[Sample]):
         self.reset()
 
     def reset(self):
+        """Reopen the source and fill the shuffle buffer for this epoch."""
         self.samples = iter(self.source())
         self.random = Random(self.epoch)
         self.buffer = list(islice(self.samples, self.shuffle_buffer_size))
 
     def next(self) -> Sample | None:  # noqa: C901 -- bounded shuffle, restart, and rank selection.
+        """Draw samples in the same order on every rank and return only this rank's share."""
         while True:
             if not self.buffer:
                 if not self.infinite:
@@ -522,15 +576,7 @@ class SampleStep(Step[Sample]):
 
 
 class FormatStep(Step[Sample]):
-    """Pull requests and delegate message formatting to Sample.
-
-    Args:
-        requests: Documents to classify in output order.
-
-    Examples:
-        >>> FormatStep([]).next() is None
-        True
-    """
+    """A stream of requests formatted as state, query and option messages."""
 
     def __init__(self, requests: Iterable[Request]):
         """Initialize this call's request cursor."""
@@ -543,17 +589,10 @@ class FormatStep(Step[Sample]):
 
 
 class TokenizeStep(Step[TokenizedSample]):
-    """Delegate candidate tokenization to TokenizedSample.
+    """A tokenizer that reads several samples at once and emits them in input order.
 
-    Args:
-        parent: Formatted question source.
-        tokenizer: Checkpoint tokenizer shared across calls.
-        batch_size: Number of complete samples to pull per refill.
-        cache_messages: Reuse tokenized query and option messages during inference.
-
-    Examples:
-        >>> isinstance(TokenizeStep, type)
-        True
+    During inference, repeated questions and options can reuse their token IDs
+    across documents in the same stream.
     """
 
     def __init__(
@@ -588,7 +627,7 @@ class TokenizeStep(Step[TokenizedSample]):
         return self.tokenized_sequences_buffer.popleft()
 
     def tokenize(self, samples: list[Sample]) -> list[list[int]]:
-        """Tokenize fresh states and distinct missing messages together on inference refills."""
+        """Tokenize uncached messages together and restore each sample's message order."""
         if not self.message_caches:
             return self.tokenizer.apply_chat_template(  # ty: ignore[invalid-return-type]
                 [sample.messages for sample in samples], tokenize=True, return_dict=False
@@ -631,7 +670,7 @@ class TokenizeStep(Step[TokenizedSample]):
 
 
 class SplitStep(Step[TokenizedSample]):
-    """Pull whole passages, individual option sequences, or length-limited query groups."""
+    """A stream of complete inference prompts or groups of questions for training."""
 
     def __init__(
         self,
@@ -649,6 +688,7 @@ class SplitStep(Step[TokenizedSample]):
         self.warned = False
 
     def next(self) -> TokenizedSample | None:
+        """Return the next split, skipping training samples that cannot fit in a row."""
         while True:
             sample = next(self.pending, None)
             if sample is None:
@@ -675,7 +715,7 @@ class SplitStep(Step[TokenizedSample]):
 
 
 class PackAndPadStep(Step[TokenizedSample]):
-    """Pack samples into open buckets and optionally pad emitted rows to seq_len."""
+    """A packer that fits multiple samples into each training row."""
 
     def __init__(self, parent: Step[TokenizedSample], seq_len: int, pad_id: int, *, pad=True):
         self.parent = parent
@@ -687,9 +727,11 @@ class PackAndPadStep(Step[TokenizedSample]):
 
     @property
     def fullest_bucket_index(self) -> int:
+        """The index of the pending row with the most tokens."""
         return max(range(len(self.buckets)), key=lambda index: len(self.buckets[index]))
 
     def next(self) -> TokenizedSample | None:  # noqa: C901 -- first-fit buckets and finite draining.
+        """Pack each sample into the first row with room and emit the fullest row."""
         while not self.exhausted and len(self.buckets) <= 32:  # noqa: PLR2004 -- reference bucket limit.
             sample = self.parent.next()
             if sample is None:
@@ -710,7 +752,7 @@ class PackAndPadStep(Step[TokenizedSample]):
 
 
 class CollateStep[T: Batch](Step[T]):
-    """Collect complete samples in order, keeping the last partial batch."""
+    """A batch builder that groups consecutive samples by count and token budget."""
 
     def __init__(
         self,
@@ -726,6 +768,11 @@ class CollateStep[T: Batch](Step[T]):
         self.pending_sample: TokenizedSample | None = None
 
     def next(self) -> T | None:
+        """Build the next batch, including a partial batch at the end of the stream.
+
+        Keep the first sample that would exceed the token budget for the next
+        batch. A sample larger than the budget gets a batch of its own.
+        """
         samples = []
         num_tokens = 0
         for _ in range(self.batch_size):
@@ -745,7 +792,7 @@ class CollateStep[T: Batch](Step[T]):
         return self.batch_type.from_samples(samples) if samples else None
 
 
-# --- Entry points ------------------------------------------------------------
+# --- Training data pipeline --------------------------------------------------
 
 
 def packed_batches(
@@ -763,17 +810,11 @@ def packed_batches(
     return CollateStep(packed, batch_size=local_batch_size, batch_type=TrainingBatch)
 
 
+# --- Inference data pipeline -------------------------------------------------
+
+
 class Processor:
-    """Expose synchronous preparation and result decoding.
-
-    Args:
-        tokenizer: Checkpoint tokenizer with its trained chat template.
-
-    Examples:
-        >>> processor = Processor(tokenizer)  # doctest: +SKIP
-        >>> list(processor.decode([], processor.encode([])))  # doctest: +SKIP
-        []
-    """
+    """The local inference pipeline that turns requests into prompts and scores into answers."""
 
     def __init__(
         self,
@@ -783,7 +824,7 @@ class Processor:
         max_model_len: int | None = None,
         inference_config: InferenceEngine.Config | None = None,
     ):
-        """Store immutable preparation settings; each encode builds its own chain."""
+        """Store the tokenizer and batching settings shared by calls to encode()."""
         self.tokenizer = tokenizer
         self.splitting_strategy = splitting_strategy
         self.max_model_len = max_model_len
@@ -793,11 +834,14 @@ class Processor:
 
     @staticmethod
     def template() -> str:
-        """Read the bundled linear-head template used when exporting checkpoints."""
+        """Read the chat template used to format documents, questions and options."""
         return files("social_jev").joinpath("templates/messages.jinja").read_text()
 
-    def encode(self, requests: Request | Iterable[Request]) -> Encoded:
-        """Prepare a single-use iterator over unpadded candidate sequences."""
+    def encode(self, requests: Request | Iterable[Request]) -> EncodedRequests:
+        """Build a single-use stream of prompt batches and retain the original request order.
+
+        When max_model_len is set, check each prompt as the stream is read.
+        """
         if isinstance(requests, Request):
             requests = [requests]
         pending_requests: deque[Request] = deque()
@@ -823,11 +867,13 @@ class Processor:
             batch_type=PromptBatch,
             max_tokens=self.inference_config.max_outstanding_tokens,
         )
-        return Encoded(batches, requests if isinstance(requests, list) else pending_requests)
+        return EncodedRequests(
+            batches, requests if isinstance(requests, list) else pending_requests
+        )
 
     @staticmethod
-    def decode(scores: Iterable[float], encoded: Encoded) -> Iterator[list[QueryResult]]:
-        """Yield results for each request as its scores become available."""
+    def decode(scores: Iterable[float], encoded: EncodedRequests) -> Iterator[list[QueryResult]]:
+        """Normalize scores per question and yield each document's answers in input order."""
         try:
             yield from encoded.results(scores)
         finally:
@@ -835,9 +881,12 @@ class Processor:
                 scores.close()
 
     async def adecode(
-        self, score_batches: AsyncGenerator[list[float]], encoded: Encoded
+        self, score_batches: AsyncGenerator[list[float]], encoded: EncodedRequests
     ) -> AsyncGenerator[list[QueryResult]]:
-        """A request can span several score batches under option splitting."""
+        """Yield each document's answers once all its option scores have arrived.
+
+        A single question's scores can span several batches.
+        """
         remaining_scores: deque[float] = deque()
         requests = (
             deque(encoded.requests) if isinstance(encoded.requests, list) else encoded.requests

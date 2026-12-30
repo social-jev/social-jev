@@ -34,32 +34,11 @@ def autocast(device, compute_dtype, *, distributed):
     )
 
 
-# --- Validation --------------------------------------------------------------
+# --- Validation loss ---------------------------------------------------------
 
 
 class Validation(TitanValidator):
-    """Validation-loss measurement during training.
-
-    Reads the validation dataset without updating model weights and reports
-    the mean loss per query. Uses the same loss function as training.
-    When samples include reporting metadata, also reports losses for those
-    categories.
-
-    Works with one training process or several. With several processes,
-    each handles a different portion of the dataset, and their totals are
-    combined before reporting the mean.
-
-    The trainer calls `should_validate()` to check whether a measurement
-    is due, then `validate()` to perform it. Measurements happen before
-    training, at the configured interval, and at completion, without
-    repeating a measurement at the same step.
-
-    Attributes:
-        valset: Callable supplying a fresh pass over the validation samples.
-        loss: Function calculating one loss value per query.
-        interval: Number of training updates between measurements.
-        last_step: Most recent step measured, or None before the first pass.
-    """
+    """A validation pass that measures loss on held-out questions during training."""
 
     def __init__(  # noqa: PLR0913 -- torch titan validator interface.
         self,
@@ -91,7 +70,7 @@ class Validation(TitanValidator):
         self.metrics_processor = metrics_processor
 
     def should_validate(self, step):
-        """Run once before training, at the configured interval, and at completion."""
+        """Check whether the first, final or next scheduled pass is due at this update."""
         if self.last_step == step:
             return False
         return (
@@ -151,9 +130,7 @@ class Validation(TitanValidator):
 
     @torch.no_grad()
     def validate(self, model_parts, step):
-        """Score disjoint DP samples while exhausted ranks perform placeholder forwards."""
-        if not self.should_validate(step):
-            return
+        """Measure loss on this rank's share of the data and exclude placeholder batches."""
         model = model_parts[0].eval()
         self.device = model.device
         try:
@@ -190,11 +167,11 @@ class Validation(TitanValidator):
             model.train()
 
 
-# --- Evaluation --------------------------------------------------------------
+# --- Benchmark evaluation ----------------------------------------------------
 
 
 class Evaluation(Validation):
-    """Use the validation execution loop to score a benchmark with shared evaluation metrics."""
+    """A benchmark that scores the current training weights with the same metrics as evaluate()."""
 
     def __init__(self, config, name, evaluation, **runtime):
         super().__init__(config, **runtime)
@@ -206,7 +183,7 @@ class Evaluation(Validation):
         """Prepare fresh benchmark requests and clear predictions for this pass."""
         evaluation = self.evaluation
         data = evaluation.data() if callable(evaluation.data) else evaluation.data
-        self.requests, self.labels, self.selected_metrics, self.named_metrics = (
+        self.requests, self.labels, self.metric_names_by_query, self.metrics_by_name = (
             create_eval_requests(
                 data,
                 queries=evaluation.queries,
@@ -258,37 +235,45 @@ class Evaluation(Validation):
             raise ValueError(message)
         if self.group is not None and dist.get_rank(self.group) != 0:
             return
-        result = score_evaluation(
+        scores, calibration = score_evaluation(
             [values for _, values in predictions],
-            requests=self.requests,
             labels=self.labels,
-            selected_metrics=self.selected_metrics,
-            named_metrics=self.named_metrics,
+            metric_names_by_query=self.metric_names_by_query,
+            metrics_by_name=self.metrics_by_name,
             calibration_bins=self.evaluation.calibration_bins,
         )
         metrics = {
-            f"evaluation_metrics/{self.name}/{name}": score for name, score in result.scores.items()
+            f"evaluation_metrics/{self.name}/{name}": score for name, score in scores.items()
         }
-        metrics[f"evaluation_metrics/{self.name}/ece"] = result.calibration.ece
+        metrics[f"evaluation_metrics/{self.name}/ece"] = calibration.ece
         self.metrics_processor.logger.log(metrics, step)
         logger.info("evaluate step: %s  %s", step, metrics)
 
 
-# --- Orchestration -----------------------------------------------------------
+# --- Validation and evaluation scheduling ------------------------------------
 
 
 class ValAndEvalOrchestrator(TitanValidator):
-    """Delegate scheduled validation and benchmark evaluation to their validators."""
+    """The TorchTitan scheduler for validation loss and named benchmarks."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(TitanValidator.Config):
+        """The datasets, loss and update intervals used to schedule evaluation."""
+
         valset: Callable[[], Iterable[Sample]] | None
+        """Callable that opens a fresh validation dataset, or None to skip validation loss."""
         loss_function: Loss
+        """Per-question loss used to evaluate the held-out samples."""
         val_steps: int | None
+        """Updates between validation passes. None runs only at the start and end."""
         total_steps: int
+        """Final training step, when all configured tasks run regardless of interval."""
         compute_dtype: torch.dtype = torch.bfloat16
+        """Precision for the forward pass during validation and evaluation."""
         evals: dict[str, OnlineEval] = field(default_factory=dict)
+        """Benchmarks keyed by the names used in the training logs."""
         eval_steps: int | None = 10
+        """Updates between benchmark runs. None runs only at the start and end."""
 
         @property
         def is_enabled(self) -> bool:
@@ -309,7 +294,7 @@ class ValAndEvalOrchestrator(TitanValidator):
         return any(task.should_validate(step) for task in self.tasks)
 
     def validate(self, model_parts, step):
-        """Run each due dataset once at this step."""
+        """Run only the validators scheduled for this update."""
         for task in self.tasks:
             if task.should_validate(step):
                 task.validate(model_parts, step)

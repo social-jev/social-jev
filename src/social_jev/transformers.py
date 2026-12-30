@@ -18,17 +18,14 @@ if TYPE_CHECKING:
 
 
 class TransformersEngine(InferenceEngine):
-    """Run candidate sequences in bounded padded batches.
+    """A local inference engine that scores padded batches of option prompts.
 
-    Args:
-        model: Self-contained checkpoint path or Hugging Face repository.
-
-    Examples:
-        >>> engine = TransformersEngine(model)  # doctest: +SKIP
+    The queue can prepare the next batch while the model runs one forward pass.
     """
 
     @classmethod
     def inference_config(cls, batch_size: int):
+        """Allow one forward pass at a time with up to batch_size option prompts."""
         return cls.Config.from_environment(
             ("TOKENIZATION_BATCH_SIZE",),
             submission_batch_size=batch_size,
@@ -46,10 +43,12 @@ class TransformersEngine(InferenceEngine):
 
     @override
     async def submit_prompts(self, prompts) -> list[float]:
+        """Run the blocking model call outside the queue's event loop."""
         return await asyncio.to_thread(self.process_batch, prompts)
 
     @torch.inference_mode()
     def process_batch(self, inputs: list[TokenizedSample]) -> list[float]:
+        """Pad option prompts to the longest sequence and score them together."""
         # Cancelling an asyncio task cannot interrupt a forward pass already running in PyTorch.
         with self.forward_lock:
             if self.queue.stopping:
@@ -62,10 +61,11 @@ class TransformersEngine(InferenceEngine):
             return self.model(batch).squeeze(-1).float().tolist()
 
     async def release_model(self):
+        """Wait for any running forward pass before dropping the model reference."""
         with self.forward_lock:
             self.model = None
 
     @override
     def stop(self):
-        """Wait for an active forward pass before releasing the model weights."""
+        """Close the submission queue and release the model."""
         self.queue.close(self.release_model)

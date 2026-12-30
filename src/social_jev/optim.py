@@ -14,7 +14,7 @@ from .data import validate_label
 from .metrics import brier_loss, default_metric
 from .types import Query, Request
 
-# --- Reflection configuration ------------------------------------------------
+# --- Query rewrite instructions and response format --------------------------
 
 
 DEFAULT_REFLECTION_MODEL = "openrouter/z-ai/glm-5.3-flash"
@@ -61,7 +61,7 @@ Evaluation feedback:
 
 
 class ReflectedQuery(Query):
-    """A rewrite must preserve the original number of options."""
+    """A proposed rewrite with the same number of answer options as the original question."""
 
     # use pydantic's constructor so the validator receives the original option count
     __init__ = BaseModel.__init__
@@ -69,6 +69,7 @@ class ReflectedQuery(Query):
     @field_validator("options")
     @classmethod
     def validate_option_count(cls, options: list[str], info: ValidationInfo) -> list[str]:
+        """Reject rewrites that add or remove answer options."""
         assert info.context is not None
         expected = info.context["option_count"]
         if len(options) != expected:
@@ -77,11 +78,11 @@ class ReflectedQuery(Query):
         return options
 
 
-# --- Utilities ---------------------------------------------------------------
+# --- GEPA scheduling and candidate generation --------------------------------
 
 
 def get_scheduler_kwargs(kwargs):
-    """Extract continuous rollout settings, respecting an explicit scheduler."""
+    """Use the supplied scheduler or configure continuous rollouts from the given limits."""
     rollout_kwargs = {
         name: kwargs.pop(name)
         for name in ("max_in_flight_rollouts", "max_in_flight_proposals", "max_proposal_age")
@@ -158,6 +159,7 @@ def make_default_proposer(template, model_kwargs):
 
 
 def render_reflection_prompt(template, candidate, reflective_dataset):
+    """Insert the candidate and its evaluation feedback into the reflection prompt."""
     values = {
         "<curr_param>": candidate["query"],
         "<side_info>": json.dumps(reflective_dataset["query"], ensure_ascii=False),
@@ -165,11 +167,11 @@ def render_reflection_prompt(template, candidate, reflective_dataset):
     return re.sub(r"<curr_param>|<side_info>", lambda match: values[match[0]], template)
 
 
-# --- Optimization adapters ---------------------------------------------------
+# --- Candidate scoring and feedback ------------------------------------------
 
 
 class GEPAAdapter:
-    """Evaluate rewritten queries using the configured SocialJev model."""
+    """The interface GEPA uses to score candidate questions and collect feedback."""
 
     propose_new_texts = None
 
@@ -178,7 +180,7 @@ class GEPAAdapter:
         self.query = query
         self.metric = metric
 
-    def candidate_query(self, candidate: dict[str, str]) -> Query:
+    def candidate_to_query(self, candidate: dict[str, str]) -> Query:
         """Decode a GEPA candidate and verify its option count."""
         query = Query.model_validate_json(candidate["query"])
         if len(query.options) != len(self.query.options):
@@ -187,7 +189,7 @@ class GEPAAdapter:
         return query
 
     def prepare_requests(self, query: Query, batch) -> list[Request]:
-        """Validate every label in the batch before submitting the candidate query."""
+        """Build one request per example and validate labels before scoring the batch."""
         requests = []
         for example in batch:
             validate_label(example["label"], num_options=len(query.options))
@@ -221,14 +223,14 @@ class GEPAAdapter:
             }
         return probabilities, score, trace
 
-    def evaluation_batch(self, query, batch, rows, *, capture_traces):
+    def evaluation_batch(self, query, batch, predictions_by_request, *, capture_traces):
         """Assemble scores and reflection traces in example order."""
         result = EvaluationBatch(
             outputs=[],
             scores=[],
             trajectories=[] if capture_traces else None,
         )
-        for example, (prediction,) in zip(batch, rows, strict=True):
+        for example, (prediction,) in zip(batch, predictions_by_request, strict=True):
             output, score, trace = self.score(
                 query,
                 example,
@@ -243,10 +245,12 @@ class GEPAAdapter:
 
     def evaluate(self, batch, candidate, capture_traces=False):
         """Evaluate a batch for GEPA's standard loop."""
-        query = self.candidate_query(candidate)
+        query = self.candidate_to_query(candidate)
         requests = self.prepare_requests(query, batch)
-        rows = self.model.query(requests)
-        return self.evaluation_batch(query, batch, rows, capture_traces=capture_traces)
+        predictions_by_request = self.model.query(requests)
+        return self.evaluation_batch(
+            query, batch, predictions_by_request, capture_traces=capture_traces
+        )
 
     def make_reflective_dataset(self, candidate, eval_batch, components_to_update):  # noqa: ARG002
         """Make training traces available to GEPA's proposer."""
@@ -254,10 +258,13 @@ class GEPAAdapter:
 
 
 class AsyncGEPAAdapter(GEPAAdapter):
-    """Await model requests for GEPA's continuous rollout scheduler."""
+    """The GEPA adapter for scheduling multiple candidate evaluations concurrently."""
 
     async def evaluate(self, batch, candidate, capture_traces=False):
-        query = self.candidate_query(candidate)
+        """Score a candidate asynchronously and keep predictions in example order."""
+        query = self.candidate_to_query(candidate)
         requests = self.prepare_requests(query, batch)
-        rows = await self.model.aquery(requests)
-        return self.evaluation_batch(query, batch, rows, capture_traces=capture_traces)
+        predictions_by_request = await self.model.aquery(requests)
+        return self.evaluation_batch(
+            query, batch, predictions_by_request, capture_traces=capture_traces
+        )

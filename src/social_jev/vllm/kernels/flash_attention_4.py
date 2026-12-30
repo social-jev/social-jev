@@ -1,4 +1,4 @@
-"""Sparse FlashAttention-4 over independent state and option spans."""
+"""Sparse FlashAttention 4 for documents with several questions and answer options."""
 
 import cutlass  # ty: ignore[unresolved-import]
 from cutlass import cute  # ty: ignore[unresolved-import]
@@ -10,6 +10,7 @@ from vllm.vllm_flash_attn.cute.block_sparsity import (
 
 @cute.jit
 def visibility(batch, _head, query, key, _seqlen, aux):
+    """Check whether the key belongs to a visible span at this token position."""
     batch_idx = utils.ssa_to_scalar(batch)
     q_idx = utils.ssa_to_scalar(query)
     k_idx = utils.ssa_to_scalar(key)
@@ -31,6 +32,7 @@ def visibility(batch, _head, query, key, _seqlen, aux):
 
 
 def attend(q, k, v, metadata, scale=None):
+    """Apply the sparse block tables and check token visibility inside partial blocks."""
     sparse = BlockSparseTensorsTorch(*metadata["block_tables"], block_size=metadata["block_shape"])
     aux = [metadata["cu_seqlens"], *metadata["boundaries"]]
     result = flash_attn_varlen_func(

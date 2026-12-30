@@ -4,7 +4,7 @@
 # ignore comments below are always unused.
 # ty: ignore[unused-ignore-comment]
 
-"""Disjoint ancestor/self attention using installed FA3, without repeated ancestor KV."""
+"""FlashAttention 3 over separate document, question and option spans."""
 
 import triton  # ty: ignore[unresolved-import]
 import triton.language as tl  # ty: ignore[unresolved-import]
@@ -37,6 +37,7 @@ def merge_kernel(  # noqa: PLR0913, PLR0917 -- Triton kernel tensor inputs and s
     query_lse_stride,
     block_size: tl.constexpr,
 ):
+    """Combine partial attention outputs using their softmax normalization factors."""
     update = tl.program_id(0) * 16 + tl.arange(0, 16)
     row = tl.load(update_indices + update, update < num_updates, other=-1)
     head = tl.program_id(1)
@@ -105,6 +106,8 @@ def merge_kernel(  # noqa: PLR0913, PLR0917 -- Triton kernel tensor inputs and s
 
 
 def attend(q, k, v, metadata, scale=None):
+    """Compute attention over each visible span and merge the results per token."""
+
     def flash(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, causal):  # noqa: PLR0913, PLR0917
         return flash_attn_varlen_func(
             q,

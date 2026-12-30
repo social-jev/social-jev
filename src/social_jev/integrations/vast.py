@@ -24,7 +24,7 @@ from .utils import (
     print_job_completion,
     print_job_connection_info,
     remote_requirements,
-    write_temporary_pickled_arguments,
+    temporary_arguments_file,
 )
 
 DEFAULT_IMAGE = "vastai/base-image:cuda-13.2-mini-py312-2026-10-23"
@@ -48,13 +48,13 @@ class VastAI(ComputeProvider):
     Use @VastAI(...).endpoint() on a function returning a SocialJev model to
     deploy an HTTPS inference server instead. It remains running until
     model.stop(), which applies on_completion. This uses the base image's
-    Cloudflare tunnel; custom images must provide the cloudflared executable.
+    Cloudflare tunnel. Custom images must provide the cloudflared executable.
 
     Prerequisites:
-        - Install the compute dependencies:
+        - Install the compute dependencies with
           `uv pip install "social-jev[compute]"`.
         - Create a Vast.ai account and add credit.
-        - Create an API key in the Vast.ai console, then configure it locally:
+        - Create an API key in the Vast.ai console, then configure it locally with
           `uv run vastai set api-key KEY`.
         - Add this machine's SSH public key under SSH Keys in the Vast.ai
           console. Make its matching private key available to your SSH client.
@@ -73,15 +73,24 @@ class VastAI(ComputeProvider):
             files on a reused instance. Failed deliveries always stop.
         **kwargs: Vast instance options such as image and disk. Disk defaults
             to 40 GB and is also used to price offers. With a custom image, set
-            onstart_cmd to its startup command; SSH mode does not run the image's
+            onstart_cmd to its startup command. SSH mode does not run the image's
             entrypoint automatically.
 
+    Raises:
+        ConfigurationError: The GPU count, price limit or completion policy is invalid.
+
     Examples:
-        >>> @VastAI()  # doctest: +SKIP
-        ... def main(model, requests):
-        ...     model = SocialJev.from_pretrained(model, backend="vllm")
+        Run a batch of requests in a single remote job.
+
+        >>> from social_jev import SocialJev
+        >>> from social_jev.integrations import VastAI
+        >>> @VastAI(gpu="H100_SXM", num_gpus=1)
+        ... def classify(requests):
+        ...     model = SocialJev.from_pretrained(
+        ...         "social-jev/social-jev-0.6B-preview", backend="vllm"
+        ...     )
         ...     return model.query(requests)
-        >>> results = main(model, requests)  # doctest: +SKIP
+        >>> results = classify(requests)  # doctest: +SKIP
     """
 
     def __init__(
@@ -156,7 +165,7 @@ class VastAI(ComputeProvider):
         endpoint = startup is not None
         vast = VastSDK()
         with (
-            write_temporary_pickled_arguments(serialized_call) as arguments_path,
+            temporary_arguments_file(serialized_call) as arguments_path,
             ExitStack() as setup,
         ):
             instance_id = self.rent_or_reuse_instance(vast, setup, endpoint=endpoint)
@@ -319,7 +328,7 @@ def stop_instance(vast: Any, instance_id: int) -> None:
     """Stop compute while retaining the instance's disk."""
     response = vast.stop_instance(id=instance_id)
     if not response["success"]:
-        message = f"Could not stop Vast instance {instance_id}; check the Vast console"
+        message = f"Could not stop Vast.ai instance {instance_id}; check the Vast.ai console"
         raise DeploymentError(message)
 
 
@@ -371,7 +380,7 @@ def wait_for_ssh(vast: Any, instance_id: int, deadline: float) -> tuple[str, int
     raise DeploymentError(message)
 
 
-# --- Remote execution and result delivery ------------------------------------
+# --- Inference endpoint startup and cleanup ----------------------------------
 
 
 def serve_instance_endpoint(job_directory: str, on_completion: str) -> None:
@@ -463,8 +472,11 @@ def remove_instance_endpoint(job_directory: str) -> None:
         shutil.rmtree(directory)
 
 
+# --- Job execution and result delivery ---------------------------------------
+
+
 def execute_and_close_instance(job_directory: str, on_completion: str = "stop") -> None:
-    """Function execution supervised on the rental, independent of the SSH watcher."""
+    """Run the uploaded function and manage result delivery independently of the SSH client."""
     from vastai import VastAI as VastSDK  # noqa: PLC0415 -- optional provider SDK.
 
     directory = Path(job_directory)
@@ -501,12 +513,7 @@ def execute_and_close_instance(job_directory: str, on_completion: str = "stop") 
                 destroy_instance(vast, instance_id)
             else:
                 print(f"Stopping Vast instance {instance_id}; disk retained.", flush=True)
-                response = vast.stop_instance(id=instance_id)
-                if not response["success"]:
-                    message = (
-                        f"Could not stop Vast.ai instance {instance_id}; check the Vast.ai console"
-                    )
-                    raise DeploymentError(message)
+                stop_instance(vast, instance_id)
 
 
 def wait_for_result_receipt(directory: Path, grace_seconds: float = 60) -> bool:
@@ -566,7 +573,7 @@ def stream_job_logs(job_directory: str) -> None:
 
 
 class VastJob:
-    """SSH observation and result retrieval for an independently running rental."""
+    """A running Vast.ai job whose logs and result are retrieved over SSH."""
 
     def __init__(
         self, instance_id: int, ssh: list[str], job_directory: str, on_completion: str = "stop"
@@ -577,6 +584,7 @@ class VastJob:
         self.on_completion = on_completion
 
     def print_connection_info(self) -> None:
+        """Print the rental details and the SSH command for following the job."""
         directory = shlex.quote(self.job_directory)
         print_job_connection_info(
             job_id=str(self.instance_id),
@@ -585,6 +593,7 @@ class VastJob:
         print(f"Result on instance {self.instance_id}: {self.job_directory}/result.pkl", flush=True)
 
     def result(self) -> bytes:
+        """Stream the job logs and acknowledge receipt of the serialized return value."""
         stream_logs_command = shlex.join(
             [
                 "/tmp/socialjev/bin/python",

@@ -1,4 +1,4 @@
-"""Owned localhost vLLM serving with reusable asynchronous HTTP connections."""
+"""Startup, scoring and shutdown for a local vLLM HTTP server."""
 
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ if TYPE_CHECKING:
 
 
 def serialize_enum(setting: str, value: object) -> str:
-    """vLLM looks up attention backends by enum name when parsing server arguments."""
+    """Encode a setting by the enum name expected by the vLLM argument parser."""
     if isinstance(value, Enum):
         return value.name
     message = (
@@ -59,21 +59,13 @@ def cli_arguments(settings: dict) -> list[str]:
 
 
 class OnlineVLLM(InferenceEngine):
-    """Launch a managed vLLM HTTP server for synchronous or asynchronous inference.
-
-    Args:
-        model: Self-contained scalar checkpoint to serve.
-
-    Examples:
-        >>> from social_jev.vllm import engine_settings
-        >>> server = OnlineVLLM(model, **engine_settings())  # doctest: +SKIP
-        >>> server.stop()  # doctest: +SKIP
-    """
+    """A local vLLM server and the HTTP client that sends it batches of prompts."""
 
     submission_settings = (*SUBMISSION_SETTINGS, "MAX_CONCURRENT_SUBMISSIONS")
 
     @staticmethod
     def available_port(host: str, port: int = 0) -> int:
+        """Check that the port can be bound, or let the operating system choose one."""
         family = socket.AF_INET6 if ":" in host else socket.AF_INET
         with socket.socket(family) as probe:
             probe.bind((host, port))
@@ -120,13 +112,13 @@ class OnlineVLLM(InferenceEngine):
         self.queue.start()
         self.client = HttpClient(self.url)
         try:
-            self.wait_ready()
+            self.wait_until_ready()
         except BaseException:
             self.stop()
             raise
 
-    def wait_ready(self):
-        """Wait for model readiness while detecting startup failures."""
+    def wait_until_ready(self):
+        """Verify the server identity and read its model length limit before sending prompts."""
         while True:
             if self.server_process.poll() is not None:
                 message = "vLLM exited during startup; see its server logs"
@@ -150,12 +142,26 @@ class OnlineVLLM(InferenceEngine):
             raise DeploymentError(message)
 
     @override
+    def stop(self):
+        """Close the HTTP client and wait for the server process to exit."""
+        try:
+            self.queue.close(self.client.close)
+        finally:
+            if self.server_process.poll() is None:
+                os.killpg(self.server_process.pid, signal.SIGTERM)
+                self.server_process.wait()
+
+    # --- Prompt submission over HTTP -----------------------------------------
+
+    @override
     async def submit_prompts(self, prompts) -> list[float]:
+        """Send one batch to the pooling endpoint in the format for its splitting strategy."""
         if self.splitting_strategy == "state":
             return await self.submit_states(prompts)
         return await self.submit_options(prompts)
 
     async def submit_states(self, samples: list[TokenizedSample]) -> list[float]:
+        """Send tokenized documents with the message boundaries needed to score every option."""
         body = msgspec.json.encode(
             {
                 "model": "social-jev",
@@ -167,6 +173,7 @@ class OnlineVLLM(InferenceEngine):
         return orjson.loads(response)["data"]
 
     async def submit_options(self, inputs: list[TokenizedSample]) -> list[float]:
+        """Send one sequence per option and restore the input order using response indices."""
         body = msgspec.json.encode(
             {
                 "model": "social-jev",
@@ -177,12 +184,3 @@ class OnlineVLLM(InferenceEngine):
         response = await self.client.request("POST", "pooling", body=body)
         entries = sorted(orjson.loads(response)["data"], key=lambda entry: entry["index"])
         return [entry["data"][0] for entry in entries]
-
-    @override
-    def stop(self):
-        try:
-            self.queue.close(self.client.close)
-        finally:
-            if self.server_process.poll() is None:
-                os.killpg(self.server_process.pid, signal.SIGTERM)
-                self.server_process.wait()
