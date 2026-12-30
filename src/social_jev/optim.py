@@ -89,6 +89,8 @@ class Reflector:
     weaknesses in the current formulation. Each revision preserves the
     number of options.
 
+    Load a local model with from_pretrained(), use a hosted model with
+    from_provider() or connect to a running server with from_endpoint().
     Pass the reflector to SocialJev.optimize() as reflection_strategy.
 
     Args:
@@ -117,8 +119,58 @@ class Reflector:
 
     def __init__(self, client):
         self.client = client
+        self.server = None
         self.template = REFLECTION_PROMPT_TEMPLATE
         self.request_options = {}
+
+    @classmethod
+    def from_pretrained(cls, model: str, *, mode=None, **kwargs) -> Reflector:
+        """Load a local language model for query optimization using vLLM.
+
+        The server listens on localhost and chooses an available port by default.
+        Call stop() to release the model when you finish optimizing.
+
+        Args:
+            model: Hugging Face model identifier or local checkpoint path.
+            mode: Instructor response mode. Defaults to JSON_SCHEMA.
+            **kwargs: vLLM server settings, such as port, max_model_len and
+                gpu_memory_utilization. Set generation options separately
+                through reflection_lm_kwargs on optimize().
+
+        Returns:
+            A reflector that owns the local vLLM server.
+
+        Raises:
+            ImportError: The optional vLLM backend is unavailable.
+            OSError: The requested port cannot be bound.
+            DeploymentError: The server exits during startup or another
+                process answers on the selected port.
+
+        Examples:
+            Load a locally served reflector.
+
+            >>> from social_jev.optim import Reflector
+            >>> reflector = Reflector.from_pretrained(  # doctest: +SKIP
+            ...     "Qwen/Qwen3.5-9B",
+            ...     gpu_memory_utilization=0.7,
+            ... )
+            >>> reflector.stop()  # doctest: +SKIP
+        """
+        from .vllm.server import VLLMServer  # noqa: PLC0415
+
+        server = VLLMServer(model, **kwargs)
+        try:
+            reflector = cls.from_endpoint(
+                f"{server.url}/v1",
+                model=server.model_name,
+                api_key=kwargs.get("api_key"),
+                mode=mode,
+            )
+        except BaseException:
+            server.stop()
+            raise
+        reflector.server = server
+        return reflector
 
     @classmethod
     def from_provider(cls, model: str, **kwargs) -> Reflector:
@@ -214,10 +266,14 @@ class Reflector:
         ), self
 
     def stop(self):
-        """Close the client without stopping the remote server."""
-        close = getattr(self.client.client, "close", None)
-        if close is not None:
-            close()
+        """Close the client and stop the server if from_pretrained() started it."""
+        try:
+            close = getattr(self.client.client, "close", None)
+            if close is not None:
+                close()
+        finally:
+            if self.server is not None:
+                self.server.stop()
 
 
 # --- GEPA scheduling and candidate generation --------------------------------
