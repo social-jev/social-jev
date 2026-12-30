@@ -29,7 +29,9 @@ class StateSplitMetadata:
     num_tokens: int
     """Number of scheduled tokens before padding."""
     attention_layout: object
+    """Which tokens each scheduled token can attend to, in the selected backend's format."""
     attention: Callable
+    """Kernel that applies the layout to the queries, keys and values in each layer."""
 
     @classmethod
     def from_requests(cls, request_layouts, batch, device, build_batch_attention_layout):

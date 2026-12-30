@@ -90,7 +90,7 @@ class Sample:
         InvalidRequestError: The labels do not match the questions or options.
 
     Examples:
-        >>> from social_jev import Sample
+        >>> from social_jev.data import Sample
         >>> sample = Sample(
         ...     messages=[
         ...         {"role": "state", "content": "Two bus routes opened."},
@@ -137,7 +137,8 @@ class Sample:
             An unlabeled sample with options in the original order.
 
         Examples:
-            >>> from social_jev import Query, Request, Sample
+            >>> from social_jev import Query, Request
+            >>> from social_jev.data import Sample
             >>> topic = Query("Which policy area?", ["Transport", "Education"])
             >>> sample = Sample.from_request(Request(state="More buses.", queries=[topic]))
             >>> sample.messages[-1]
@@ -365,10 +366,15 @@ class TrainingBatch:
     """Packed sequences for training, validation and online evaluation, with optional labels."""
 
     input_ids: torch.Tensor
+    """Token IDs for each packed row, including right padding."""
     position_ids: torch.Tensor
+    """Token positions within each document. Options for a question start at the same position."""
     message_boundaries: list[list[int]]
+    """Index of each message's last token within its packed row."""
     roles: list[list[str]]
+    """Message roles in the same order as the boundaries in each row."""
     metadata: list[dict[str, str]]
+    """Reporting categories for each question, in the same order as the labels."""
     option_indices: torch.Tensor
     """Indices into option_positions for each question, with -1 for padding."""
     option_positions: torch.Tensor
@@ -453,6 +459,7 @@ class PromptBatch:
     """A collection of unpadded prompts with a shared token count for queue admission."""
 
     prompts: list[TokenizedSample]
+    """Unpadded prompts in the order their scores are expected."""
     num_tokens: int
     """Total number of tokens across all prompts in the batch."""
 

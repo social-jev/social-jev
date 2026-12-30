@@ -135,8 +135,8 @@ class Donation:
     Examples:
         Describe a labeled dataset and prepare it locally for review.
 
-        >>> from social_jev import Sample
         >>> from social_jev.contribute import Donation
+        >>> from social_jev.data import Sample
         >>> sample = Sample(
         ...     messages=[
         ...         {"role": "state", "content": "Two bus routes opened."},
