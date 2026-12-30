@@ -24,11 +24,17 @@ class InferenceEngine(ABC):
         """Preparation and submission limits shared by the processor and queue."""
 
         tokenization_batch_size: int = 64
+        """Maximum number of samples passed to the tokenizer at once."""
         submission_batch_size: int = 64
+        """Maximum prompts per batch, or documents per HTTP call to a remote model."""
         max_outstanding_prompts: int | None = None
+        """Total prompts allowed across all unfinished submissions."""
         max_outstanding_tokens: int | None = None
+        """Token budget shared by unfinished submissions. A larger prompt can run alone."""
         result_buffer_factor: int = 2
+        """Multiply the concurrency limit by this factor to cap undelivered submissions per call."""
         max_concurrent_submissions: int | None = None
+        """Maximum simultaneous calls to the backend across all callers."""
 
         def __post_init__(self):
             """Check submission limits and cap each batch at the queue's prompt capacity."""

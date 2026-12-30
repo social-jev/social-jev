@@ -133,10 +133,33 @@ class Donation:
         metadata: Description, citation and licensing information.
 
     Examples:
-        Combine labeled training samples with a Donation.Metadata instance.
+        Describe a labeled dataset and prepare it locally for review.
 
         >>> from social_jev.contribute import Donation
-        >>> donation = Donation(data=samples, metadata=metadata)  # doctest: +SKIP
+        >>> from social_jev.data import Sample
+        >>> sample = Sample(
+        ...     messages=[
+        ...         {"role": "state", "content": "Two bus routes opened."},
+        ...         {"role": "query", "content": "Which policy area?"},
+        ...         {"role": "option", "content": "Transport"},
+        ...         {"role": "option", "content": "Education"},
+        ...     ],
+        ...     labels=[0],
+        ... )
+        >>> metadata = Donation.Metadata(
+        ...     citation="Lee, Sam 2026 City services",
+        ...     dataset_description=(
+        ...         "The dataset contains short fictional council notices about changes "
+        ...         "to public transport and education in three cities over one year."
+        ...     ),
+        ...     tasks_description=(
+        ...         "Each question asks which policy area a notice covers. The label "
+        ...         "is the index of the option selected by the annotator."
+        ...     ),
+        ...     languages=["en"],
+        ...     licenses=["CC-BY-4.0"],
+        ... )
+        >>> donation = Donation(data=[sample], metadata=metadata)
     """
 
     class Metadata(BaseModel):

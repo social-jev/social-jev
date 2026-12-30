@@ -66,6 +66,7 @@ class Schedule(LRSchedulersContainer):
         """The function that maps an update number and run length to a learning rate multiplier."""
 
         lr_schedule: LRSchedule = field(default_factory=WarmupStableDecay)
+        """Multiplier for the base learning rates at a given update and run length."""
 
         def build(self, *, optimizers, training_steps):
             """Bind the schedule to the optimizers and the total number of updates."""
@@ -101,7 +102,9 @@ class TitanLoader(BaseDataLoader):
         """The training data source and the size of its shuffle buffer."""
 
         trainset: Callable[[], Iterable[Sample]]
+        """Callable that opens a fresh stream of samples at the start of each epoch."""
         shuffle_buffer_size: int = 256
+        """Maximum number of samples to choose from at each draw."""
 
     def __init__(  # noqa: PLR0913 -- torch titan loader interface.
         self,
@@ -167,9 +170,13 @@ class TitanModel(SocialJevModel, Configurable):
         """The source checkpoint, trainable components and optional replacement head."""
 
         checkpoint: str
+        """Local checkpoint directory containing the model configuration and weights."""
         train_backbone: bool
+        """Whether to update the backbone weights along with the decision head."""
         decision_head: DecisionHead.Spec | None = None
+        """Replacement head for a new run. Omit to keep the head stored in the checkpoint."""
         trust_remote_code: bool = False
+        """Allow execution of a custom head stored in the checkpoint."""
 
         def update_from_config(self, *, config, **kwargs):
             """Leave the architecture unchanged. TitanModel reads it from the checkpoint."""
@@ -378,7 +385,9 @@ class TitanTrainer(TorchTitanTrainer):
         """The TorchTitan run settings with a per-question loss and output directory."""
 
         loss_fn: Loss
+        """Loss per question before averaging across devices and accumulation steps."""
         run_dir: str
+        """Directory for logs and checkpoints. Rank zero expands any date and time directives."""
 
     config: Config
     checkpointer: TrainingCheckpointManager

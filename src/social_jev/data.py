@@ -103,15 +103,9 @@ class Sample:
     """
 
     messages: list[dict[str, str]]
-    """Document, questions, and options in their original order."""
-
     labels: list[QueryLabel] | None = None
-    """One reference label per query."""
     metadata: dict[str, str] = field(default_factory=dict)
-    """Caller-supplied categories for reporting."""
-
     query_ids: list[int] = field(default_factory=list)
-    """Original query positions used to restore evaluation order after packing."""
 
     def __post_init__(self):  # noqa: C901 -- keep the label contract together.
         """Check that supplied labels match the query options."""
@@ -371,13 +365,21 @@ class TrainingBatch:
     """Packed sequences for training, validation and online evaluation, with optional labels."""
 
     input_ids: torch.Tensor
+    """Token IDs for each packed row, including right padding."""
     position_ids: torch.Tensor
+    """Token positions within each document. Options for a question start at the same position."""
     message_boundaries: list[list[int]]
+    """Index of each message's last token within its packed row."""
     roles: list[list[str]]
+    """Message roles in the same order as the boundaries in each row."""
     metadata: list[dict[str, str]]
+    """Reporting categories for each question, in the same order as the labels."""
     option_indices: torch.Tensor
+    """Indices into option_positions for each question, with -1 for padding."""
     option_positions: torch.Tensor
+    """Batch row and final token position of each option, in scoring order."""
     labels: OptionLabels | None
+    """Target probabilities per question, with zeros in padded columns."""
     query_ids: list[int] = field(default_factory=list)
     """Original query positions aligned with the option rows."""
 
@@ -456,7 +458,9 @@ class PromptBatch:
     """A collection of unpadded prompts with a shared token count for queue admission."""
 
     prompts: list[TokenizedSample]
+    """Unpadded prompts in the order their scores are expected."""
     num_tokens: int
+    """Total number of tokens across all prompts in the batch."""
 
     @classmethod
     def from_samples(cls, samples: list[TokenizedSample]) -> PromptBatch:
@@ -476,6 +480,7 @@ class EncodedRequests:
     """
 
     inputs: CollateStep[PromptBatch]
+    """Single-use stream of tokenized prompts in submission order."""
     requests: list[Request] | deque[Request]
     """Original requests used to reconstruct nested results."""
 
@@ -512,34 +517,11 @@ class EncodedRequests:
 
 
 class Step[T](ABC):
-    """A stage in a data pipeline that produces one item at a time.
-
-    Implement next() to read from a source or transform the output of
-    another step. Returning None signals the end of the stream.
-
-    Examples:
-        >>> from social_jev.data import Step
-        >>> class Documents(Step[str]):
-        ...     def __init__(self, texts):
-        ...         self.texts = iter(texts)
-        ...     def next(self):
-        ...         return next(self.texts, None)
-        >>> list(iter(Documents(["First", "Second"]).next, None))
-        ['First', 'Second']
-    """
+    """A pipeline stage that reads from a source or transforms the output of another stage."""
 
     @abstractmethod
     def next(self) -> T | None:
-        """Read one item from this stage.
-
-        Returns:
-            The next item, or None when the source is exhausted.
-
-        Examples:
-            >>> from social_jev.data import FormatStep
-            >>> FormatStep([]).next() is None
-            True
-        """
+        """Return the next item, or None when the source is exhausted."""
         ...
 
 
@@ -832,26 +814,7 @@ def packed_batches(
 
 
 class Processor:
-    """A request processor that converts documents to prompts and scores to answers.
-
-    Use model.processor to reuse the settings of a locally loaded model.
-    Each call to encode() creates an independent stream of prompt batches.
-
-    Args:
-        tokenizer: Checkpoint tokenizer with the SocialJev chat template.
-        splitting_strategy: Use "option" for one prompt per answer option or
-            "state" for one prompt per document.
-        max_model_len: Maximum tokens per prompt after splitting. If omitted,
-            the processor does not enforce a length limit.
-        inference_config: Batch sizes and token limits for preparing prompts.
-
-    Examples:
-        Inspect the first batch for a request without running the model.
-
-        >>> encoded = model.processor.encode(request)  # doctest: +SKIP
-        >>> batch = encoded.inputs.next()  # doctest: +SKIP
-        >>> print(batch.num_tokens)  # doctest: +SKIP
-    """
+    """The local inference pipeline that turns requests into prompts and scores into answers."""
 
     def __init__(
         self,
@@ -871,39 +834,13 @@ class Processor:
 
     @staticmethod
     def template() -> str:
-        """Read the chat template bundled with SocialJev.
-
-        Returns:
-            The Jinja template used to format documents, questions and options.
-
-        Examples:
-            >>> from social_jev.data import Processor
-            >>> print("messages" in Processor.template())
-            True
-        """
+        """Read the chat template used to format documents, questions and options."""
         return files("social_jev").joinpath("templates/messages.jinja").read_text()
 
     def encode(self, requests: Request | Iterable[Request]) -> EncodedRequests:
-        """Prepare a stream of tokenized prompts for the inference engine.
+        """Build a single-use stream of prompt batches and retain the original request order.
 
-        Args:
-            requests: One request or an iterable in the order to be scored.
-
-        Returns:
-            EncodedRequests with a single-use inputs stream. Call inputs.next()
-            to read a batch or receive None at the end. Pass the same object
-            to decode() or adecode() to recover the question order.
-
-        Raises:
-            InvalidRequestError: A prompt exceeds max_model_len when the stream
-                is consumed.
-
-        Examples:
-            >>> from social_jev import Query, Request
-            >>> topic = Query("Which policy area?", ["Transport", "Education"])
-            >>> request = Request(state="The bus network expanded.", queries=[topic])
-            >>> encoded = model.processor.encode(request)  # doctest: +SKIP
-            >>> batch = encoded.inputs.next()  # doctest: +SKIP
+        When max_model_len is set, check each prompt as the stream is read.
         """
         if isinstance(requests, Request):
             requests = [requests]
@@ -936,29 +873,7 @@ class Processor:
 
     @staticmethod
     def decode(scores: Iterable[float], encoded: EncodedRequests) -> Iterator[list[QueryResult]]:
-        """Convert option scores into answers in request order.
-
-        Args:
-            scores: Raw scores in document, question and option order.
-            encoded: The object returned by encode() for these scores.
-
-        Yields:
-            One list of answers per document. Probabilities are normalized
-            separately for each question.
-
-        Raises:
-            InferenceError: The number of scores differs from the number of options.
-
-        Examples:
-            Decode two scores for a single question with two options.
-
-            >>> from social_jev import Query, Request
-            >>> topic = Query("Which policy area?", ["Transport", "Education"])
-            >>> request = Request(state="The bus network expanded.", queries=[topic])
-            >>> encoded = model.processor.encode(request)  # doctest: +SKIP
-            >>> answers = next(model.processor.decode([2.0, 0.0], encoded))  # doctest: +SKIP
-            >>> print(answers[0].choice)  # doctest: +SKIP
-        """
+        """Normalize scores per question and yield each document's answers in input order."""
         try:
             yield from encoded.results(scores)
         finally:
@@ -968,25 +883,9 @@ class Processor:
     async def adecode(
         self, score_batches: AsyncGenerator[list[float]], encoded: EncodedRequests
     ) -> AsyncGenerator[list[QueryResult]]:
-        """Collect asynchronous score batches until each document has all its answers.
+        """Yield each document's answers once all its option scores have arrived.
 
-        Args:
-            score_batches: Async generator of raw scores in request order. A
-                question's scores can span several batches.
-            encoded: The object returned by encode() for these scores.
-
-        Yields:
-            One list of answers per document, in request order.
-
-        Raises:
-            InferenceError: The stream ends with missing or extra scores.
-
-        Examples:
-            Read the first answer for each document from an async score stream.
-
-            >>> processor = model.processor  # doctest: +SKIP
-            >>> async for answers in processor.adecode(score_batches, encoded):  # doctest: +SKIP
-            ...     print(answers[0].choice)
+        A single question's scores can span several batches.
         """
         remaining_scores: deque[float] = deque()
         requests = (

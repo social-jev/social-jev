@@ -80,7 +80,9 @@ class DecisionHead(nn.Module):
         """The class name and source code of a custom decision head."""
 
         class_name: str
+        """Name of the class to retrieve after executing the saved source."""
         source: str
+        """Python source of the custom head class stored with the checkpoint."""
 
         @classmethod
         def from_class(cls, head_class: type[nn.Module]) -> DecisionHead.Spec:
@@ -111,7 +113,9 @@ class DecisionHead(nn.Module):
         """The backbone output width and optional custom head spec."""
 
         input_dim: int
+        """Number of features in the backbone's hidden state for one option."""
         spec: DecisionHead.Spec | None = None
+        """Saved custom head definition, or None to use the linear head."""
 
         def load_saved_class(self, *, trust_remote_code: bool) -> type[nn.Module] | None:
             """Load a custom head from a trusted checkpoint, or return None for the linear head."""

@@ -48,8 +48,8 @@ class TransformersEngine(InferenceEngine):
 
     @torch.inference_mode()
     def process_batch(self, inputs: list[TokenizedSample]) -> list[float]:
-        # Cancelling an asyncio task cannot interrupt a forward pass already running in PyTorch.
         """Pad option prompts to the longest sequence and score them together."""
+        # Cancelling an asyncio task cannot interrupt a forward pass already running in PyTorch.
         with self.forward_lock:
             if self.queue.stopping:
                 message = "Inference has stopped"

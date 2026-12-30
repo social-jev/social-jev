@@ -261,12 +261,19 @@ class ValAndEvalOrchestrator(TitanValidator):
         """The datasets, loss and update intervals used to schedule evaluation."""
 
         valset: Callable[[], Iterable[Sample]] | None
+        """Callable that opens a fresh validation dataset, or None to skip validation loss."""
         loss_function: Loss
+        """Per-question loss used to evaluate the held-out samples."""
         val_steps: int | None
+        """Updates between validation passes. None runs only at the start and end."""
         total_steps: int
+        """Final training step, when all configured tasks run regardless of interval."""
         compute_dtype: torch.dtype = torch.bfloat16
+        """Precision for the forward pass during validation and evaluation."""
         evals: dict[str, OnlineEval] = field(default_factory=dict)
+        """Benchmarks keyed by the names used in the training logs."""
         eval_steps: int | None = 10
+        """Updates between benchmark runs. None runs only at the start and end."""
 
         @property
         def is_enabled(self) -> bool:

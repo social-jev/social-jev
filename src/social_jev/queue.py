@@ -19,8 +19,11 @@ class Submission[T](NamedTuple):
     """One call to the backend and the prompt and token counts it reserves in the queue."""
 
     payload: T
+    """Argument passed to the backend for this submission."""
     prompt_count: int
+    """Number of prompts or remote documents counted against the queue limit."""
     token_count: int
+    """Total input tokens, or zero when the remote server handles tokenization."""
 
 
 class InferenceQueue:
@@ -103,8 +106,8 @@ class InferenceQueue:
     # --- Submission limits ---------------------------------------------------
 
     async def acquire_submission_capacity(self, prompt_count: int, token_count: int):
-        # One oversized prompt can run alone.
         """Wait for room and reserve capacity for one complete submission."""
+        # One oversized prompt can run alone.
         while (
             self.outstanding_submissions >= self.max_concurrent_submissions
             or (
