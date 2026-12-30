@@ -1,0 +1,30 @@
+{
+  "pre_finetuning": {
+    "politeness": {
+      "accuracy": 0.17715617715617715,
+      "macro_f1": 0.1894443827424931
+    },
+    "carer_emotion": {
+      "accuracy": 0.624031007751938,
+      "macro_f1": 0.6132007087727693
+    },
+    "flute": {
+      "accuracy": 0.397196261682243,
+      "macro_f1": 0.38052552552552554
+    }
+  },
+  "post_finetuning": {
+    "politeness": {
+      "accuracy": 0.7296037296037297,
+      "macro_f1": 0.6791492987047545
+    },
+    "carer_emotion": {
+      "accuracy": 0.8372093023255814,
+      "macro_f1": 0.8349869800634215
+    },
+    "flute": {
+      "accuracy": 0.9042056074766355,
+      "macro_f1": 0.9021037072207092
+    }
+  }
+}
