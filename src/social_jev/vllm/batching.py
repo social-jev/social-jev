@@ -23,8 +23,11 @@ class StateSplitMetadata:
     """The option positions and attention layout for one scheduled vLLM batch."""
 
     option_positions: torch.Tensor
+    """Rows of the scheduled hidden states that end an option."""
     option_counts: list[int]
+    """Number of scores to return for each prompt in scheduler order."""
     num_tokens: int
+    """Number of scheduled tokens before padding."""
     attention_layout: object
     attention: Callable
 

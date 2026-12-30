@@ -169,7 +169,9 @@ class TitanModel(SocialJevModel, Configurable):
         checkpoint: str
         train_backbone: bool
         decision_head: DecisionHead.Spec | None = None
+        """Replacement head for a new run. Omit to keep the head stored in the checkpoint."""
         trust_remote_code: bool = False
+        """Allow execution of a custom head stored in the checkpoint."""
 
         def update_from_config(self, *, config, **kwargs):
             """Leave the architecture unchanged. TitanModel reads it from the checkpoint."""

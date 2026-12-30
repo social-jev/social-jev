@@ -75,28 +75,19 @@ class Trainer:
         data_parallel_replicate_degree: int | None = None
         data_parallel_shard_degree: int = 1
         dtype: Literal["bfloat16", "float32"] = "bfloat16"
-        """Precision for model computation during training and validation."""
         head_lr: float = 1e-3
         backbone_lr: float | None = None
         weight_decay: float = 0.1
-        """AdamW weight decay for trainable head and backbone parameters."""
         betas: tuple[float, float] = (0.9, 0.95)
-        """AdamW decay factors for the first and second gradient moments."""
         eps: float = 1e-8
-        """AdamW denominator constant for numerical stability."""
         clip_grad_norm: float = 1.0
-        """Maximum gradient norm across trainable parameters before an update."""
         log_steps: int = 1
-        """Number of optimizer updates between training logs."""
         val_steps: int | None = 10
-        """Number of updates between validation runs, in addition to the initial and final runs."""
         eval_steps: int | None = 10
-        """Number of updates between benchmark runs, in addition to the initial and final runs."""
         checkpoint_steps: int | None = None
         shuffle_buffer_size: int = 256
         loss_fn: Loss = field(default_factory=FocalLoss)
         lr_schedule: LRSchedule = field(default_factory=WarmupStableDecay)
-        """Multiply each parameter group's learning rate for the current update."""
 
         def __post_init__(self):
             """Require positive sizes and intervals used by our pipeline."""

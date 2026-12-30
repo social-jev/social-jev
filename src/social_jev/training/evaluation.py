@@ -263,10 +263,12 @@ class ValAndEvalOrchestrator(TitanValidator):
         valset: Callable[[], Iterable[Sample]] | None
         loss_function: Loss
         val_steps: int | None
+        """Updates between validation passes. None runs only at the start and end."""
         total_steps: int
         compute_dtype: torch.dtype = torch.bfloat16
         evals: dict[str, OnlineEval] = field(default_factory=dict)
         eval_steps: int | None = 10
+        """Updates between benchmark runs. None runs only at the start and end."""
 
         @property
         def is_enabled(self) -> bool:

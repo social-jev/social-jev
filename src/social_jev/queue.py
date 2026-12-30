@@ -103,8 +103,8 @@ class InferenceQueue:
     # --- Submission limits ---------------------------------------------------
 
     async def acquire_submission_capacity(self, prompt_count: int, token_count: int):
-        # One oversized prompt can run alone.
         """Wait for room and reserve capacity for one complete submission."""
+        # One oversized prompt can run alone.
         while (
             self.outstanding_submissions >= self.max_concurrent_submissions
             or (
