@@ -758,14 +758,14 @@ class SocialJev:
     def optimize(
         self, *, query: Query, trainset, valset=None, metric=None, **kwargs
     ) -> OptimizationResult:
-        """Improve a question and its answer options using labeled examples.
+        """Optimize the wording of a query and its options using labeled examples.
 
-        By default, AsyncGEPA sends examples and predictions to a reflection
-        model on OpenRouter. This requires OPENROUTER_API_KEY and may incur
-        charges. Use a custom proposer to control how rewrites are generated.
+        By default, AsyncGEPA sends examples and predictions to
+        openrouter/z-ai/glm-5.3-flash. This requires OPENROUTER_API_KEY.
+        Pass a Reflector as reflection_strategy to use another model.
 
         Args:
-            query: Starting question. Rewrites keep the number of options fixed.
+            query: Initial query. Revisions preserve the number of options.
             trainset: List or GEPA data loader of examples with state and label.
                 An optional explanation gives the reflection model more context.
             valset: Optional held-out examples for selecting a rewrite.
@@ -774,19 +774,19 @@ class SocialJev:
                 optional feedback. Higher scores are better. The default uses
                 accuracy for integer and one-hot labels and 1 - Brier loss / 2
                 for other distributions.
-            **kwargs: AsyncGEPA settings such as max_metric_calls, reflection_lm
-                and custom_candidate_proposer. Continuous rollouts are enabled
-                by default.
+            **kwargs: AsyncGEPA settings such as max_metric_calls,
+                reflection_strategy, reflection_prompt_template and
+                reflection_lm_kwargs. Continuous rollouts are enabled by default.
 
         Returns:
-            An OptimizationResult with the selected question and search history.
+            An OptimizationResult with the selected query and search history.
 
         Raises:
             InvalidRequestError: A label does not match the options.
             TypeError: Rollout settings were supplied alongside an explicit scheduler.
 
         Examples:
-            Search for a better question using a loaded model and labeled rows.
+            Optimize a query and its options using a loaded model and labeled rows.
 
             >>> from social_jev import Query
             >>> topic = Query("Which policy area?", ["Transport", "Education"])

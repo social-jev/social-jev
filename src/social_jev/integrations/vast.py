@@ -42,8 +42,7 @@ class VastAI(ComputeProvider):
 
     By default, the instance stops afterward and retains its disk. Destruction
     is optional and happens only after confirmed result delivery. Failed
-    deliveries retain the result and stop the instance. Stopped instances can
-    incur storage charges.
+    deliveries retain the result and stop the instance.
 
     Use @VastAI(...).endpoint() on a function returning a SocialJev model to
     deploy an HTTPS inference server instead. It remains running until

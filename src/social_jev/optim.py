@@ -83,32 +83,33 @@ class ReflectedQuery(Query):
 
 
 class Reflector:
-    """A language model that revises queries using GEPA's evaluation feedback.
+    """A language model that revises the wording of a query and its options.
 
-    Choose a hosted model with from_provider() or connect to an existing
-    chat API with from_endpoint(). Pass the reflector to optimize() as
-    reflection_strategy. Set reflection_prompt_template and
-    reflection_lm_kwargs on optimize() to customize each search.
+    The reflector uses labeled examples and model predictions to identify
+    weaknesses in the current formulation. Each revision preserves the
+    number of options.
+
+    Pass the reflector to SocialJev.optimize() as reflection_strategy.
 
     Args:
-        client: A synchronous Instructor client that generates revised queries.
+        client: A synchronous Instructor client.
 
     Examples:
-        Improve a question using a hosted model and labeled examples.
+        Optimize the wording of a query and its options using a hosted
+        reflection model.
 
         >>> from social_jev import Query
         >>> from social_jev.optim import Reflector
-        >>> topic = Query("Which policy area?", ["Transport", "Education"])
+        >>> query = Query("Which policy area?", ["Transport", "Education"])
         >>> reflector = Reflector.from_provider(  # doctest: +SKIP
         ...     "openrouter/z-ai/glm-5.3-flash"
         ... )
-        >>> try:  # doctest: +SKIP
-        ...     result = model.optimize(
-        ...         query=topic, trainset=train_rows, reflection_strategy=reflector,
-        ...         max_metric_calls=50,
-        ...     )
-        ... finally:
-        ...     reflector.stop()
+        >>> result = model.optimize(  # doctest: +SKIP
+        ...     query=query, trainset=train_rows, reflection_strategy=reflector,
+        ...     max_metric_calls=50,
+        ... )
+        >>> print(result.query)  # doctest: +SKIP
+        >>> reflector.stop()  # doctest: +SKIP
     """
 
     independent = True
@@ -121,20 +122,23 @@ class Reflector:
 
     @classmethod
     def from_provider(cls, model: str, **kwargs) -> Reflector:
-        """Connect to a hosted model using Instructor.
+        """Use a hosted language model for query optimization.
+
+        Labeled examples and model predictions are sent to the provider.
 
         Args:
-            model: Provider and model name, e.g. "openrouter/z-ai/glm-5.3-flash".
-            **kwargs: Options for instructor.from_provider(), including mode and api_key.
+            model: Provider and model identifier supported by Instructor.
+            **kwargs: Additional arguments passed to instructor.from_provider(),
+                such as api_key and mode.
 
         Returns:
             A reflector for use with SocialJev.optimize().
 
         Raises:
-            ConfigurationError: Instructor cannot identify the provider or model.
+            ConfigurationError: Instructor cannot configure the provider or model.
 
         Examples:
-            Use the OpenRouter credentials configured in your environment.
+            Use GLM-5.3-Flash through OpenRouter. Requires OPENROUTER_API_KEY.
 
             >>> from social_jev.optim import Reflector
             >>> reflector = Reflector.from_provider(  # doctest: +SKIP
@@ -151,24 +155,28 @@ class Reflector:
     ) -> Reflector:
         """Connect to an existing OpenAI-compatible chat endpoint.
 
+        The server must already be running. Calling stop() closes the
+        client and leaves the server running.
+
         Args:
             endpoint: API base URL, including /v1 when required.
-            model: Model name served by the endpoint.
-            api_key: Credential for endpoints that require authentication.
+            model: Name of the model served by the endpoint.
+            api_key: API key for endpoints that require authentication.
             mode: Instructor response mode. Defaults to JSON_SCHEMA.
 
         Returns:
-            A reflector that sends revision requests to the endpoint.
+            A reflector for use with SocialJev.optimize().
 
         Raises:
-            ConfigurationError: Instructor cannot initialize the model.
+            ConfigurationError: Instructor cannot configure the client.
 
         Examples:
             Connect to Qwen running on a local vLLM server.
 
             >>> from social_jev.optim import Reflector
             >>> reflector = Reflector.from_endpoint(  # doctest: +SKIP
-            ...     "http://localhost:8001/v1", model="Qwen/Qwen3.5-9B"
+            ...     "http://localhost:8001/v1",
+            ...     model="Qwen/Qwen3.5-9B",
             ... )
         """
         import instructor  # noqa: PLC0415
@@ -191,7 +199,7 @@ class Reflector:
         self.request_options = dict(lm_kwargs or {})
 
     def reflect(self, candidate, reflective_dataset, components_to_update):  # noqa: ARG002
-        """Propose a revised query from the current wording and evaluation feedback."""
+        """Revise the query and its options using evaluation feedback."""
         current = Query.model_validate_json(candidate["query"])
         prompt = render_reflection_prompt(self.template, candidate, reflective_dataset)
         options = {"max_retries": 2, **self.request_options}
@@ -206,7 +214,7 @@ class Reflector:
         ), self
 
     def stop(self):
-        """Close the local client. The endpoint keeps running."""
+        """Close the client without stopping the remote server."""
         close = getattr(self.client.client, "close", None)
         if close is not None:
             close()
