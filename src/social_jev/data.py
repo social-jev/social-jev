@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
 
 
-# --- Dataset and label validation --------------------------------------------
+# --- Dataset, Label validation and interpretation ----------------------------
 
 
 def is_valid_dataset(data: object) -> bool:

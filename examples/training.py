@@ -11,10 +11,7 @@ def sample(state, label):
     return Sample(
         messages=[
             {"role": "state", "content": state},
-            {
-                "role": "query",
-                "content": "Which policy area is discussed?",
-            },
+            {"role": "query", "content": "Which policy area is discussed?"},
             {"role": "option", "content": "Transport"},
             {"role": "option", "content": "Education"},
         ],
