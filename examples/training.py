@@ -7,29 +7,28 @@ from social_jev.training import TrainConfig
 from social_jev.training.lr_schedule import WarmupStableDecay
 
 
-def trainset():
-    data = [
-        ("The council expanded the bus network.", 0),
-        ("The government recruited more teachers.", 1),
-        ("A new railway station opened yesterday.", 0),
-        ("The school introduced smaller classes.", 1),
-    ]
-    for state, label in data:
-        yield Sample(
-            messages=[
-                {"role": "state", "content": state},
-                {
-                    "role": "query",
-                    "content": "Which policy area is discussed?",
-                },
-                {"role": "option", "content": "Transport"},
-                {"role": "option", "content": "Education"},
-            ],
-            labels=[label],
-        )
+def sample(state, label):
+    return Sample(
+        messages=[
+            {"role": "state", "content": state},
+            {
+                "role": "query",
+                "content": "Which policy area is discussed?",
+            },
+            {"role": "option", "content": "Transport"},
+            {"role": "option", "content": "Education"},
+        ],
+        labels=[label],
+    )
 
 
 if __name__ == "__main__":
+    trainset = [
+        sample("The council expanded the bus network.", 0),
+        sample("The government recruited more teachers.", 1),
+        sample("A new railway station opened yesterday.", 0),
+        sample("The school introduced smaller classes.", 1),
+    ]
     SocialJev.train(
         model="social-jev/social-jev-0.6B-preview",
         trainset=trainset,

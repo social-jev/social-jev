@@ -5,6 +5,7 @@ import pytest
 import torch
 from torch.nn.attention.flex_attention import create_mask
 
+from social_jev import SocialJev
 from social_jev.attention import AttentionMask
 from social_jev.data import (
     CollateStep,
@@ -17,7 +18,8 @@ from social_jev.data import (
     TokenizedSample,
     TrainingBatch,
 )
-from social_jev.exceptions import InvalidRequestError
+from social_jev.exceptions import ConfigurationError, InvalidRequestError
+from social_jev.training import TrainConfig
 
 
 class Source(Step):
@@ -97,6 +99,25 @@ def test_shuffle_is_lazy_disjoint_and_restarts():
     assert Counter(ordered[:20]) == Counter(map(str, range(20)))
     assert Counter(ordered[20:]) == Counter(ordered[:20])
     assert ordered[:20] != ordered[20:]
+
+
+def test_sample_list_matches_factory_across_epochs_and_ranks():
+    samples = [sample(i) for i in range(20)]
+    for rank in range(2):
+        direct = SampleStep(samples, rank, 2, shuffle_buffer_size=4)
+        factory = SampleStep(lambda: iter(samples), rank, 2, shuffle_buffer_size=4)
+        assert [direct.next() for _ in range(20)] == [factory.next() for _ in range(20)]
+
+
+@pytest.mark.parametrize("name", ["trainset", "valset"])
+def test_train_rejects_single_use_iterators(name):
+    samples = [sample(0)]
+    trainset = iter(samples) if name == "trainset" else samples
+    valset = iter(samples) if name == "valset" else None
+    with pytest.raises(ConfigurationError, match=rf"{name} .*list_iterator"):
+        SocialJev.train(
+            model="unused", config=TrainConfig(steps=1), trainset=trainset, valset=valset
+        )
 
 
 def test_finite_source_yields_each_sample_once():

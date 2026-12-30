@@ -6,7 +6,7 @@ import asyncio
 import warnings
 from abc import ABC, abstractmethod
 from collections import OrderedDict, deque
-from collections.abc import Generator, Sized
+from collections.abc import Generator, Iterable, Iterator, Sized
 from contextlib import aclosing
 from dataclasses import dataclass, field, replace
 from importlib.resources import files
@@ -14,7 +14,7 @@ from itertools import chain, islice
 from math import isclose
 from numbers import Real
 from random import Random
-from typing import TYPE_CHECKING, Literal, Protocol, Self
+from typing import TYPE_CHECKING, Literal, Protocol, Self, cast
 
 import numpy as np
 import torch
@@ -26,12 +26,17 @@ from .exceptions import ConfigurationError, InferenceError, InvalidRequestError
 from .types import OptionLabels, QueryLabel, QueryResult, Request
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Callable, Iterable, Iterator
+    from collections.abc import AsyncGenerator, Callable
 
     from transformers import PreTrainedTokenizerBase
 
 
-# --- Label validation and interpretation -------------------------------------
+# --- Dataset and label validation --------------------------------------------
+
+
+def is_valid_dataset(data: object) -> bool:
+    """Accept a dataset factory or an iterable that can start a fresh pass."""
+    return callable(data) or (isinstance(data, Iterable) and not isinstance(data, Iterator))
 
 
 def validate_label(label: QueryLabel, *, num_options: int) -> None:
@@ -530,7 +535,7 @@ class SampleStep(Step[Sample]):
 
     def __init__(
         self,
-        source: Callable[[], Iterable[Sample]],
+        source: Iterable[Sample] | Callable[[], Iterable[Sample]],
         rank: int,
         world_size: int,
         *,
@@ -548,7 +553,8 @@ class SampleStep(Step[Sample]):
 
     def reset(self):
         """Reopen the source and fill the shuffle buffer for this epoch."""
-        self.samples = iter(self.source())
+        source = self.source() if callable(self.source) else self.source
+        self.samples = iter(cast("Iterable[Sample]", source))
         self.random = Random(self.epoch)
         self.buffer = list(islice(self.samples, self.shuffle_buffer_size))
 

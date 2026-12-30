@@ -29,6 +29,7 @@ from .data import (
     InferenceBatch,
     Processor,
     TrainingBatch,
+    is_valid_dataset,
 )
 from .engine import InferenceEngine
 from .evaluation import evaluate
@@ -832,8 +833,8 @@ class SocialJev:
         model: str | Path | SocialJevSpec,
         revision: str | None = None,
         trust_remote_code: bool = False,
-        trainset: Callable[[], Iterable[Sample]],
-        valset: Callable[[], Iterable[Sample]] | None = None,
+        trainset: Iterable[Sample] | Callable[[], Iterable[Sample]],
+        valset: Iterable[Sample] | Callable[[], Iterable[Sample]] | None = None,
         evals: dict[str, OnlineEval] | None = None,
         config: TrainConfig,
         run_dir: str | Path | None = None,
@@ -861,12 +862,11 @@ class SocialJev:
                 repositories.
             trust_remote_code: Allow the saved head's Python code to run. Supplying
                 a replacement head skips the saved class.
-            trainset: Callable returning a fresh iterable of labeled Sample
-                objects. For remote training, load the dataset inside this callable
-                so fetching happens on the rented machine. Script-defined helper
-                functions can travel with it. Imported modules must be installed
-                remotely. Captured in-memory data may also be serialized.
-            valset: Optional callable returning validation samples.
+            trainset: A re-iterable collection of labeled samples or a callable
+                returning a fresh iterable for each epoch. For remote training,
+                load large datasets inside the callable to avoid transferring
+                them to the remote machine.
+            valset: Optional validation samples in the same format as trainset.
             evals: Optional named benchmarks evaluated using the current model
                 weights. Each name identifies its results in the logs.
             config: Training settings, including learning rates, batch sizes,
@@ -898,6 +898,16 @@ class SocialJev:
             ...     final_save_to=Path("topic-model"),
             ... )
         """
+        for name, data in (("trainset", trainset), ("valset", valset)):
+            if name == "valset" and data is None:
+                continue
+            if not is_valid_dataset(data):
+                message = (
+                    f"{name} expects a re-iterable dataset (e.g. list[Sample]) "
+                    f"or a dataset factory, got {type(data).__name__}."
+                )
+                raise ConfigurationError(message)
+
         inputs = {
             "config": config,
             "model": model,

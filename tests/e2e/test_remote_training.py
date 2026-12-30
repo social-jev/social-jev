@@ -99,6 +99,7 @@ def capture_training(self, *, final_save_to):
         "rank": rank,
         "world_size": os.environ["WORLD_SIZE"],
         "samples": list(self.trainset()),
+        "validation": self.valset,
         "model": self.model.backbone,
         "head_shape": list(head(torch.ones(4, 8)).shape),
         "steps": self.config.steps,
@@ -131,7 +132,7 @@ def workflow(directory, model):
     with (directory / "workflow.log").open("a") as output:
         output.write("before training\\n")
     SocialJev.train(model=model, config=TrainConfig(steps=7), trainset=lambda: iter(["sample"]),
-                    run_dir=directory, final_save_to="org/repo")
+                    valset=["validation"], run_dir=directory, final_save_to="org/repo")
     with (directory / "workflow.log").open("a") as output:
         output.write("after training\\n")
     return "finished"
@@ -164,6 +165,7 @@ if __name__ == "__main__":
                 "rank": str(rank),
                 "world_size": str(count),
                 "samples": ["sample"],
+                "validation": ["validation"],
                 "model": "model",
                 "head_shape": [4],
                 "steps": 7,
