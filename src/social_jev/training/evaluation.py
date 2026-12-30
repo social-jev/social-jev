@@ -82,7 +82,7 @@ class Validation(TitanValidator):
     def samples(self):
         """Read a fresh pass over the validation dataset."""
         assert self.valset is not None
-        return self.valset()
+        return self.valset() if callable(self.valset) else self.valset
 
     def reset_results(self):
         """Start a fresh loss total and metadata observations."""
@@ -260,8 +260,8 @@ class ValAndEvalOrchestrator(TitanValidator):
     class Config(TitanValidator.Config):
         """The datasets, loss and update intervals used to schedule evaluation."""
 
-        valset: Callable[[], Iterable[Sample]] | None
-        """Callable that opens a fresh validation dataset, or None to skip validation loss."""
+        valset: Iterable[Sample] | Callable[[], Iterable[Sample]] | None
+        """Validation samples or a callable supplying them. None skips validation loss."""
         loss_function: Loss
         """Per-question loss used to evaluate the held-out samples."""
         val_steps: int | None

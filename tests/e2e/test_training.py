@@ -5,7 +5,6 @@ import logging
 from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import replace
-from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -606,7 +605,7 @@ def run_partitioned_validation(rank, checkpoint, directory, count):
         samples = [replace(next(source()), labels=[index % 2]) for index in range(count)]
         config = ValAndEvalOrchestrator.Config(
             enable=True,
-            valset=partial(iter, samples),
+            valset=samples,
             loss_function=CrossEntropy(),
             val_steps=None,
             total_steps=1,

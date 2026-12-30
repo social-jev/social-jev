@@ -101,8 +101,8 @@ class TitanLoader(BaseDataLoader):
     class Config(BaseDataLoader.Config):
         """The training data source and the size of its shuffle buffer."""
 
-        trainset: Callable[[], Iterable[Sample]]
-        """Callable that opens a fresh stream of samples at the start of each epoch."""
+        trainset: Iterable[Sample] | Callable[[], Iterable[Sample]]
+        """Training samples or a callable that opens a fresh stream each epoch."""
         shuffle_buffer_size: int = 256
         """Maximum number of samples to choose from at each draw."""
 
@@ -485,8 +485,8 @@ class TitanTrainer(TorchTitanTrainer):
         Args:
             checkpoint: Local model or training checkpoint directory.
             config: Training settings, including validation and evaluation intervals.
-            trainset: Callable supplying training samples.
-            valset: Optional callable supplying validation samples.
+            trainset: Training samples or a callable supplying them.
+            valset: Validation samples or a callable supplying them.
             evals: Named benchmarks evaluated during training.
             run_dir: Directory for training logs and checkpoints.
             decision_head: Optional replacement for the checkpoint's head.
