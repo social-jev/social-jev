@@ -105,9 +105,9 @@ def test_custom_optimization_preserves_labels_scores_and_feedback():
     find_spec("async_gepa") is None,
     reason="Install the optim extra to exercise AsyncGEPA",
 )
-@pytest.mark.parametrize("continuous", [True, False])
-def test_optimization_returns_the_winning_query_and_scores(monkeypatch, continuous):
-    """Retry an invalid default rewrite and accept a valid rewrite through either loop."""
+@pytest.mark.parametrize("strategy", ["default", "custom", "provider", "endpoint"])
+def test_optimization_returns_the_winning_query_and_scores(monkeypatch, strategy, request):
+    """Check the winning query and retry invalid model rewrites."""
     httpx = pytest.importorskip("httpx2")
     original = Query(text="initial", options=["Even", "Odd"])
     improved = Query(text="improved", options=["Even", "Odd"])
@@ -117,9 +117,7 @@ def test_optimization_returns_the_winning_query_and_scores(monkeypatch, continuo
 
     def reflect(request):
         body = json.loads(request.content)
-        assert request.url.host == "openrouter.ai"
-        assert body["model"] == "z-ai/glm-5.3-flash"
-        assert "A label of 1 means the second option." in body["messages"][0]["content"]
+        check_reflection_request(strategy, request, body)
         options = [*improved.options, "Extra"] if not option_counts else improved.options
         option_counts.append(len(options))
         payload = json.dumps({"text": improved.text, "options": options})
@@ -154,12 +152,14 @@ def test_optimization_returns_the_winning_query_and_scores(monkeypatch, continuo
     def propose(candidate, reflective_dataset, components_to_update):  # noqa: ARG001
         return {"query": improved.model_dump_json()}
 
-    if continuous:
+    if strategy != "custom":
         monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
         monkeypatch.setattr(
             httpx.HTTPTransport, "handle_request", lambda _, request: reflect(request)
         )
         kwargs = {"max_in_flight_proposals": 1}
+        if strategy != "default":
+            kwargs.update(reflection_settings(strategy, request, monkeypatch))
     else:
         kwargs = {"scheduler": None, "custom_candidate_proposer": propose}
 
@@ -177,4 +177,37 @@ def test_optimization_returns_the_winning_query_and_scores(monkeypatch, continuo
     assert optimization.query == improved
     assert optimization.result.val_aggregate_scores == [0.0, 1.0]
     assert optimization.result.total_metric_calls == 8
-    assert option_counts == ([3, 2] if continuous else [])
+    assert option_counts == ([3, 2] if strategy != "custom" else [])
+
+
+def reflection_settings(strategy, request, monkeypatch):
+    from social_jev.optim import Reflector  # noqa: PLC0415
+
+    if strategy == "endpoint":
+        monkeypatch.setenv("OPENAI_API_KEY", "unrelated-key")
+        reflector = Reflector.from_endpoint("http://localhost:8001/v1", model="Qwen/Qwen3.5-9B")
+    else:
+        reflector = Reflector.from_provider("openrouter/z-ai/glm-5.3-flash")
+    request.addfinalizer(reflector.stop)
+    return {
+        "reflection_strategy": reflector,
+        "reflection_prompt_template": "Rewrite <curr_param> <side_info>",
+        "reflection_lm_kwargs": {"temperature": 0.2},
+    }
+
+
+def check_reflection_request(strategy, request, body):
+    if strategy == "endpoint":
+        assert str(request.url) == "http://localhost:8001/v1/chat/completions"
+        assert request.headers["authorization"] == "Bearer EMPTY"
+        assert body["model"] == "Qwen/Qwen3.5-9B"
+    else:
+        assert request.url.host == "openrouter.ai"
+        assert body["model"] == "z-ai/glm-5.3-flash"
+
+    prompt = body["messages"][0]["content"]
+    if strategy == "default":
+        assert "A label of 1 means the second option." in prompt
+    else:
+        assert body["temperature"] == 0.2
+        assert prompt.startswith("Rewrite")

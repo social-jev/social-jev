@@ -1,6 +1,7 @@
 """Optimize a query using the hosted reflector (requires OPENROUTER_API_KEY)."""
 
 from social_jev import Query, Request, SocialJev
+from social_jev.optim import Reflector
 
 if __name__ == "__main__":
     query = Query(
@@ -33,10 +34,13 @@ if __name__ == "__main__":
         backend="vllm",
         serve=True,
     )
+    reflector = Reflector.from_provider("openrouter/z-ai/glm-5.3-flash")
+
     optimization = model.optimize(
         query=query,
         trainset=trainset,
         valset=valset,
+        reflection_strategy=reflector,
         max_metric_calls=50,
     )
     results = model.query(
@@ -45,7 +49,8 @@ if __name__ == "__main__":
             queries=[optimization.query],
         ),
     )
-    model.stop()
-
     print(optimization.query)
     print(results[0][0].choice)
+
+    reflector.stop()
+    model.stop()
