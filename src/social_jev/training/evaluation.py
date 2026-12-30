@@ -131,8 +131,6 @@ class Validation(TitanValidator):
     @torch.no_grad()
     def validate(self, model_parts, step):
         """Measure loss on this rank's share of the data and exclude placeholder batches."""
-        if not self.should_validate(step):
-            return
         model = model_parts[0].eval()
         self.device = model.device
         try:
@@ -237,18 +235,17 @@ class Evaluation(Validation):
             raise ValueError(message)
         if self.group is not None and dist.get_rank(self.group) != 0:
             return
-        result = score_evaluation(
+        scores, calibration = score_evaluation(
             [values for _, values in predictions],
-            requests=self.requests,
             labels=self.labels,
             metric_names_by_query=self.metric_names_by_query,
             metrics_by_name=self.metrics_by_name,
             calibration_bins=self.evaluation.calibration_bins,
         )
         metrics = {
-            f"evaluation_metrics/{self.name}/{name}": score for name, score in result.scores.items()
+            f"evaluation_metrics/{self.name}/{name}": score for name, score in scores.items()
         }
-        metrics[f"evaluation_metrics/{self.name}/ece"] = result.calibration.ece
+        metrics[f"evaluation_metrics/{self.name}/ece"] = calibration.ece
         self.metrics_processor.logger.log(metrics, step)
         logger.info("evaluate step: %s  %s", step, metrics)
 

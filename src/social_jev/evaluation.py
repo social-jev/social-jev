@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Iterable, Iterator, Sequence, Sized
 from dataclasses import dataclass
+from itertools import islice
 from statistics import fmean
 
 from .data import index_of_correct_option, validate_label
@@ -15,7 +16,6 @@ from .types import (
     Metrics,
     Query,
     QueryLabel,
-    QueryResult,
     Request,
 )
 
@@ -208,18 +208,10 @@ def compute_calibration(
     )
 
 
-def score_evaluation(  # noqa: PLR0913 -- shared evaluation inputs.
-    probabilities, *, requests, labels, metric_names_by_query, metrics_by_name, calibration_bins
+def score_evaluation(
+    probabilities, *, labels, metric_names_by_query, metrics_by_name, calibration_bins
 ):
-    """Score each metric's selected questions and regroup the answers by request."""
-    queries = [query for request in requests for query in request.queries]
-    predictions = [
-        QueryResult(
-            choice=query.options[max(range(len(values)), key=values.__getitem__)],
-            probabilities=dict(zip(query.options, values, strict=True)),
-        )
-        for query, values in zip(queries, probabilities, strict=True)
-    ]
+    """Compute the selected metrics and calibration across all questions."""
     scores = {}
     for name, metric in metrics_by_name.items():
         indices = [index for index, names in enumerate(metric_names_by_query) if name in names]
@@ -228,22 +220,7 @@ def score_evaluation(  # noqa: PLR0913 -- shared evaluation inputs.
                 [probabilities[index] for index in indices],
                 [labels[index] for index in indices],
             )
-    # metrics use flat query lists; public results preserve request grouping
-    predictions_by_request = []
-    labels_by_request = []
-    offset = 0
-    for request in requests:
-        end = offset + len(request.queries)
-        predictions_by_request.append(predictions[offset:end])
-        labels_by_request.append(labels[offset:end])
-        offset = end
-
-    return EvaluationResult(
-        scores=scores,
-        predictions=predictions_by_request,
-        labels=labels_by_request,
-        calibration=compute_calibration(probabilities, labels, bins=calibration_bins),
-    )
+    return scores, compute_calibration(probabilities, labels, bins=calibration_bins)
 
 
 # --- Evaluation through the query API ----------------------------------------
@@ -258,17 +235,23 @@ def evaluate(model, *, data, queries=None, metrics=None, calibration_bins=10):
     requests, labels, metric_names_by_query, metrics_by_name = create_eval_requests(
         data, queries=queries, metrics=metrics
     )
-    predictions = [prediction for results in model.query(requests) for prediction in results]
-    submitted_queries = [query for request in requests for query in request.queries]
+    predictions = model.query(requests)
     probabilities = [
-        [prediction.probabilities[option] for option in query.options]
-        for prediction, query in zip(predictions, submitted_queries, strict=True)
+        [answer.probabilities[option] for option in query.options]
+        for request, answers in zip(requests, predictions, strict=True)
+        for query, answer in zip(request.queries, answers, strict=True)
     ]
-    return score_evaluation(
+    scores, calibration = score_evaluation(
         probabilities,
-        requests=requests,
         labels=labels,
         metric_names_by_query=metric_names_by_query,
         metrics_by_name=metrics_by_name,
         calibration_bins=calibration_bins,
+    )
+    remaining_labels = iter(labels)
+    return EvaluationResult(
+        scores=scores,
+        predictions=predictions,
+        labels=[list(islice(remaining_labels, len(request.queries))) for request in requests],
+        calibration=calibration,
     )
