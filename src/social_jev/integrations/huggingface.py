@@ -244,6 +244,6 @@ class HuggingFaceJob:
         )
         print_job_completion(
             job_id=f"{namespace}/{job_id}",
-            storage="Files on persistent Hub storage remain there and may incur storage charges.",
+            storage="Files on persistent Hub storage remain there.",
         )
         return serialized_result

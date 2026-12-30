@@ -96,7 +96,7 @@ class ComputeProvider(ABC):
 
         The decorated function must return a SocialJev model. Calling it
         starts a deployment and caches the endpoint token on this machine.
-        The deployment can keep incurring charges after the client exits.
+        The deployment keeps running after the client exits.
 
         Returns:
             A decorator that turns the model factory into a function returning

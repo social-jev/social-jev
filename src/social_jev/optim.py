@@ -7,6 +7,7 @@ import re
 from importlib.util import find_spec
 
 from async_gepa import EvaluationBatch
+from async_gepa.proposer.reflective_mutation.reflection_lm import ReflectionProposal
 from async_gepa.strategies.scheduling import ContinuousRollouts
 from pydantic import BaseModel, ValidationInfo, field_validator
 
@@ -78,6 +79,147 @@ class ReflectedQuery(Query):
         return options
 
 
+# --- Reflection models -------------------------------------------------------
+
+
+class Reflector:
+    """A language model that revises the wording of a query and its options.
+
+    The reflector uses labeled examples and model predictions to identify
+    weaknesses in the current formulation. Each revision preserves the
+    number of options.
+
+    Pass the reflector to SocialJev.optimize() as reflection_strategy.
+
+    Args:
+        client: A synchronous Instructor client.
+
+    Examples:
+        Optimize the wording of a query and its options using a hosted
+        reflection model.
+
+        >>> from social_jev import Query
+        >>> from social_jev.optim import Reflector
+        >>> query = Query("Which policy area?", ["Transport", "Education"])
+        >>> reflector = Reflector.from_provider(  # doctest: +SKIP
+        ...     "openrouter/z-ai/glm-5.3-flash"
+        ... )
+        >>> result = model.optimize(  # doctest: +SKIP
+        ...     query=query, trainset=train_rows, reflection_strategy=reflector,
+        ...     max_metric_calls=50,
+        ... )
+        >>> print(result.query)  # doctest: +SKIP
+        >>> reflector.stop()  # doctest: +SKIP
+    """
+
+    independent = True
+    """GEPA can request several rewrites concurrently."""
+
+    def __init__(self, client):
+        self.client = client
+        self.template = REFLECTION_PROMPT_TEMPLATE
+        self.request_options = {}
+
+    @classmethod
+    def from_provider(cls, model: str, **kwargs) -> Reflector:
+        """Use a hosted language model for query optimization.
+
+        Labeled examples and model predictions are sent to the provider.
+
+        Args:
+            model: Provider and model identifier supported by Instructor.
+            **kwargs: Additional arguments passed to instructor.from_provider(),
+                such as api_key and mode.
+
+        Returns:
+            A reflector for use with SocialJev.optimize().
+
+        Raises:
+            ConfigurationError: Instructor cannot configure the provider or model.
+
+        Examples:
+            Use GLM-5.3-Flash through OpenRouter. Requires OPENROUTER_API_KEY.
+
+            >>> from social_jev.optim import Reflector
+            >>> reflector = Reflector.from_provider(  # doctest: +SKIP
+            ...     "openrouter/z-ai/glm-5.3-flash"
+            ... )
+        """
+        import instructor  # noqa: PLC0415
+
+        return cls(instructor.from_provider(model, **kwargs))
+
+    @classmethod
+    def from_endpoint(
+        cls, endpoint: str, *, model: str, api_key: str | None = None, mode=None
+    ) -> Reflector:
+        """Connect to an existing OpenAI-compatible chat endpoint.
+
+        The server must already be running. Calling stop() closes the
+        client and leaves the server running.
+
+        Args:
+            endpoint: API base URL, including /v1 when required.
+            model: Name of the model served by the endpoint.
+            api_key: API key for endpoints that require authentication.
+            mode: Instructor response mode. Defaults to JSON_SCHEMA.
+
+        Returns:
+            A reflector for use with SocialJev.optimize().
+
+        Raises:
+            ConfigurationError: Instructor cannot configure the client.
+
+        Examples:
+            Connect to Qwen running on a local vLLM server.
+
+            >>> from social_jev.optim import Reflector
+            >>> reflector = Reflector.from_endpoint(  # doctest: +SKIP
+            ...     "http://localhost:8001/v1",
+            ...     model="Qwen/Qwen3.5-9B",
+            ... )
+        """
+        import instructor  # noqa: PLC0415
+
+        return cls.from_provider(
+            f"openai/{model}",
+            base_url=endpoint,
+            api_key=api_key or "EMPTY",
+            mode=mode or instructor.Mode.JSON_SCHEMA,
+        )
+
+    def bind_reflection_prompt_template(self, template):
+        """Use the query template supplied to optimize()."""
+        if isinstance(template, dict):
+            template = template.get("query")
+        self.template = REFLECTION_PROMPT_TEMPLATE if template is None else template
+
+    def bind_lm_kwargs(self, lm_kwargs):
+        """Apply generation settings supplied through reflection_lm_kwargs."""
+        self.request_options = dict(lm_kwargs or {})
+
+    def reflect(self, candidate, reflective_dataset, components_to_update):  # noqa: ARG002
+        """Revise the query and its options using evaluation feedback."""
+        current = Query.model_validate_json(candidate["query"])
+        prompt = render_reflection_prompt(self.template, candidate, reflective_dataset)
+        options = {"max_retries": 2, **self.request_options}
+        revised = self.client.create(
+            response_model=ReflectedQuery,
+            messages=[{"role": "user", "content": prompt}],
+            context={"option_count": len(current.options)},
+            **options,
+        )
+        return ReflectionProposal(
+            new_texts={"query": revised.model_dump_json()}, prompts={"query": prompt}
+        ), self
+
+    def stop(self):
+        """Close the client without stopping the remote server."""
+        close = getattr(self.client.client, "close", None)
+        if close is not None:
+            close()
+
+
 # --- GEPA scheduling and candidate generation --------------------------------
 
 
@@ -134,24 +276,12 @@ def get_proposer_kwargs(kwargs):
 
 def make_default_proposer(template, model_kwargs):
     """Use Instructor to validate and retry invalid OpenRouter rewrites."""
-    import instructor  # noqa: PLC0415
-
-    client = instructor.from_provider(DEFAULT_REFLECTION_MODEL, **model_kwargs)
-    query_template = template["query"] if isinstance(template, dict) else template
+    reflector = Reflector.from_provider(DEFAULT_REFLECTION_MODEL, **model_kwargs)
+    reflector.bind_reflection_prompt_template(template)
 
     def propose(candidate, reflective_dataset, components_to_update):
-        if "query" not in components_to_update:
-            return {}
-
-        current_query = Query.model_validate_json(candidate["query"])
-        prompt = render_reflection_prompt(query_template, candidate, reflective_dataset)
-        query = client.create(
-            response_model=ReflectedQuery,
-            messages=[{"role": "user", "content": prompt}],
-            context={"option_count": len(current_query.options)},
-            max_retries=2,
-        )
-        return {"query": query.model_dump_json()}
+        proposal, _ = reflector.reflect(candidate, reflective_dataset, components_to_update)
+        return proposal.new_texts
 
     # these reflection calls can run concurrently
     propose.independent = True  # ty: ignore[unresolved-attribute]

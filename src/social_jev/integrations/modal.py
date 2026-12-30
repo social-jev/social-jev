@@ -154,6 +154,6 @@ class ModalJob:
             self.session.close()
         print_job_completion(
             job_id=self.call.object_id,
-            storage="Files on mounted Modal volumes remain there and may incur storage charges.",
+            storage="Files on mounted Modal volumes remain there.",
         )
         return result
