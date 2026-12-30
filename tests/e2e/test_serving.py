@@ -105,7 +105,7 @@ def test_local_reflector_owns_generation_server(local_server, monkeypatch, expli
         assert "--io-processor-plugin" not in command
         assert "--pooler-config" not in command
         connect.assert_called_once_with(
-            f"http://127.0.0.1:{bound_port}/v1", model="Qwen/Qwen3.5-9B", api_key=None, mode=None
+            f"http://127.0.0.1:{bound_port}/v1", model="Qwen/Qwen3.5-9B", mode=None
         )
     finally:
         reflector.stop()

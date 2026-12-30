@@ -106,18 +106,17 @@ class VLLMServer:
         ]
         self.process = subprocess.Popen(command, start_new_session=True)
         try:
-            self.wait_until_ready(host, parsed.port, settings.get("api_key"))
+            self.wait_until_ready(host, parsed.port)
         except BaseException:
             self.stop()
             raise
 
-    def wait_until_ready(self, host: str, port: int, api_key: str | None = None):
+    def wait_until_ready(self, host: str, port: int):
         """Check that this process owns the port and read the model's context limit."""
-        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         while self.process.poll() is None:
             connection = HTTPConnection(host, port, timeout=1)
             try:
-                connection.request("GET", "/v1/models", headers=headers)
+                connection.request("GET", "/v1/models")
                 response = connection.getresponse()
                 if response.status != HTTPStatus.OK:
                     message = f"vLLM returned HTTP {response.status} at {self.url}/v1/models."

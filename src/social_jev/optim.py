@@ -163,7 +163,6 @@ class Reflector:
             reflector = cls.from_endpoint(
                 f"{server.url}/v1",
                 model=server.model_name,
-                api_key=kwargs.get("api_key"),
                 mode=mode,
             )
         except BaseException:
