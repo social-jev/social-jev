@@ -333,6 +333,24 @@ def test_endpoint_rejects_an_unrelated_object_with_aquery():
         pytest.fail("The endpoint accepted an invalid model")
 
 
+@pytest.mark.parametrize("model_type", ["social-jev", "reflector"])
+def test_endpoint_rejects_an_existing_deployment_without_stopping_it(monkeypatch, model_type):
+    model = (
+        SocialJev
+        if model_type == "social-jev"
+        else pytest.importorskip("social_jev.optim").Reflector
+    )
+    client = Mock(endpoint="https://existing.test")
+    monkeypatch.setattr(
+        "social_jev.integrations.core.RemoteInferenceClient", Mock(return_value=client)
+    )
+    call = cloudpickle.dumps((model.from_endpoint, (client.endpoint,), {}))
+    server = RemoteInferenceServer(call, "token", Mock())
+    with pytest.raises(DeploymentError, match="already deployed"), TestClient(server.app):
+        pytest.fail("The endpoint accepted an existing deployment")
+    client.stop.assert_not_called()
+
+
 def test_async_requests_overlap_and_keep_their_order(serve_locally):
     from social_jev.types import QueryResult  # noqa: PLC0415
 

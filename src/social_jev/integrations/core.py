@@ -442,6 +442,11 @@ class RemoteInferenceServer:
                 message = "The endpoint factory must return a SocialJev model or a Reflector."
                 raise DeploymentError(message)
             self.reflector = model
+        if model.endpoint is not None:
+            message = (
+                "This model is already deployed. Use from_endpoint() directly to connect to it."
+            )
+            raise DeploymentError(message)
         try:
             yield
         finally:
