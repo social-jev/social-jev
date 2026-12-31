@@ -48,6 +48,7 @@ def benchmark(trainset, valset, *, dflash=False):
         gpu_memory_utilization=0.2,
         max_model_len=2048,
     )
+    reflector = None
     try:
         reflector = Reflector.from_pretrained(
             "Qwen/Qwen3.5-9B",
@@ -58,34 +59,33 @@ def benchmark(trainset, valset, *, dflash=False):
             language_model_only=True,
             speculative_config=speculative_config,
         )
-        try:
-            start = perf_counter()
-            result = model.optimize(
-                query=query,
-                trainset=trainset,
-                valset=valset,
-                metric=weighted_accuracy,
-                reflection_strategy=reflector,
-                reflection_lm_kwargs={
-                    "extra_body": {"chat_template_kwargs": {"enable_thinking": False}}
-                },
-                max_in_flight_proposals=64,
-                max_in_flight_rollouts=512,
-                max_proposal_age=3,
-                sampling_strategy=PxNSampling(p=2, n=2),
-                max_metric_calls=5000,
-            )
-            return {
-                "optimization_seconds": perf_counter() - start,
-                "metric_calls": result.result.total_metric_calls,
-                "validation_balanced_accuracy": result.result.val_aggregate_scores[
-                    result.result.best_idx
-                ],
-                "query": result.query.model_dump(),
-            }
-        finally:
-            reflector.stop()
+        start = perf_counter()
+        result = model.optimize(
+            query=query,
+            trainset=trainset,
+            valset=valset,
+            metric=weighted_accuracy,
+            reflection_strategy=reflector,
+            reflection_lm_kwargs={
+                "extra_body": {"chat_template_kwargs": {"enable_thinking": False}}
+            },
+            max_in_flight_proposals=64,
+            max_in_flight_rollouts=512,
+            max_proposal_age=3,
+            sampling_strategy=PxNSampling(p=2, n=2),
+            max_metric_calls=5000,
+        )
+        return {
+            "optimization_seconds": perf_counter() - start,
+            "metric_calls": result.result.total_metric_calls,
+            "validation_balanced_accuracy": result.result.val_aggregate_scores[
+                result.result.best_idx
+            ],
+            "query": result.query.model_dump(),
+        }
     finally:
+        if reflector is not None:
+            reflector.stop()
         model.stop()
 
 
