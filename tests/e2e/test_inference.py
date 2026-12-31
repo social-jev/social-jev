@@ -26,7 +26,8 @@ def test_query_arguments_round_trip_through_request_json():
     options = ["Transport", "Education", "Health"]
     query = Query("Topic?", options)
     assert query == Query("Topic?", options=options) == Query(text="Topic?", options=options)
-    request = Request(state="S", queries=[query])
+    request = Request("S", [query])
+    assert request == Request("S", queries=[query]) == Request(state="S", queries=[query])
     assert Request.model_validate_json(request.model_dump_json()) == request
 
 

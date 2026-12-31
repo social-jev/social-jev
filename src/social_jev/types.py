@@ -95,13 +95,18 @@ class Request(BaseModel):
     Examples:
         >>> from social_jev import Query, Request
         >>> topic = Query("Which policy area?", ["Transport", "Education"])
-        >>> request = Request(state="The city added two bus routes.", queries=[topic])
+        >>> request = Request("The city added two bus routes.", [topic])
         >>> request.queries[0].text
         'Which policy area?'
     """
 
     state: str
     queries: list[Query] = Field(min_length=1)
+
+    def __init__(
+        self, state: str | None = None, queries: list[Query] | None = None, **data: object
+    ) -> None:
+        super().__init__(state=state, queries=queries, **data)
 
 
 class QueryResult(BaseModel):
