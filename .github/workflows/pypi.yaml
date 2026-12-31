@@ -96,3 +96,22 @@ jobs:
 
       - name: Publish distributions
         uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # release/v1
+
+  announce:
+    name: Announce package release
+    needs: publish
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send published release to the website
+        env:
+          GH_TOKEN: ${{ secrets.WEBSITE_PUBLISH_TOKEN }}
+          TAG: ${{ github.event.release.tag_name }}
+          TITLE: ${{ github.event.release.name }}
+          PUBLISHED: ${{ github.event.release.published_at }}
+        run: |
+          gh api --method POST repos/social-jev/social-jev.github.io/dispatches \
+            -f event_type=package-news \
+            -f "client_payload[tag]=$TAG" \
+            -f "client_payload[title]=$TITLE" \
+            -f "client_payload[published]=$PUBLISHED"
