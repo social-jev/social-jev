@@ -94,7 +94,9 @@ class Reflector:
     Pass the reflector to SocialJev.optimize() as reflection_strategy.
 
     Args:
-        client: A synchronous Instructor client.
+        client: A synchronous Instructor client or a RemoteInferenceClient.
+        endpoint: The HTTPS address of a managed reflector. Leave unset for
+            Instructor clients, including those connecting to a chat server.
 
     Examples:
         Optimize the wording of a query and its options using a hosted
@@ -117,11 +119,9 @@ class Reflector:
     independent = True
     """GEPA can request several rewrites concurrently."""
 
-    endpoint: str | None = None
-    """The HTTPS address of a reflector deployed with endpoint(), if any."""
-
-    def __init__(self, client):
+    def __init__(self, client, *, endpoint: str | None = None):
         self.client = client
+        self.endpoint = endpoint
         self.server = None
         self.template = REFLECTION_PROMPT_TEMPLATE
         self.request_options = {}
@@ -241,7 +241,8 @@ class Reflector:
         if model is None:
             from .integrations.core import RemoteInferenceClient  # noqa: PLC0415
 
-            return RemoteReflector(RemoteInferenceClient(endpoint, **kwargs))
+            client = RemoteInferenceClient(endpoint, **kwargs)
+            return cls(client, endpoint=client.endpoint)
 
         import instructor  # noqa: PLC0415
 
@@ -268,22 +269,33 @@ class Reflector:
         current = Query.model_validate_json(candidate["query"])
         prompt = render_reflection_prompt(self.template, candidate, reflective_dataset)
         options = {"max_retries": 2, **self.request_options}
-        revised = self.revise_query(prompt, len(current.options), **options)
+        revised = self.request_revision(prompt, len(current.options), **options)
         return ReflectionProposal(
             new_texts={"query": revised.model_dump_json()}, prompts={"query": prompt}
         ), self
 
-    def revise_query(self, prompt: str, option_count: int, **generation_options) -> ReflectedQuery:
-        """Generate a revision that preserves the number of options."""
+    def request_revision(
+        self, prompt: str, option_count: int, **generation_options
+    ) -> ReflectedQuery:
+        """Request a revised query with the same number of options."""
+        context = {"option_count": option_count}
+        if self.endpoint is not None:
+            response = self.client.submit_reflection(prompt, option_count, **generation_options)
+            return ReflectedQuery.model_validate_json(response, context=context)
+
         return self.client.create(
             response_model=ReflectedQuery,
             messages=[{"role": "user", "content": prompt}],
-            context={"option_count": option_count},
+            context=context,
             **generation_options,
         )
 
     def stop(self):
         """Close the client and stop any local server or managed deployment."""
+        if self.endpoint is not None:
+            self.client.stop()
+            return
+
         try:
             close = getattr(self.client.client, "close", None)
             if close is not None:
@@ -291,23 +303,6 @@ class Reflector:
         finally:
             if self.server is not None:
                 self.server.stop()
-
-
-class RemoteReflector(Reflector):
-    """A reflector that sends each revision request to a managed deployment."""
-
-    def __init__(self, client):
-        super().__init__(client)
-        self.endpoint = client.endpoint
-
-    def revise_query(self, prompt: str, option_count: int, **generation_options) -> ReflectedQuery:
-        """Request a revision using the current optimization's generation settings."""
-        response = self.client.revise_query(prompt, option_count, **generation_options)
-        return ReflectedQuery.model_validate_json(response, context={"option_count": option_count})
-
-    def stop(self):
-        """Request shutdown of the remote reflector for all clients."""
-        self.client.stop()
 
 
 # --- GEPA scheduling and candidate generation --------------------------------

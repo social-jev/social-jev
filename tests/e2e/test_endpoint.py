@@ -159,7 +159,7 @@ def test_deployed_reflector_preserves_optimization_settings_and_reconnects(local
         return Reflector(Mock(create=create))
 
     reflector = load_reflector()
-    assert isinstance(reflector, Reflector)
+    assert type(reflector) is Reflector
     assert reflector.endpoint == "https://endpoint.test"
     reflector.bind_reflection_prompt_template("Rewrite <side_info>")
     reflector.bind_lm_kwargs({"temperature": 0.2})
@@ -170,7 +170,9 @@ def test_deployed_reflector_preserves_optimization_settings_and_reconnects(local
     reflector.client.close()
     shutdown.assert_not_called()
 
-    reconnected = Reflector.from_endpoint(reflector.endpoint)
+    reconnected = Reflector.from_endpoint(reflector.endpoint + "/")
+    assert type(reconnected) is Reflector
+    assert reconnected.endpoint == reflector.endpoint
     reconnected.stop()
     reconnected.stop()
     shutdown.assert_called_once()
@@ -187,7 +189,7 @@ def test_reflector_rejects_overrides_to_server_credentials():
         "/reflect", json={"prompt": "Q", "option_count": 2, "generation_options": with_headers}
     )
     assert response.status_code == 422
-    server.reflector.revise_query.assert_not_called()
+    server.reflector.request_revision.assert_not_called()
 
 
 @pytest.mark.parametrize(

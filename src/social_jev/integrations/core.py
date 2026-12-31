@@ -145,9 +145,9 @@ class ComputeProvider(ABC):
                     client = RemoteInferenceClient(endpoint, token)
                     startup.callback(client.close)
                     if client.wait_until_ready() == "reflector":
-                        from ..optim import RemoteReflector  # noqa: PLC0415
+                        from ..optim import Reflector  # noqa: PLC0415
 
-                        model = RemoteReflector(client)
+                        model = Reflector(client, endpoint=client.endpoint)
                     else:
                         model = SocialJev(None, client)
                     print(
@@ -308,7 +308,7 @@ class RemoteInferenceClient:
                 for prediction in predictions:
                     yield prediction
 
-    def revise_query(self, prompt: str, option_count: int, **generation_options) -> bytes:
+    def submit_reflection(self, prompt: str, option_count: int, **generation_options) -> bytes:
         """Send a reflection prompt and return the serialized query."""
         request = ReflectionRequest(
             prompt=prompt, option_count=option_count, generation_options=generation_options
@@ -464,7 +464,7 @@ class RemoteInferenceServer:
                 404, InvalidRequestError("This endpoint serves a SocialJev model.")
             )
         return await asyncio.to_thread(
-            self.reflector.revise_query,
+            self.reflector.request_revision,
             request.prompt,
             request.option_count,
             **request.generation_options,
