@@ -385,8 +385,12 @@ def get_proposer_kwargs(kwargs):
 
 def make_default_proposer(template, model_kwargs):
     """Use Instructor to validate and retry invalid OpenRouter rewrites."""
-    reflector = Reflector.from_provider(DEFAULT_REFLECTION_MODEL, **model_kwargs)
+    provider_kwargs = dict(model_kwargs)
+    max_retries = provider_kwargs.pop("max_retries", None)
+    reflector = Reflector.from_provider(DEFAULT_REFLECTION_MODEL, **provider_kwargs)
     reflector.bind_reflection_prompt_template(template)
+    if max_retries is not None:
+        reflector.bind_lm_kwargs({"max_retries": max_retries})
 
     def propose(candidate, reflective_dataset, components_to_update):
         proposal, _ = reflector.reflect(candidate, reflective_dataset, components_to_update)
