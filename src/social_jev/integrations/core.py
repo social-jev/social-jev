@@ -477,6 +477,8 @@ class RemoteInferenceServer:
         if self.model is None:
             return exception_response(404, InvalidRequestError("This endpoint serves a reflector."))
         try:
+            # Even for synchronous callers, await inference so the server can
+            # handle other requests while this batch is running.
             return await self.model.aquery(requests)
         except InvalidRequestError as error:
             return exception_response(422, error)
