@@ -1,6 +1,6 @@
 """Benchmark local reflection on a CCDV patent sample with train and validation splits.
 
-Run with uv run python scripts/benchmarks/local_reflector.py sample.json.
+Run with uv run --extra optim --extra vllm python scripts/benchmarks/local_reflector.py sample.json.
 Add --modal to run on a rented H100. Add --dflash to enable speculative decoding.
 """
 
