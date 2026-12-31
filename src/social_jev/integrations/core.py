@@ -32,6 +32,7 @@ from ..exceptions import (
     format_failures,
 )
 from ..http import HttpClient
+from ..model import SocialJev
 from ..queue import InferenceQueue, Submission
 from ..types import QueryResult, Request
 from .utils import delete_authentication_token, load_authentication_token
@@ -39,7 +40,6 @@ from .utils import delete_authentication_token, load_authentication_token
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from ..model import SocialJev
     from ..optim import Reflector
 
 
@@ -133,7 +133,6 @@ class ComputeProvider(ABC):
         def decorate(function):
             @wraps(function)
             def deploy_model(*args, **kwargs):
-                from ..model import SocialJev  # noqa: PLC0415
                 from .utils import save_authentication_token  # noqa: PLC0415
 
                 serialized_call = cloudpickle.dumps((function, args, kwargs))
@@ -434,7 +433,7 @@ class RemoteInferenceServer:
         if inspect.isawaitable(model):
             model = await model
         del self.serialized_call
-        if hasattr(model, "aquery"):
+        if isinstance(model, SocialJev):
             self.model = model
         else:
             from ..optim import Reflector  # noqa: PLC0415

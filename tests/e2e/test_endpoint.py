@@ -6,7 +6,7 @@ import socket
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Thread
-from typing import cast
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import aiohttp
@@ -321,11 +321,22 @@ def test_remote_queries_do_not_follow_redirects(serve_locally):
         client.close()
 
 
+def test_endpoint_rejects_an_unrelated_object_with_aquery():
+    def load_model():
+        return SimpleNamespace(aquery=None)
+
+    server = RemoteInferenceServer(cloudpickle.dumps((load_model, (), {})), "token", Mock())
+    with (
+        pytest.raises(DeploymentError, match="SocialJev model or a Reflector"),
+        TestClient(server.app),
+    ):
+        pytest.fail("The endpoint accepted an invalid model")
+
+
 def test_async_requests_overlap_and_keep_their_order(serve_locally):
     from social_jev.types import QueryResult  # noqa: PLC0415
 
-    class AsyncModel:
-        engine = Mock(aprocess=True)
+    class AsyncEngine:
         active = 0
         peak = 0
 
@@ -334,12 +345,14 @@ def test_async_requests_overlap_and_keep_their_order(serve_locally):
             self.peak = max(self.peak, self.active)
             await asyncio.sleep(0.01)
             self.active -= 1
-            return [[QueryResult(choice=r.state, probabilities={r.state: 1})] for r in requests]
+            for request in requests:
+                yield [QueryResult(choice=request.state, probabilities={request.state: 1})]
 
         def stop(self):
             pass
 
-    server = RemoteInferenceServer(cloudpickle.dumps((AsyncModel, (), {})), "token", Mock())
+    call = cloudpickle.dumps((SocialJev, (None, AsyncEngine()), {}))
+    server = RemoteInferenceServer(call, "token", Mock())
     serve_locally(server.app)
 
     async def query_concurrently():
@@ -349,7 +362,8 @@ def test_async_requests_overlap_and_keep_their_order(serve_locally):
         ]
         results = await asyncio.gather(*(model.aquery(r) for r in requests))
         assert [result[0][0].choice for result in results] == ["0", "1", "2"]
-        assert cast("AsyncModel", server.model).peak == 3
+        assert isinstance(server.model, SocialJev)
+        assert server.model.engine.peak == 3
         streamed = [result async for result in model.aquery(iter(requests), streaming=True)]
         assert streamed == results[0] + results[1] + results[2]
         assert list(model.query(iter(requests), streaming=True)) == streamed
