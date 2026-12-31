@@ -6,7 +6,7 @@ import socket
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Thread
-from typing import cast
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import aiohttp
@@ -78,16 +78,8 @@ async def check_query_modes(client, requests, expected):
     assert [row async for row in client.aquery(requests, streaming=True)] == expected
 
 
-def test_endpoint_decorator_queries_and_evaluation_match_local_model(
-    checkpoint, monkeypatch, tmp_path, capsys, serve_locally
-):
-    local = SocialJev.from_pretrained(checkpoint)
-    query = Query(text="Q", options=["A", "B"])
-    requests = [Request(state="S", queries=[query, query]), Request(state="R", queries=[query])]
-
-    expected = local.query(requests)
-    asyncio.run(check_query_modes(local, requests, expected))
-    local.stop()
+@pytest.fixture
+def local_endpoint(monkeypatch, tmp_path, capsys, serve_locally):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     shutdown = Mock()
 
@@ -109,7 +101,20 @@ def test_endpoint_decorator_queries_and_evaluation_match_local_model(
             serve_locally(server.app)
             return "https://endpoint.test"
 
-    provider = LocalEndpoint()
+    return LocalEndpoint(), shutdown
+
+
+def test_endpoint_decorator_queries_and_evaluation_match_local_model(
+    checkpoint, capsys, local_endpoint
+):
+    local = SocialJev.from_pretrained(checkpoint)
+    query = Query(text="Q", options=["A", "B"])
+    requests = [Request(state="S", queries=[query, query]), Request(state="R", queries=[query])]
+
+    expected = local.query(requests)
+    asyncio.run(check_query_modes(local, requests, expected))
+    local.stop()
+    provider, shutdown = local_endpoint
 
     @provider.endpoint()
     def load_model(path):
@@ -134,8 +139,62 @@ def test_endpoint_decorator_queries_and_evaluation_match_local_model(
     assert load_authentication_token(model.endpoint)
 
 
+def test_deployed_reflector_preserves_optimization_settings_and_reconnects(local_endpoint):
+    pytest.importorskip("async_gepa")
+    from social_jev.optim import Reflector  # noqa: PLC0415
+
+    provider, shutdown = local_endpoint
+
+    @provider.endpoint()
+    def load_reflector():
+        def create(*, response_model, messages, context, temperature, max_retries):
+            assert messages == [{"role": "user", "content": 'Rewrite ["feedback"]'}]
+            assert temperature == 0.2
+            assert max_retries == 2
+            assert context == {"option_count": 2}
+            return response_model.model_validate(
+                {"text": "Improved", "options": ["A", "B"]}, context=context
+            )
+
+        return Reflector(Mock(create=create))
+
+    reflector = load_reflector()
+    assert type(reflector) is Reflector
+    assert reflector.endpoint == "https://endpoint.test"
+    reflector.bind_reflection_prompt_template("Rewrite <side_info>")
+    reflector.bind_lm_kwargs({"temperature": 0.2})
+    candidate = {"query": Query("Original", ["A", "B"]).model_dump_json()}
+    proposal, strategy = reflector.reflect(candidate, {"query": ["feedback"]}, ["query"])
+    assert strategy is reflector
+    assert Query.model_validate_json(proposal.new_texts["query"]) == Query("Improved", ["A", "B"])
+    reflector.client.close()
+    shutdown.assert_not_called()
+
+    reconnected = Reflector.from_endpoint(reflector.endpoint + "/")
+    assert type(reconnected) is Reflector
+    assert reconnected.endpoint == reflector.endpoint
+    reconnected.stop()
+    reconnected.stop()
+    shutdown.assert_called_once()
+    with pytest.raises(InferenceError, match="stopped"):
+        reconnected.reflect(candidate, {"query": []}, ["query"])
+
+
+def test_reflector_rejects_overrides_to_server_credentials():
+    server = RemoteInferenceServer(b"", "secret", Mock())
+    server.reflector = Mock()
+    with_headers = {"extra_headers": {"Authorization": "other"}}
+    client = TestClient(server.app, headers={"X-Api-Key": "secret"})
+    response = client.post(
+        "/reflect", json={"prompt": "Q", "option_count": 2, "generation_options": with_headers}
+    )
+    assert response.status_code == 422
+    server.reflector.request_revision.assert_not_called()
+
+
 @pytest.mark.parametrize(
-    ("path", "method"), [("/ready", "GET"), ("/query", "POST"), ("/stop", "POST")]
+    ("path", "method"),
+    [("/ready", "GET"), ("/query", "POST"), ("/reflect", "POST"), ("/stop", "POST")],
 )
 @pytest.mark.parametrize("token", [None, "wrong"])
 def test_all_routes_require_authentication(checkpoint, path, method, token):
@@ -262,11 +321,40 @@ def test_remote_queries_do_not_follow_redirects(serve_locally):
         client.close()
 
 
+def test_endpoint_rejects_an_unrelated_object_with_aquery():
+    def load_model():
+        return SimpleNamespace(aquery=None)
+
+    server = RemoteInferenceServer(cloudpickle.dumps((load_model, (), {})), "token", Mock())
+    with (
+        pytest.raises(DeploymentError, match="SocialJev model or a Reflector"),
+        TestClient(server.app),
+    ):
+        pytest.fail("The endpoint accepted an invalid model")
+
+
+@pytest.mark.parametrize("model_type", ["social-jev", "reflector"])
+def test_endpoint_rejects_an_existing_deployment_without_stopping_it(monkeypatch, model_type):
+    model = (
+        SocialJev
+        if model_type == "social-jev"
+        else pytest.importorskip("social_jev.optim").Reflector
+    )
+    client = Mock(endpoint="https://existing.test")
+    monkeypatch.setattr(
+        "social_jev.integrations.core.RemoteInferenceClient", Mock(return_value=client)
+    )
+    call = cloudpickle.dumps((model.from_endpoint, (client.endpoint,), {}))
+    server = RemoteInferenceServer(call, "token", Mock())
+    with pytest.raises(DeploymentError, match="already deployed"), TestClient(server.app):
+        pytest.fail("The endpoint accepted an existing deployment")
+    client.stop.assert_not_called()
+
+
 def test_async_requests_overlap_and_keep_their_order(serve_locally):
     from social_jev.types import QueryResult  # noqa: PLC0415
 
-    class AsyncModel:
-        engine = Mock(aprocess=True)
+    class AsyncEngine:
         active = 0
         peak = 0
 
@@ -275,12 +363,14 @@ def test_async_requests_overlap_and_keep_their_order(serve_locally):
             self.peak = max(self.peak, self.active)
             await asyncio.sleep(0.01)
             self.active -= 1
-            return [[QueryResult(choice=r.state, probabilities={r.state: 1})] for r in requests]
+            for request in requests:
+                yield [QueryResult(choice=request.state, probabilities={request.state: 1})]
 
         def stop(self):
             pass
 
-    server = RemoteInferenceServer(cloudpickle.dumps((AsyncModel, (), {})), "token", Mock())
+    call = cloudpickle.dumps((SocialJev, (None, AsyncEngine()), {}))
+    server = RemoteInferenceServer(call, "token", Mock())
     serve_locally(server.app)
 
     async def query_concurrently():
@@ -290,7 +380,8 @@ def test_async_requests_overlap_and_keep_their_order(serve_locally):
         ]
         results = await asyncio.gather(*(model.aquery(r) for r in requests))
         assert [result[0][0].choice for result in results] == ["0", "1", "2"]
-        assert cast("AsyncModel", server.model).peak == 3
+        assert isinstance(server.model, SocialJev)
+        assert server.model.engine.peak == 3
         streamed = [result async for result in model.aquery(iter(requests), streaming=True)]
         assert streamed == results[0] + results[1] + results[2]
         assert list(model.query(iter(requests), streaming=True)) == streamed
@@ -468,7 +559,7 @@ def test_provider_failure_does_not_exit_the_http_server(monkeypatch):
             ready = client.get("/ready")
             assert ready.status_code == 200
             assert ready.headers["content-type"] == "application/json"
-            assert ready.json() == {"ready": True}
+            assert ready.json() == {"ready": True, "model_type": "social-jev"}
 
             accepted = client.post("/stop")
             assert accepted.status_code == 202
@@ -658,7 +749,7 @@ def test_remote_proxy_settings_do_not_enable_destination_credentials(
     @app.get("/ready")
     async def ready(request: HttpRequest):
         received.append((request.headers.get("authorization"), request.headers.get("x-api-key")))
-        return {"ready": True}
+        return {"ready": True, "model_type": "social-jev"}
 
     serve_locally(app)
     client = RemoteInferenceClient("https://endpoint.test", "test")
@@ -731,6 +822,9 @@ def test_endpoint_startup_reports_why_it_failed():
         with pytest.raises(DeploymentError, match="within 0s"):
             client.wait_until_ready(timeout=0)
         with pytest.raises(DeploymentError, match="stopping"):
+            client.wait_until_ready()
+        client.client.request = AsyncMock(return_value=b'{"ready":true}')
+        with pytest.raises(DeploymentError, match="model type"):
             client.wait_until_ready()
     finally:
         client.close()

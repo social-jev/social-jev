@@ -572,14 +572,8 @@ class SocialJev:
             >>> results = model.query(requests)  # doctest: +SKIP
         """
         from .integrations.core import RemoteInferenceClient  # noqa: PLC0415
-        from .integrations.utils import load_authentication_token  # noqa: PLC0415
 
-        return cls(
-            None,
-            RemoteInferenceClient(
-                endpoint, token if token is not None else load_authentication_token(endpoint)
-            ),
-        )
+        return cls(None, RemoteInferenceClient(endpoint, token))
 
     @property
     def endpoint(self) -> str | None:

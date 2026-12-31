@@ -94,7 +94,9 @@ class Reflector:
     Pass the reflector to SocialJev.optimize() as reflection_strategy.
 
     Args:
-        client: A synchronous Instructor client.
+        client: A synchronous Instructor client or a RemoteInferenceClient.
+        endpoint: The HTTPS address of a managed reflector. Leave unset for
+            Instructor clients, including those connecting to a chat server.
 
     Examples:
         Optimize the wording of a query and its options using a hosted
@@ -117,11 +119,14 @@ class Reflector:
     independent = True
     """GEPA can request several rewrites concurrently."""
 
-    def __init__(self, client):
+    def __init__(self, client, *, endpoint: str | None = None):
         self.client = client
+        self.endpoint = endpoint
         self.server = None
         self.template = REFLECTION_PROMPT_TEMPLATE
-        self.request_options = {}
+        self.generation_options = {}
+
+    # --- Model loading and shutdown ------------------------------------------
 
     @classmethod
     def from_pretrained(cls, model: str, *, mode=None, **kwargs) -> Reflector:
@@ -186,7 +191,8 @@ class Reflector:
             A reflector for use with SocialJev.optimize().
 
         Raises:
-            ConfigurationError: Instructor cannot configure the provider or model.
+            instructor.core.exceptions.ConfigurationError: Instructor cannot
+                configure the provider or model.
 
         Examples:
             Use GLM-5.3-Flash through OpenRouter. Requires OPENROUTER_API_KEY.
@@ -201,43 +207,90 @@ class Reflector:
         return cls(instructor.from_provider(model, **kwargs))
 
     @classmethod
-    def from_endpoint(
-        cls, endpoint: str, *, model: str, api_key: str | None = None, mode=None
-    ) -> Reflector:
-        """Connect to an existing OpenAI-compatible chat endpoint.
+    def from_endpoint(cls, endpoint: str, *, model: str | None = None, **kwargs) -> Reflector:
+        """Connect to a deployed reflector or an OpenAI-compatible chat server.
 
-        The server must already be running. Calling stop() closes the
-        client and leaves the server running.
+        For a reflector deployed with endpoint(), pass its URL. Calling stop()
+        shuts down the deployment for everyone using it. For an external chat
+        server, also pass model. Calling stop() then closes only your client.
 
         Args:
-            endpoint: API base URL, including /v1 when required.
-            model: Name of the model served by the endpoint.
-            api_key: API key for endpoints that require authentication.
-            mode: Instructor response mode. Defaults to JSON_SCHEMA.
+            endpoint: HTTPS deployment address or chat API base URL.
+            model: Model name for an external chat server.
+            **kwargs: For a deployed reflector, token defaults to the token
+                cached on this machine. For a chat server, supply api_key if
+                required and mode to override Instructor's JSON_SCHEMA mode.
 
         Returns:
             A reflector for use with SocialJev.optimize().
 
         Raises:
-            ConfigurationError: Instructor cannot configure the client.
+            social_jev.exceptions.ConfigurationError: The deployment URL is
+                not HTTPS or no token is available.
+            instructor.core.exceptions.ConfigurationError: Instructor cannot
+                configure the chat client.
 
         Examples:
-            Connect to Qwen running on a local vLLM server.
+            Reconnect to a reflector deployed from this machine.
 
             >>> from social_jev.optim import Reflector
+            >>> reflector = Reflector.from_endpoint(endpoint)  # doctest: +SKIP
+
+            Connect to Qwen running on a local vLLM server.
+
             >>> reflector = Reflector.from_endpoint(  # doctest: +SKIP
             ...     "http://localhost:8001/v1",
             ...     model="Qwen/Qwen3.5-9B",
             ... )
         """
+        if model is None:
+            from .integrations.core import RemoteInferenceClient  # noqa: PLC0415
+
+            client = RemoteInferenceClient(endpoint, **kwargs)
+            return cls(client, endpoint=client.endpoint)
+
         import instructor  # noqa: PLC0415
 
         return cls.from_provider(
             f"openai/{model}",
             base_url=endpoint,
-            api_key=api_key or "EMPTY",
-            mode=mode or instructor.Mode.JSON_SCHEMA,
+            api_key=kwargs.pop("api_key", None) or "EMPTY",
+            mode=kwargs.pop("mode", None) or instructor.Mode.JSON_SCHEMA,
+            **kwargs,
         )
+
+    def stop(self):
+        """Release the reflector and shut down any server it manages.
+
+        For a reflector deployed with endpoint(), this stops the deployment
+        for everyone using it. For an external provider or chat server,
+        only the local client is closed.
+
+        Examples:
+            Release a locally loaded reflector after optimization.
+
+            >>> try:  # doctest: +SKIP
+            ...     result = model.optimize(
+            ...         query=query,
+            ...         trainset=trainset,
+            ...         reflection_strategy=reflector,
+            ...     )
+            ... finally:
+            ...     reflector.stop()
+        """
+        if self.endpoint is not None:
+            self.client.stop()
+            return
+
+        try:
+            close = getattr(self.client.client, "close", None)
+            if close is not None:
+                close()
+        finally:
+            if self.server is not None:
+                self.server.stop()
+
+    # --- Query optimization --------------------------------------------------
 
     def bind_reflection_prompt_template(self, template):
         """Use the query template supplied to optimize()."""
@@ -247,32 +300,33 @@ class Reflector:
 
     def bind_lm_kwargs(self, lm_kwargs):
         """Apply generation settings supplied through reflection_lm_kwargs."""
-        self.request_options = dict(lm_kwargs or {})
+        self.generation_options = dict(lm_kwargs or {})
 
     def reflect(self, candidate, reflective_dataset, components_to_update):  # noqa: ARG002
         """Revise the query and its options using evaluation feedback."""
         current = Query.model_validate_json(candidate["query"])
         prompt = render_reflection_prompt(self.template, candidate, reflective_dataset)
-        options = {"max_retries": 2, **self.request_options}
-        revised = self.client.create(
-            response_model=ReflectedQuery,
-            messages=[{"role": "user", "content": prompt}],
-            context={"option_count": len(current.options)},
-            **options,
-        )
+        generation_options = {"max_retries": 2, **self.generation_options}
+        revised = self.request_revision(prompt, len(current.options), **generation_options)
         return ReflectionProposal(
             new_texts={"query": revised.model_dump_json()}, prompts={"query": prompt}
         ), self
 
-    def stop(self):
-        """Close the client and stop the server if from_pretrained() started it."""
-        try:
-            close = getattr(self.client.client, "close", None)
-            if close is not None:
-                close()
-        finally:
-            if self.server is not None:
-                self.server.stop()
+    def request_revision(
+        self, prompt: str, option_count: int, **generation_options
+    ) -> ReflectedQuery:
+        """Request a revised query with the same number of options."""
+        context = {"option_count": option_count}
+        if self.endpoint is not None:
+            response = self.client.submit_reflection(prompt, option_count, **generation_options)
+            return ReflectedQuery.model_validate_json(response, context=context)
+
+        return self.client.create(
+            response_model=ReflectedQuery,
+            messages=[{"role": "user", "content": prompt}],
+            context=context,
+            **generation_options,
+        )
 
 
 # --- GEPA scheduling and candidate generation --------------------------------

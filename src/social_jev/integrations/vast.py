@@ -44,8 +44,8 @@ class VastAI(ComputeProvider):
     is optional and happens only after confirmed result delivery. Failed
     deliveries retain the result and stop the instance.
 
-    Use @VastAI(...).endpoint() on a function returning a SocialJev model to
-    deploy an HTTPS inference server instead. It remains running until
+    Use @VastAI(...).endpoint() on a function returning a SocialJev model or
+    Reflector to deploy an HTTPS endpoint. It remains running until
     model.stop(), which applies on_completion. This uses the base image's
     Cloudflare tunnel. Custom images must provide the cloudflared executable.
 

@@ -21,8 +21,8 @@ class Modal(ComputeProvider):
     Files saved to explicitly mounted volumes remain available after the
     job finishes. No persistent volume is created automatically.
 
-    Use @Modal(...).endpoint() on a function returning a SocialJev model to
-    deploy an HTTPS inference server instead. One GPU container stays running,
+    Use @Modal(...).endpoint() on a function returning a SocialJev model or
+    Reflector to deploy an HTTPS endpoint. One GPU container stays running,
     including between requests, until model.stop() stops the deployment.
 
     Prerequisites:
