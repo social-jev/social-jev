@@ -117,6 +117,9 @@ class Reflector:
     independent = True
     """GEPA can request several rewrites concurrently."""
 
+    endpoint: str | None = None
+    """The HTTPS address of a reflector deployed with endpoint(), if any."""
+
     def __init__(self, client):
         self.client = client
         self.server = None
@@ -201,42 +204,53 @@ class Reflector:
         return cls(instructor.from_provider(model, **kwargs))
 
     @classmethod
-    def from_endpoint(
-        cls, endpoint: str, *, model: str, api_key: str | None = None, mode=None
-    ) -> Reflector:
-        """Connect to an existing OpenAI-compatible chat endpoint.
+    def from_endpoint(cls, endpoint: str, *, model: str | None = None, **kwargs) -> Reflector:
+        """Connect to a deployed reflector or an OpenAI-compatible chat server.
 
-        The server must already be running. Calling stop() closes the
-        client and leaves the server running.
+        For a reflector deployed with endpoint(), pass its URL. Calling stop()
+        shuts down the deployment for everyone using it. For an external chat
+        server, also pass model. Calling stop() then closes only your client.
 
         Args:
-            endpoint: API base URL, including /v1 when required.
-            model: Name of the model served by the endpoint.
-            api_key: API key for endpoints that require authentication.
-            mode: Instructor response mode. Defaults to JSON_SCHEMA.
+            endpoint: HTTPS deployment address or chat API base URL.
+            model: Model name for an external chat server.
+            **kwargs: For a deployed reflector, token defaults to the token
+                cached on this machine. For a chat server, supply api_key if
+                required and mode to override Instructor's JSON_SCHEMA mode.
 
         Returns:
             A reflector for use with SocialJev.optimize().
 
         Raises:
-            ConfigurationError: Instructor cannot configure the client.
+            ConfigurationError: The deployment URL is not HTTPS, no token is
+                available or Instructor cannot configure the chat client.
 
         Examples:
-            Connect to Qwen running on a local vLLM server.
+            Reconnect to a reflector deployed from this machine.
 
             >>> from social_jev.optim import Reflector
+            >>> reflector = Reflector.from_endpoint(endpoint)  # doctest: +SKIP
+
+            Connect to Qwen running on a local vLLM server.
+
             >>> reflector = Reflector.from_endpoint(  # doctest: +SKIP
             ...     "http://localhost:8001/v1",
             ...     model="Qwen/Qwen3.5-9B",
             ... )
         """
+        if model is None:
+            from .integrations.core import RemoteInferenceClient  # noqa: PLC0415
+
+            return RemoteReflector(RemoteInferenceClient(endpoint, **kwargs))
+
         import instructor  # noqa: PLC0415
 
         return cls.from_provider(
             f"openai/{model}",
             base_url=endpoint,
-            api_key=api_key or "EMPTY",
-            mode=mode or instructor.Mode.JSON_SCHEMA,
+            api_key=kwargs.pop("api_key", None) or "EMPTY",
+            mode=kwargs.pop("mode", None) or instructor.Mode.JSON_SCHEMA,
+            **kwargs,
         )
 
     def bind_reflection_prompt_template(self, template):
@@ -254,18 +268,22 @@ class Reflector:
         current = Query.model_validate_json(candidate["query"])
         prompt = render_reflection_prompt(self.template, candidate, reflective_dataset)
         options = {"max_retries": 2, **self.request_options}
-        revised = self.client.create(
-            response_model=ReflectedQuery,
-            messages=[{"role": "user", "content": prompt}],
-            context={"option_count": len(current.options)},
-            **options,
-        )
+        revised = self.revise_query(prompt, len(current.options), **options)
         return ReflectionProposal(
             new_texts={"query": revised.model_dump_json()}, prompts={"query": prompt}
         ), self
 
+    def revise_query(self, prompt: str, option_count: int, **generation_options) -> ReflectedQuery:
+        """Generate a revision that preserves the number of options."""
+        return self.client.create(
+            response_model=ReflectedQuery,
+            messages=[{"role": "user", "content": prompt}],
+            context={"option_count": option_count},
+            **generation_options,
+        )
+
     def stop(self):
-        """Close the client and stop the server if from_pretrained() started it."""
+        """Close the client and stop any local server or managed deployment."""
         try:
             close = getattr(self.client.client, "close", None)
             if close is not None:
@@ -273,6 +291,23 @@ class Reflector:
         finally:
             if self.server is not None:
                 self.server.stop()
+
+
+class RemoteReflector(Reflector):
+    """A reflector that sends each revision request to a managed deployment."""
+
+    def __init__(self, client):
+        super().__init__(client)
+        self.endpoint = client.endpoint
+
+    def revise_query(self, prompt: str, option_count: int, **generation_options) -> ReflectedQuery:
+        """Request a revision using the current optimization's generation settings."""
+        response = self.client.revise_query(prompt, option_count, **generation_options)
+        return ReflectedQuery.model_validate_json(response, context={"option_count": option_count})
+
+    def stop(self):
+        """Request shutdown of the remote reflector for all clients."""
+        self.client.stop()
 
 
 # --- GEPA scheduling and candidate generation --------------------------------

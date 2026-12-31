@@ -1,4 +1,4 @@
-"""Whole-function execution shared by rented compute providers."""
+"""Remote jobs and model endpoints shared by compute providers."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 import aiohttp
 import cloudpickle
 import orjson
-from pydantic import TypeAdapter
+from pydantic import BaseModel, JsonValue, TypeAdapter, field_validator
 
 from ..engine import InferenceEngine
 from ..exceptions import (
@@ -34,12 +34,13 @@ from ..exceptions import (
 from ..http import HttpClient
 from ..queue import InferenceQueue, Submission
 from ..types import QueryResult, Request
-from .utils import delete_authentication_token
+from .utils import delete_authentication_token, load_authentication_token
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from ..model import SocialJev
+    from ..optim import Reflector
 
 
 # --- Remote jobs and compute providers ---------------------------------------
@@ -94,13 +95,13 @@ class ComputeProvider(ABC):
     def endpoint(self) -> Callable:
         """Deploy a model once and reuse it across calls and clients.
 
-        The decorated function must return a SocialJev model. Calling it
+        The decorated function must return a SocialJev model or a Reflector. Calling it
         starts a deployment and caches the endpoint token on this machine.
         The deployment keeps running after the client exits.
 
         Returns:
             A decorator that turns the model factory into a function returning
-            a connected SocialJev client.
+            a connected client of the same type.
 
         Raises:
             DeploymentError: The endpoint fails to become ready during startup.
@@ -118,6 +119,15 @@ class ComputeProvider(ABC):
             ...     results = model.query(requests)
             ... finally:
             ...     model.stop()
+
+            Deploy a reflector for use with model.optimize().
+
+            >>> from social_jev.optim import Reflector
+            >>> @Modal().endpoint()
+            ... def deploy_reflector():
+            ...     return Reflector.from_pretrained("Qwen/Qwen3.5-9B")
+            >>> reflector = deploy_reflector()  # doctest: +SKIP
+            >>> reflector.stop()  # doctest: +SKIP
         """
 
         def decorate(function):
@@ -132,11 +142,17 @@ class ComputeProvider(ABC):
                     endpoint = self.deploy_endpoint(serialized_call, token, startup=startup)
                     startup.callback(delete_authentication_token, endpoint)
                     save_authentication_token(endpoint, token)
-                    model = SocialJev.from_endpoint(endpoint, token=token)
-                    startup.callback(model.engine.close)
-                    model.engine.wait_until_ready()
+                    client = RemoteInferenceClient(endpoint, token)
+                    startup.callback(client.close)
+                    if client.wait_until_ready() == "reflector":
+                        from ..optim import RemoteReflector  # noqa: PLC0415
+
+                        model = RemoteReflector(client)
+                    else:
+                        model = SocialJev(None, client)
                     print(
-                        f"Endpoint ready: {endpoint}\nCall model.stop() to stop this deployment.",
+                        f"Endpoint ready: {endpoint}\n"
+                        "Call stop() on the client to stop this deployment.",
                         flush=True,
                     )
                     startup.pop_all()
@@ -197,8 +213,47 @@ REQUEST_LIST = TypeAdapter(list[Request])
 QUERY_RESULTS = TypeAdapter(list[list[QueryResult]])
 
 
+class ReflectionRequest(BaseModel):
+    """One rendered GEPA prompt and its generation settings."""
+
+    prompt: str
+    option_count: int
+    generation_options: dict[str, JsonValue]
+
+    @field_validator("generation_options")
+    @classmethod
+    def validate_generation_options(cls, options):
+        """Keep credentials, model selection and HTTP settings under server control."""
+        supported = {
+            "temperature",
+            "top_p",
+            "max_tokens",
+            "max_completion_tokens",
+            "seed",
+            "stop",
+            "frequency_penalty",
+            "presence_penalty",
+            "reasoning_effort",
+            "max_retries",
+            "extra_body",
+        }
+        if unsupported := options.keys() - supported:
+            message = f"Unsupported remote generation settings: {', '.join(sorted(unsupported))}"
+            raise ValueError(message)
+        extra = options.get("extra_body", {})
+        if not isinstance(extra, dict) or extra.keys() - {
+            "chat_template_kwargs",
+            "top_k",
+            "min_p",
+            "repetition_penalty",
+        }:
+            message = "Use extra_body for chat_template_kwargs, top_k, min_p or repetition_penalty."
+            raise ValueError(message)
+        return options
+
+
 class RemoteInferenceClient:
-    """A local client for a remotely hosted SocialJev model."""
+    """An authenticated client for a SocialJev model or reflector."""
 
     submission_settings = (
         "SUBMISSION_BATCH_SIZE",
@@ -207,11 +262,13 @@ class RemoteInferenceClient:
         "MAX_CONCURRENT_SUBMISSIONS",
     )
 
-    def __init__(self, endpoint: str, token: str):
+    def __init__(self, endpoint: str, token: str | None = None):
         self.endpoint = endpoint.rstrip("/")
         if urlsplit(self.endpoint).scheme != "https":
             message = "Remote endpoints require HTTPS"
             raise ConfigurationError(message)
+        if token is None:
+            token = load_authentication_token(self.endpoint)
         # HF Jobs consumes Authorization before forwarding requests.
         inference_config = InferenceEngine.Config.from_environment(self.submission_settings)
         self.queue = InferenceQueue(
@@ -227,6 +284,9 @@ class RemoteInferenceClient:
 
     async def submit_requests(self, requests):
         """Send complete requests to the endpoint and read the answers in request order."""
+        if isinstance(requests, ReflectionRequest):
+            body = requests.model_dump_json().encode()
+            return [await self.client.request("POST", "reflect", body=body)]
         body = orjson.dumps(REQUEST_LIST.dump_python(requests))
         response = await self.client.request("POST", "query", body=body)
         return QUERY_RESULTS.validate_json(response)
@@ -248,26 +308,45 @@ class RemoteInferenceClient:
                 for prediction in predictions:
                     yield prediction
 
-    def wait_until_ready(self, timeout: float = 1800) -> None:
-        """Poll the endpoint until its model is ready or the startup deadline expires."""
+    def revise_query(self, prompt: str, option_count: int, **generation_options) -> bytes:
+        """Send a reflection prompt and return the serialized query."""
+        request = ReflectionRequest(
+            prompt=prompt, option_count=option_count, generation_options=generation_options
+        )
+        submission = Submission(payload=request, prompt_count=1, token_count=0)
+        (response,) = self.queue.submit(iter([[submission]]))
+        return response
+
+    def wait_until_ready(self, timeout: float = 1800) -> str:
+        """Wait for the deployment and return the type of model it serves."""
         deadline = monotonic() + timeout
+        gateway_errors = {502, 503, 504}
+        retryable_errors = (
+            aiohttp.ClientResponseError,
+            aiohttp.ClientConnectionError,
+            TimeoutError,
+        )
         while monotonic() < deadline:
             try:
                 response = asyncio.run_coroutine_threadsafe(
                     self.client.request("GET", "ready", timeout=10), self.queue.loop
                 ).result()
-            except aiohttp.ClientResponseError as error:
-                if error.status not in {502, 503, 504}:
+            except retryable_errors as error:
+                if (
+                    isinstance(error, aiohttp.ClientResponseError)
+                    and error.status not in gateway_errors
+                ):
                     raise
                 sleep(1)
                 continue
-            except (aiohttp.ClientConnectionError, TimeoutError):
-                sleep(1)
-                continue
-            if orjson.loads(response)["ready"]:
-                return
-            message = f"Endpoint is stopping: {self.endpoint}"
-            raise DeploymentError(message)
+            status = orjson.loads(response)
+            if not status["ready"]:
+                message = f"Endpoint is stopping: {self.endpoint}"
+                raise DeploymentError(message)
+            if status.get("model_type") not in {"social-jev", "reflector"}:
+                message = "Unknown endpoint model type. Check the remote SocialJev version."
+                raise DeploymentError(message)
+            return status["model_type"]
         message = f"Endpoint {self.endpoint} was not ready within {timeout}s. Check provider logs."
         raise DeploymentError(message)
 
@@ -319,7 +398,8 @@ class RemoteInferenceServer:
 
         self.serialized_call = serialized_call
         self.stop_deployment = stop_deployment
-        self.model: SocialJev
+        self.model: SocialJev | None = None
+        self.reflector: Reflector | None = None
         self.stopping = False
 
         def authentication(x_api_key: str = Header(default="")):
@@ -327,7 +407,7 @@ class RemoteInferenceServer:
                 raise HTTPException(status_code=401, detail="Invalid endpoint token")
 
         self.app = FastAPI(
-            lifespan=self.lifespan,
+            lifespan=self.load_model,
             docs_url=None,
             redoc_url=None,
             openapi_url=None,
@@ -343,28 +423,59 @@ class RemoteInferenceServer:
 
         self.app.get("/ready")(self.ready)
         self.app.post("/query")(self.query)
+        self.app.post("/reflect")(self.reflect)
         self.app.post("/stop")(self.stop)
 
     @asynccontextmanager
-    async def lifespan(self, _app):
+    async def load_model(self, _app):
         """Load the model once at startup and release it when the server exits."""
         function, args, kwargs = cloudpickle.loads(self.serialized_call)
         model = await asyncio.to_thread(function, *args, **kwargs)
-        self.model = await model if inspect.isawaitable(model) else model
+        if inspect.isawaitable(model):
+            model = await model
         del self.serialized_call
+        if hasattr(model, "aquery"):
+            self.model = model
+        else:
+            from ..optim import Reflector  # noqa: PLC0415
+
+            if not isinstance(model, Reflector):
+                message = "The endpoint factory must return a SocialJev model or a Reflector."
+                raise DeploymentError(message)
+            self.reflector = model
         try:
             yield
         finally:
-            await asyncio.to_thread(self.model.stop)
+            await asyncio.to_thread(model.stop)
 
     async def ready(self):
         """Report whether the deployment is still accepting requests."""
-        return {"ready": not self.stopping}
+        return {
+            "ready": not self.stopping,
+            "model_type": "reflector" if self.reflector is not None else "social-jev",
+        }
+
+    async def reflect(self, request: ReflectionRequest):
+        """Generate a revision without blocking other requests to the endpoint."""
+        if self.stopping:
+            return exception_response(503, DeploymentError("Endpoint is stopping"))
+        if self.reflector is None:
+            return exception_response(
+                404, InvalidRequestError("This endpoint serves a SocialJev model.")
+            )
+        return await asyncio.to_thread(
+            self.reflector.revise_query,
+            request.prompt,
+            request.option_count,
+            **request.generation_options,
+        )
 
     async def query(self, requests: list[Request]):
         """Score a request batch and translate SocialJev failures into HTTP responses."""
         if self.stopping:
             return exception_response(503, DeploymentError("Endpoint is stopping"))
+        if self.model is None:
+            return exception_response(404, InvalidRequestError("This endpoint serves a reflector."))
         try:
             return await self.model.aquery(requests)
         except InvalidRequestError as error:

@@ -38,7 +38,7 @@ class HuggingFaceJobs(ComputeProvider):
     explicitly saved by the function are not deleted.
 
     Use @HuggingFaceJobs(...).endpoint() on a function returning a SocialJev
-    model to deploy an HTTPS inference server instead. It remains available
+    model or Reflector to deploy an HTTPS endpoint. It remains available
     until model.stop() or the configured job timeout. Inference requests use
     the server directly. Their results are not saved to the argument bucket.
 
