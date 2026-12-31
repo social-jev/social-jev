@@ -37,23 +37,19 @@ def test_managed_server_avoids_occupied_ports():
         listener.bind((host, 0))
         listener.listen()
         occupied_port = listener.getsockname()[1]
-        assert server.OnlineVLLM.available_port(host) != occupied_port
+        assert server.VLLMServer.available_port(host) != occupied_port
         with pytest.raises(OSError, match="Address already in use"):
-            server.OnlineVLLM.available_port(host, occupied_port)
+            server.VLLMServer.available_port(host, occupied_port)
 
 
-@pytest.mark.parametrize("explicit_address", [False, True])
-def test_async_requests_keep_loop_responsive_and_stop_owned_server(  # noqa: C901, PLR0915 -- Exercise one complete serving lifecycle.
-    checkpoint, monkeypatch, explicit_address
-):
+@pytest.fixture
+def local_server(checkpoint, monkeypatch):
     real_popen = subprocess.Popen
     real_find_spec = importlib.util.find_spec
     commands = []
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
-
-    monkeypatch.setattr("social_jev.vllm.resolve_attention_backend", lambda _: "flex")
 
     # Substitute only the optional vLLM parser; exercise the real client and child process.
     def make_arg_parser(parser):
@@ -89,6 +85,49 @@ def test_async_requests_keep_loop_responsive_and_stop_owned_server(  # noqa: C90
         "find_spec",
         lambda name: object() if name == "vllm" else real_find_spec(name),
     )
+    return commands, port
+
+
+@pytest.mark.parametrize("explicit_port", [False, True])
+def test_local_reflector_owns_generation_server(local_server, monkeypatch, explicit_port):
+    optim = pytest.importorskip("social_jev.optim")
+    commands, port = local_server
+    settings = {"port": port} if explicit_port else {}
+    connect = Mock(return_value=optim.Reflector(Mock()))
+    monkeypatch.setattr(optim.Reflector, "from_endpoint", connect)
+    reflector = optim.Reflector.from_pretrained("Qwen/Qwen3.5-9B", **settings)
+    try:
+        command = commands[0]
+        bound_port = int(command[command.index("--port") + 1])
+        if explicit_port:
+            assert bound_port == port
+        assert command[command.index("--served-model-name") + 1] == "Qwen/Qwen3.5-9B"
+        assert "--io-processor-plugin" not in command
+        assert "--pooler-config" not in command
+        connect.assert_called_once_with(
+            f"http://127.0.0.1:{bound_port}/v1", model="Qwen/Qwen3.5-9B", mode=None
+        )
+    finally:
+        reflector.stop()
+    assert reflector.server.process.poll() is not None
+
+
+def test_failed_reflector_connection_stops_the_server(monkeypatch):
+    optim = pytest.importorskip("social_jev.optim")
+    launched = Mock()
+    monkeypatch.setattr(server, "VLLMServer", Mock(return_value=launched))
+    monkeypatch.setattr(optim.Reflector, "from_endpoint", Mock(side_effect=ConnectionError))
+    with pytest.raises(ConnectionError):
+        optim.Reflector.from_pretrained("Qwen/Qwen3.5-9B")
+    launched.stop.assert_called_once_with()
+
+
+@pytest.mark.parametrize("explicit_address", [False, True])
+def test_async_requests_keep_loop_responsive_and_stop_owned_server(  # noqa: PLR0915 -- Exercise one complete serving lifecycle.
+    checkpoint, monkeypatch, explicit_address, local_server
+):
+    commands, port = local_server
+    monkeypatch.setattr("social_jev.vllm.resolve_attention_backend", lambda _: "flex")
     offline = SocialJev.from_pretrained(checkpoint)
     request = Request(state="S", queries=[Query(text="Q", options=["A", "B"])])
     expected = offline.query(request)
@@ -158,7 +197,7 @@ def test_async_requests_keep_loop_responsive_and_stop_owned_server(  # noqa: C90
         entered.clear()
         release.clear()
         asyncio.run(concurrent())
-        assert model.engine.server_process.poll() is not None
+        assert model.engine.server.process.poll() is not None
         assert not model.engine.queue.thread.is_alive()
         assert model.engine.client.session.closed
         command = commands[0]
@@ -192,23 +231,19 @@ def test_async_requests_keep_loop_responsive_and_stop_owned_server(  # noqa: C90
         offline.stop()
 
 
-def test_readiness_rejects_another_server_with_the_same_model():
-    engine = server.OnlineVLLM.__new__(server.OnlineVLLM)
-    engine.server_process = Mock()
-    engine.server_process.poll.return_value = None
-    engine.url = "http://127.0.0.1:8000"
-    engine.server_name = "social-jev-new"
-    engine.client = Mock(spec=HttpClient)
-    engine.client.request.return_value = b'{"data":[{"id":"social-jev"},{"id":"social-jev-old"}]}'
-    engine.queue = InferenceQueue(
-        InferenceEngine.Config(max_concurrent_submissions=1), engine.submit_prompts
-    )
-    engine.queue.start()
-    try:
-        with pytest.raises(RuntimeError, match="Another server"):
-            engine.wait_until_ready()
-    finally:
-        engine.queue.close(engine.client.close)
+def test_readiness_rejects_another_server_with_the_same_model(monkeypatch):
+    launched = server.VLLMServer.__new__(server.VLLMServer)
+    launched.process = Mock()
+    launched.process.poll.return_value = None
+    launched.url = "http://127.0.0.1:8000"
+    launched.startup_alias = "social-jev-new"
+    response = Mock(status=200)
+    response.read.return_value = b'{"data":[{"id":"social-jev"},{"id":"social-jev-old"}]}'
+    connection = Mock()
+    connection.getresponse.return_value = response
+    monkeypatch.setattr(server, "HTTPConnection", Mock(return_value=connection))
+    with pytest.raises(RuntimeError, match="Another server"):
+        launched.wait_until_ready("127.0.0.1", 8000)
 
 
 def load_pooling_plugin(monkeypatch, backend):
@@ -702,7 +737,6 @@ def test_online_shutdown_drains_pending_submissions_before_closing_http(monkeypa
     monkeypatch.setenv("SOCIAL_JEV_SUBMISSION_BATCH_SIZE", "1")
     client = submission_server()
     client.queue.start()
-    client.server_process = SimpleNamespace(poll=lambda: 0)
     second_started = asyncio.Event()
     events = []
 
@@ -720,13 +754,14 @@ def test_online_shutdown_drains_pending_submissions_before_closing_http(monkeypa
         events.append("close")
 
     client.submit_options = submit
+    client.server = SimpleNamespace(stop=lambda: events.append("stop"))
     client.client = SimpleNamespace(close=close)
     scores = client.process(prompt_batches(client, [prompt_with_length(1), prompt_with_length(2)]))
     try:
         assert next(scores) == 1.0
     finally:
         client.stop()
-    assert events == ["cancel", "close"]
+    assert events == ["cancel", "close", "stop"]
     assert not client.queue.thread.is_alive()
     assert client.queue.outstanding_submissions == 0
     with pytest.raises(RuntimeError, match="stopped"):

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import importlib.util
 import json
 import os
@@ -14,10 +13,10 @@ import time
 from enum import Enum
 from functools import partial
 from http import HTTPStatus
+from http.client import HTTPConnection
 from typing import TYPE_CHECKING, override
 from uuid import uuid4
 
-import aiohttp
 import msgspec
 import orjson
 
@@ -58,10 +57,8 @@ def cli_arguments(settings: dict) -> list[str]:
     return arguments
 
 
-class OnlineVLLM(InferenceEngine):
-    """A local vLLM server and the HTTP client that sends it batches of prompts."""
-
-    submission_settings = (*SUBMISSION_SETTINGS, "MAX_CONCURRENT_SUBMISSIONS")
+class VLLMServer:
+    """A local vLLM process that serves a model over HTTP."""
 
     @staticmethod
     def available_port(host: str, port: int = 0) -> int:
@@ -71,11 +68,9 @@ class OnlineVLLM(InferenceEngine):
             probe.bind((host, port))
             return probe.getsockname()[1]
 
-    def __init__(self, model, *, splitting_strategy="state", inference_config=None, **settings):
-        self.splitting_strategy = splitting_strategy
-        super().__init__(inference_config or self.Config.from_environment(self.submission_settings))
+    def __init__(self, model, **settings):
         if importlib.util.find_spec("vllm") is None:
-            message = 'Install the optional backend with uv pip install "social-jev[vllm]" on Linux'
+            message = 'Install the optional backend with uv pip install "social-jev[vllm]"'
             raise ImportError(message)
         from vllm.entrypoints.common.cli_args import (  # noqa: PLC0415
             make_arg_parser,
@@ -84,14 +79,15 @@ class OnlineVLLM(InferenceEngine):
             FlexibleArgumentParser,
         )
 
-        if self.splitting_strategy == "state":
-            settings["io_processor_plugin"] = "social_jev"
         settings["host"] = settings.get("host") or "127.0.0.1"
         settings["port"] = self.available_port(settings["host"], settings.get("port") or 0)
-        # another process could take the port before the child binds it.
-        # keep the first name stable for metrics and check the second at startup.
-        self.server_name = f"social-jev-{uuid4()}"
-        settings["served_model_name"] = ["social-jev", self.server_name]
+        model_names = settings.get("served_model_name") or str(model)
+        if isinstance(model_names, str):
+            model_names = [model_names]
+        self.model_name = model_names[0]
+        # A different process could claim the port before vLLM binds it.
+        self.startup_alias = f"social-jev-{uuid4()}"
+        settings["served_model_name"] = [*model_names, self.startup_alias]
         arguments = [str(model), *cli_arguments(settings)]
         parsed = make_arg_parser(FlexibleArgumentParser()).parse_args(arguments)
         host = parsed.host
@@ -108,48 +104,73 @@ class OnlineVLLM(InferenceEngine):
             "serve",
             *arguments,
         ]
-        self.server_process = subprocess.Popen(command, start_new_session=True)
-        self.queue.start()
-        self.client = HttpClient(self.url)
+        self.process = subprocess.Popen(command, start_new_session=True)
         try:
-            self.wait_until_ready()
+            self.wait_until_ready(host, parsed.port)
         except BaseException:
             self.stop()
             raise
 
-    def wait_until_ready(self):
-        """Verify the server identity and read its model length limit before sending prompts."""
-        while True:
-            if self.server_process.poll() is not None:
-                message = "vLLM exited during startup; see its server logs"
-                raise DeploymentError(message)
+    def wait_until_ready(self, host: str, port: int):
+        """Check that this process owns the port and read the model's context limit."""
+        while self.process.poll() is None:
+            connection = HTTPConnection(host, port, timeout=1)
             try:
-                response = asyncio.run_coroutine_threadsafe(
-                    self.client.request(
-                        "GET", "v1/models", timeout=1, expected_status=HTTPStatus.OK
-                    ),
-                    self.queue.loop,
-                ).result()
-            except (aiohttp.ClientConnectionError, TimeoutError):
+                connection.request("GET", "/v1/models")
+                response = connection.getresponse()
+                if response.status != HTTPStatus.OK:
+                    message = f"vLLM returned HTTP {response.status} at {self.url}/v1/models."
+                    raise DeploymentError(message)
+                models = orjson.loads(response.read())["data"]
+            except (ConnectionError, TimeoutError):
                 time.sleep(0.1)
                 continue
-            models = orjson.loads(response)["data"]
+            finally:
+                connection.close()
             for model in models:
-                if model["id"] == self.server_name:
+                if model["id"] == self.startup_alias:
                     self.max_model_len = model["max_model_len"]
                     return
             message = f"Another server is listening at {self.url}."
             raise DeploymentError(message)
+        message = "vLLM exited during startup. See its server logs."
+        raise DeploymentError(message)
+
+    def stop(self):
+        """Stop the server and its workers and wait for the process to exit."""
+        if self.process.poll() is None:
+            os.killpg(self.process.pid, signal.SIGTERM)
+            self.process.wait()
+
+
+class OnlineVLLM(InferenceEngine):
+    """A local vLLM server and the HTTP client that sends it batches of prompts."""
+
+    submission_settings = (*SUBMISSION_SETTINGS, "MAX_CONCURRENT_SUBMISSIONS")
+
+    def __init__(self, model, *, splitting_strategy="state", inference_config=None, **settings):
+        self.splitting_strategy = splitting_strategy
+        super().__init__(inference_config or self.Config.from_environment(self.submission_settings))
+        if self.splitting_strategy == "state":
+            settings["io_processor_plugin"] = "social_jev"
+        settings["served_model_name"] = "social-jev"
+        self.server = VLLMServer(model, **settings)
+        try:
+            self.max_model_len = self.server.max_model_len
+            self.url = self.server.url
+            self.client = HttpClient(self.url)
+            self.queue.start()
+        except BaseException:
+            self.server.stop()
+            raise
 
     @override
     def stop(self):
-        """Close the HTTP client and wait for the server process to exit."""
+        """Cancel pending requests and close the client before stopping the server."""
         try:
             self.queue.close(self.client.close)
         finally:
-            if self.server_process.poll() is None:
-                os.killpg(self.server_process.pid, signal.SIGTERM)
-                self.server_process.wait()
+            self.server.stop()
 
     # --- Prompt submission over HTTP -----------------------------------------
 
