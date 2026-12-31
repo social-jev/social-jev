@@ -124,7 +124,9 @@ class Reflector:
         self.endpoint = endpoint
         self.server = None
         self.template = REFLECTION_PROMPT_TEMPLATE
-        self.request_options = {}
+        self.generation_options = {}
+
+    # --- Model loading and shutdown ------------------------------------------
 
     @classmethod
     def from_pretrained(cls, model: str, *, mode=None, **kwargs) -> Reflector:
@@ -189,7 +191,8 @@ class Reflector:
             A reflector for use with SocialJev.optimize().
 
         Raises:
-            ConfigurationError: Instructor cannot configure the provider or model.
+            instructor.core.exceptions.ConfigurationError: Instructor cannot
+                configure the provider or model.
 
         Examples:
             Use GLM-5.3-Flash through OpenRouter. Requires OPENROUTER_API_KEY.
@@ -222,8 +225,10 @@ class Reflector:
             A reflector for use with SocialJev.optimize().
 
         Raises:
-            ConfigurationError: The deployment URL is not HTTPS, no token is
-                available or Instructor cannot configure the chat client.
+            social_jev.exceptions.ConfigurationError: The deployment URL is
+                not HTTPS or no token is available.
+            instructor.core.exceptions.ConfigurationError: Instructor cannot
+                configure the chat client.
 
         Examples:
             Reconnect to a reflector deployed from this machine.
@@ -254,6 +259,39 @@ class Reflector:
             **kwargs,
         )
 
+    def stop(self):
+        """Release the reflector and shut down any server it manages.
+
+        For a reflector deployed with endpoint(), this stops the deployment
+        for everyone using it. For an external provider or chat server,
+        only the local client is closed.
+
+        Examples:
+            Release a locally loaded reflector after optimization.
+
+            >>> try:  # doctest: +SKIP
+            ...     result = model.optimize(
+            ...         query=query,
+            ...         trainset=trainset,
+            ...         reflection_strategy=reflector,
+            ...     )
+            ... finally:
+            ...     reflector.stop()
+        """
+        if self.endpoint is not None:
+            self.client.stop()
+            return
+
+        try:
+            close = getattr(self.client.client, "close", None)
+            if close is not None:
+                close()
+        finally:
+            if self.server is not None:
+                self.server.stop()
+
+    # --- Query optimization --------------------------------------------------
+
     def bind_reflection_prompt_template(self, template):
         """Use the query template supplied to optimize()."""
         if isinstance(template, dict):
@@ -262,14 +300,14 @@ class Reflector:
 
     def bind_lm_kwargs(self, lm_kwargs):
         """Apply generation settings supplied through reflection_lm_kwargs."""
-        self.request_options = dict(lm_kwargs or {})
+        self.generation_options = dict(lm_kwargs or {})
 
     def reflect(self, candidate, reflective_dataset, components_to_update):  # noqa: ARG002
         """Revise the query and its options using evaluation feedback."""
         current = Query.model_validate_json(candidate["query"])
         prompt = render_reflection_prompt(self.template, candidate, reflective_dataset)
-        options = {"max_retries": 2, **self.request_options}
-        revised = self.request_revision(prompt, len(current.options), **options)
+        generation_options = {"max_retries": 2, **self.generation_options}
+        revised = self.request_revision(prompt, len(current.options), **generation_options)
         return ReflectionProposal(
             new_texts={"query": revised.model_dump_json()}, prompts={"query": prompt}
         ), self
@@ -289,20 +327,6 @@ class Reflector:
             context=context,
             **generation_options,
         )
-
-    def stop(self):
-        """Close the client and stop any local server or managed deployment."""
-        if self.endpoint is not None:
-            self.client.stop()
-            return
-
-        try:
-            close = getattr(self.client.client, "close", None)
-            if close is not None:
-                close()
-        finally:
-            if self.server is not None:
-                self.server.stop()
 
 
 # --- GEPA scheduling and candidate generation --------------------------------

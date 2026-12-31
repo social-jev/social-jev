@@ -95,16 +95,20 @@ class ComputeProvider(ABC):
     def endpoint(self) -> Callable:
         """Deploy a model once and reuse it across calls and clients.
 
-        The decorated function must return a SocialJev model or a Reflector. Calling it
-        starts a deployment and caches the endpoint token on this machine.
-        The deployment keeps running after the client exits.
+        The decorated function must return a SocialJev model or a Reflector.
+        To reuse an existing deployment, call from_endpoint() directly.
+
+        Calling the decorated function starts a deployment and caches its
+        token on this machine. The deployment keeps running after the
+        client exits.
 
         Returns:
             A decorator that turns the model factory into a function returning
             a connected client of the same type.
 
         Raises:
-            DeploymentError: The endpoint fails to become ready during startup.
+            DeploymentError: The function returns a client connected to an
+                existing deployment or the endpoint fails to become ready.
 
         Examples:
             Start an endpoint for several requests and shut it down after use.
@@ -205,7 +209,7 @@ def execute_from_file(
     temporary_result.replace(directory / "result.pkl")
 
 
-# --- Inference client --------------------------------------------------------
+# --- Inference requests and responses ----------------------------------------
 
 
 REQUEST_LIST = TypeAdapter(list[Request])
@@ -223,7 +227,7 @@ class ReflectionRequest(BaseModel):
     @classmethod
     def validate_generation_options(cls, options):
         """Keep credentials, model selection and HTTP settings under server control."""
-        supported = {
+        supported_options = {
             "temperature",
             "top_p",
             "max_tokens",
@@ -236,11 +240,13 @@ class ReflectionRequest(BaseModel):
             "max_retries",
             "extra_body",
         }
-        if unsupported := options.keys() - supported:
-            message = f"Unsupported remote generation settings: {', '.join(sorted(unsupported))}"
+        if unsupported_options := options.keys() - supported_options:
+            message = (
+                f"Unsupported remote generation settings: {', '.join(sorted(unsupported_options))}"
+            )
             raise ValueError(message)
-        extra = options.get("extra_body", {})
-        if not isinstance(extra, dict) or extra.keys() - {
+        extra_body = options.get("extra_body", {})
+        if not isinstance(extra_body, dict) or extra_body.keys() - {
             "chat_template_kwargs",
             "top_k",
             "min_p",
@@ -249,6 +255,9 @@ class ReflectionRequest(BaseModel):
             message = "Use extra_body for chat_template_kwargs, top_k, min_p or repetition_penalty."
             raise ValueError(message)
         return options
+
+
+# --- Inference client --------------------------------------------------------
 
 
 class RemoteInferenceClient:
