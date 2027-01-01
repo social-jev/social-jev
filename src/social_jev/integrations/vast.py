@@ -157,12 +157,8 @@ class VastAI(ComputeProvider):
         self, serialized_call: bytes, *, startup: ExitStack | None = None
     ) -> VastJob:
         """Prepare the rental once, then detach the requested worker process."""
-        from vastai import (  # noqa: PLC0415
-            VastAI as VastSDK,
-        )
-
         endpoint = startup is not None
-        vast = VastSDK()
+        vast = create_vast_client()
         with (
             temporary_arguments_file(serialized_call) as arguments_path,
             ExitStack() as setup,
@@ -311,6 +307,21 @@ class VastAI(ComputeProvider):
 # --- Instance management -----------------------------------------------------
 
 
+def create_vast_client(api_key: str | None = None):
+    """Create a Vast.ai client that keeps the API key out of request URLs and error messages."""
+    from vastai import VastAI as VastSDK  # noqa: PLC0415
+    from vastai.api.client import VastClient  # noqa: PLC0415
+
+    vast = VastSDK(api_key=api_key)
+    # vastai 1.0.9 includes the API key in both the Authorization header and
+    # the request URL, which exposes the key in HTTP error messages. To prevent
+    # this, we borrow the URL builder from an unauthenticated client while
+    # leaving authentication via the Authorization header unchanged.
+    url_builder = VastClient(server_url=vast.client.server_url)
+    vast.client._build_url = url_builder._build_url  # ty: ignore[invalid-assignment]
+    return vast
+
+
 def destroy_instance(vast: Any, instance_id: int) -> None:
     """Destroy the owned rental, preserving its ID if cleanup fails."""
     message = f"Could not destroy Vast.ai instance {instance_id}; check the Vast.ai console"
@@ -386,8 +397,6 @@ def serve_instance_endpoint(job_directory: str, on_completion: str) -> None:
     """Serve independently of SSH, then stop or destroy the rental on shutdown."""
     import fcntl  # noqa: PLC0415
 
-    from vastai import VastAI as VastSDK  # noqa: PLC0415
-
     from .core import serve_endpoint  # noqa: PLC0415
 
     directory = Path(job_directory)
@@ -397,7 +406,7 @@ def serve_instance_endpoint(job_directory: str, on_completion: str) -> None:
         if not directory.exists():
             return
         (directory / "process-group").write_text(str(os.getpgrp()))
-    vast = VastSDK(api_key=os.environ["CONTAINER_API_KEY"])
+    vast = create_vast_client(api_key=os.environ["CONTAINER_API_KEY"])
     instance_id = int(os.environ["CONTAINER_ID"])
     arguments = directory / "arguments.pkl"
     completed = False
@@ -476,10 +485,8 @@ def remove_instance_endpoint(job_directory: str) -> None:
 
 def execute_and_close_instance(job_directory: str, on_completion: str = "stop") -> None:
     """Run the uploaded function and manage result delivery independently of the SSH client."""
-    from vastai import VastAI as VastSDK  # noqa: PLC0415 -- optional provider SDK.
-
     directory = Path(job_directory)
-    vast = VastSDK(api_key=os.environ["CONTAINER_API_KEY"])
+    vast = create_vast_client(api_key=os.environ["CONTAINER_API_KEY"])
     instance_id = int(os.environ["CONTAINER_ID"])
     result_received = False
     try:

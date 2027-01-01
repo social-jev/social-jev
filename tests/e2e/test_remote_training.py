@@ -31,9 +31,7 @@ def train(command, **kwargs):
 
 directory = Path(sys.argv[2])
 if sys.argv[1] == "supervise":
-    sys.modules["vastai"] = SimpleNamespace(
-        VastAI=lambda **kwargs: SimpleNamespace(stop_instance=stop_instance)
-    )
+    vast.create_vast_client = lambda **kwargs: SimpleNamespace(stop_instance=stop_instance)
     os.environ["CONTAINER_API_KEY"] = "test-key"
     os.environ["CONTAINER_ID"] = "12"
     vast.subprocess.run = train
