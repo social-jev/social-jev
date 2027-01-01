@@ -5,8 +5,11 @@ from contextlib import ExitStack, nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import cloudpickle
 import pytest
+from fastapi.testclient import TestClient
 
+from social_jev import SocialJev
 from social_jev.integrations import Modal
 
 
@@ -69,9 +72,7 @@ def test_modal_disconnect_closes_observation_without_cancelling(modal_sdk):
     modal_sdk.App.return_value.stop.assert_not_called()
 
 
-def test_modal_endpoint_is_deployed_instead_of_spawned(modal_sdk):
-    from social_jev.integrations.core import RemoteInferenceServer  # noqa: PLC0415
-
+def test_modal_endpoint_is_deployed_instead_of_spawned(modal_sdk, checkpoint):
     modal_sdk.concurrent.side_effect = lambda **_kwargs: lambda fn: fn
     modal_sdk.asgi_app.side_effect = lambda: lambda fn: fn
     factory = []
@@ -87,16 +88,18 @@ def test_modal_endpoint_is_deployed_instead_of_spawned(modal_sdk):
 
     modal_sdk.App.return_value.function.side_effect = register
     provider = Modal(gpu="L40S")
+    serialized_call = cloudpickle.dumps((SocialJev.from_pretrained, (checkpoint,), {}))
     assert (
-        provider.deploy_endpoint(b"factory", "token", startup=ExitStack())
+        provider.deploy_endpoint(serialized_call, "token", startup=ExitStack())
         == "https://model.modal.run"
     )
-    app = factory[0]()
-    server = app.router.lifespan_context.__self__
-    assert isinstance(server, RemoteInferenceServer)
-    assert server.serialized_call == b"factory"
-    server.stop_deployment()
-    modal_sdk.App.lookup.return_value.stop.assert_called_once()
+    with TestClient(factory[0]()) as client:
+        response = client.post("/stop", headers={"X-Api-Key": "token"})
+        assert response.status_code == 202
+
+    name = modal_sdk.App.call_args.args[0]
+    modal_sdk.App.lookup.assert_called_once_with(name)
+    modal_sdk.App.lookup.return_value.stop.assert_called_once_with()
     modal_sdk.App.return_value.deploy.assert_called_once()
     options = modal_sdk.App.return_value.function.call_args.kwargs
     assert options["min_containers"] == options["max_containers"] == 1
