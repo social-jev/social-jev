@@ -308,12 +308,15 @@ class VastAI(ComputeProvider):
 
 
 def create_vast_client(api_key: str | None = None):
-    """Authenticate Vast requests using only the Authorization header."""
+    """Create a Vast.ai client that keeps the API key out of request URLs and error messages."""
     from vastai import VastAI as VastSDK  # noqa: PLC0415
     from vastai.api.client import VastClient  # noqa: PLC0415
 
     vast = VastSDK(api_key=api_key)
-    # vastai 1.0.9 also puts the key in URLs, which appear in HTTP errors.
+    # vastai 1.0.9 includes the API key in both the Authorization header and
+    # the request URL, which exposes the key in HTTP error messages. To prevent
+    # this, we borrow the URL builder from an unauthenticated client while
+    # leaving authentication via the Authorization header unchanged.
     url_builder = VastClient(server_url=vast.client.server_url)
     vast.client._build_url = url_builder._build_url  # ty: ignore[invalid-assignment]
     return vast
