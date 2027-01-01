@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
 import pytest
+import requests
 
 from social_jev.exceptions import ConfigurationError, DeploymentError
 from social_jev.integrations import VastAI, vast
@@ -25,7 +26,7 @@ def rental(monkeypatch):
     sdk.start_instance.return_value = {"success": True}
     sdk.stop_instance.return_value = {"success": True}
     sdk.show_instance.return_value = {"cur_state": "stopped"}
-    monkeypatch.setitem(sys.modules, "vastai", SimpleNamespace(VastAI=lambda **_kwargs: sdk))
+    monkeypatch.setattr(vast, "create_vast_client", lambda **_kwargs: sdk)
     monkeypatch.setattr(vast, "wait_for_ssh", lambda *_args: ("host", 22))
     result = []
 
@@ -52,6 +53,26 @@ def rental(monkeypatch):
 
     monkeypatch.setattr(subprocess, "Popen", download)
     return sdk, run
+
+
+def test_vast_api_key_stays_out_of_request_urls(monkeypatch):
+    monkeypatch.setenv("VAST_API_KEY", "test-key")
+    monkeypatch.setenv("VAST_URL", "https://vast.test")
+
+    def reject_request(_session, request, **_kwargs):
+        assert request.headers["Authorization"] == "Bearer test-key"
+        assert "test-key" not in request.url
+        response = requests.Response()
+        response.status_code = 403
+        response.url = request.url
+        response.request = request
+        return response
+
+    monkeypatch.setattr(requests.Session, "send", reject_request)
+    with pytest.raises(requests.HTTPError) as error:
+        VastAI(instance_id=12).submit_function(b"factory")
+
+    assert "test-key" not in str(error.value)
 
 
 def test_vast_submits_function_and_retrieves_result(rental):
@@ -119,7 +140,7 @@ def test_remote_supervisor_closes_after_delivery(
     sdk = Mock()
     sdk.stop_instance.return_value = {"success": True}
     sdk.destroy_instance.return_value = {"success": True}
-    monkeypatch.setitem(sys.modules, "vastai", SimpleNamespace(VastAI=lambda **_kwargs: sdk))
+    monkeypatch.setattr(vast, "create_vast_client", lambda **_kwargs: sdk)
     monkeypatch.setenv("CONTAINER_API_KEY", "test-key")
     monkeypatch.setenv("CONTAINER_ID", "12")
     monkeypatch.setattr(
@@ -348,7 +369,7 @@ def test_vast_endpoint_shutdown_closes_rental_without_saving_result(
     sdk = Mock()
     sdk.stop_instance.return_value = {"success": True}
     sdk.destroy_instance.return_value = {"success": True}
-    monkeypatch.setitem(sys.modules, "vastai", SimpleNamespace(VastAI=lambda **_kwargs: sdk))
+    monkeypatch.setattr(vast, "create_vast_client", lambda **_kwargs: sdk)
     monkeypatch.setenv("CONTAINER_API_KEY", "container-key")
     monkeypatch.setenv("CONTAINER_ID", "12")
     (tmp_path / "arguments.pkl").write_bytes(cloudpickle.dumps((b"factory", "token")))
