@@ -369,32 +369,16 @@ def get_proposer_kwargs(kwargs):
     if proposer_kwargs.get("custom_candidate_proposer") is not None:
         return proposer_kwargs
 
-    template = proposer_kwargs.get("reflection_prompt_template")
-    if template is None:
-        template = REFLECTION_PROMPT_TEMPLATE
+    if proposer_kwargs.get("reflection_prompt_template") is None:
+        proposer_kwargs["reflection_prompt_template"] = REFLECTION_PROMPT_TEMPLATE
+
     if (
-        proposer_kwargs.get("reflection_lm") is not None
-        or proposer_kwargs.get("reflection_strategy") is not None
+        proposer_kwargs.get("reflection_lm") is None
+        and proposer_kwargs.get("reflection_strategy") is None
     ):
-        proposer_kwargs["reflection_prompt_template"] = template
-        return proposer_kwargs
+        proposer_kwargs["reflection_strategy"] = Reflector.from_provider(DEFAULT_REFLECTION_MODEL)
 
-    model_kwargs = proposer_kwargs.get("reflection_lm_kwargs") or {}
-    return {"custom_candidate_proposer": make_default_proposer(template, model_kwargs)}
-
-
-def make_default_proposer(template, model_kwargs):
-    """Use Instructor to validate and retry invalid OpenRouter rewrites."""
-    reflector = Reflector.from_provider(DEFAULT_REFLECTION_MODEL, **model_kwargs)
-    reflector.bind_reflection_prompt_template(template)
-
-    def propose(candidate, reflective_dataset, components_to_update):
-        proposal, _ = reflector.reflect(candidate, reflective_dataset, components_to_update)
-        return proposal.new_texts
-
-    # these reflection calls can run concurrently
-    propose.independent = True  # ty: ignore[unresolved-attribute]
-    return propose
+    return proposer_kwargs
 
 
 def render_reflection_prompt(template, candidate, reflective_dataset):

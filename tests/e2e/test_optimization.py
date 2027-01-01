@@ -158,7 +158,9 @@ def test_optimization_returns_the_winning_query_and_scores(monkeypatch, strategy
             httpx.HTTPTransport, "handle_request", lambda _, request: reflect(request)
         )
         kwargs = {"max_in_flight_proposals": 1}
-        if strategy != "default":
+        if strategy == "default":
+            kwargs["reflection_lm_kwargs"] = {"max_retries": 1}
+        else:
             kwargs.update(reflection_settings(strategy, request, monkeypatch))
     else:
         kwargs = {"scheduler": None, "custom_candidate_proposer": propose}
